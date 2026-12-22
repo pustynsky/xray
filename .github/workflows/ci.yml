@@ -116,6 +116,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo test --workspace --locked
         run: cargo test --workspace --locked
+      - name: Check that tests left no index files in the repository
+        shell: pwsh
+        run: |
+          $stray = git ls-files --others -- '*.file-list*' '*.word-search*' '*.code-structure*' '*.git-history*' '*.debug.log' ':!target'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($stray) { throw "Tests must set index_base to a temp directory. Stray index files: $($stray -join ', ')" }
       - name: Upload Windows test binary
         uses: actions/upload-artifact@v4
         with:
@@ -140,6 +146,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo test --workspace --locked
         run: cargo test --workspace --locked
+      - name: Check that tests left no index files in the repository
+        shell: pwsh
+        run: |
+          $stray = git ls-files --others -- '*.file-list*' '*.word-search*' '*.code-structure*' '*.git-history*' '*.debug.log' ':!target'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($stray) { throw "Tests must set index_base to a temp directory. Stray index files: $($stray -join ', ')" }
 
   setup-integration:
     name: MCP user setup (${{ matrix.shell }})

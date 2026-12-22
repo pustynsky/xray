@@ -5,7 +5,7 @@ use super::*;
 use super::arg_validation::STRICT_ARGS_ENV_LOCK;
 
 use super::utils::validate_search_dir;
-use super::handlers_test_utils::{make_ctx_with_defs, make_empty_ctx};
+use super::handlers_test_utils::{make_ctx_with_defs, make_empty_ctx, make_isolated_ctx};
 use crate::Posting;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -634,7 +634,7 @@ fn test_xray_info_has_policy_but_no_next_step_hint() {
 
 #[test]
 fn test_xray_reindex_has_policy_but_no_next_step_hint() {
-    let ctx = make_empty_ctx();
+    let (_tmp, ctx) = make_isolated_ctx();
     let result = dispatch_tool(&ctx, "xray_reindex", &json!({}));
     // xray_reindex with empty ctx may error (no dir), but if it returns success JSON, verify guidance
     if !result.is_error {
@@ -2190,17 +2190,13 @@ fn test_reindexing_blocks_workspace_dependent_tools() {
 
 #[test]
 fn test_reindexing_allows_workspace_independent_tools() {
-    let ws = WorkspaceBinding {
-        canonical_dir: String::new(),
-        dir: ".".to_string(),
-        mode: WorkspaceBindingMode::ManualOverride,
-        status: WorkspaceStatus::Reindexing,
-        generation: 2,
-    };
-    let ctx = HandlerContext {
-        workspace: Arc::new(RwLock::new(ws)),
-        ..Default::default()
-    };
+    let (_tmp, ctx) = make_isolated_ctx();
+    {
+        let mut ws = ctx.workspace.write().unwrap();
+        ws.mode = WorkspaceBindingMode::ManualOverride;
+        ws.status = WorkspaceStatus::Reindexing;
+        ws.generation = 2;
+    }
     let result = dispatch_tool(&ctx, "xray_info", &json!({}));
     assert!(!result.is_error, "xray_info should work during REINDEXING");
     let result = dispatch_tool(&ctx, "xray_reindex", &json!({}));
@@ -2384,14 +2380,15 @@ fn test_truncation_preserves_is_error_flag() {
 // ─── §4.3 step 6: xray_reindex / xray_reindex_definitions `ext` array migration ───
 //
 // Regression-pair tests: array-form succeeds (with discriminating files>=1 check
-// — default server_ext="cs" yields 0 files in this repo, so without the
+// — default server_ext="cs" yields 0 files in the test workspace, so without the
 // migration the array form would be silently ignored and fall back to "cs" → 0
 // files, failing the assertion); bare-string form rejected with migration-aware
 // error citing the parameter name and 2026-04-25 / array.
 
 #[test]
 fn test_xray_reindex_ext_array_form_accepted() {
-    let ctx = make_empty_ctx();
+    let (tmp, ctx) = make_isolated_ctx();
+    std::fs::write(tmp.path().join("sample.rs"), "fn sample() {}\n").unwrap();
     let result = dispatch_tool(&ctx, "xray_reindex", &json!({ "ext": ["rs"] }));
     assert!(!result.is_error,
         "array-form ext must succeed; got: {}", result.content[0].text);
