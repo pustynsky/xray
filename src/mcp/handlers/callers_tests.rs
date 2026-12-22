@@ -7594,3 +7594,44 @@ fn test_root_iface_expansion_honors_visible_depth_budget() {
         depth2
     );
 }
+
+#[test]
+#[cfg(feature = "lang-csharp")]
+fn test_csharp_by_value_preference_keeps_overloads_of_other_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("Binding.cs");
+    std::fs::write(&file, r#"class First {
+    public void Target(int value) {}
+    public void Target(in int value) {}
+}
+class Second {
+    public void Target(in int value) {}
+}
+class Binder {
+    public void Caller() { int local = 1; Unknown().Target(local); }
+}
+"#).unwrap();
+    let mut index = DefinitionIndex {
+        root: temp.path().to_string_lossy().to_string(),
+        extensions: vec!["cs".to_string()],
+        ..Default::default()
+    };
+    crate::definitions::update_file_definitions(&mut index, &file);
+    let caller = index.name_index["caller"][0];
+    let calls = &index.method_calls[&caller];
+    let ordinal = calls.iter().position(|call| call.method_name == "Target").unwrap();
+
+    let (resolution, _) = resolve_call_site_for_graph_with_evidence(
+        &calls[ordinal], &index, caller, ordinal, Some("Binder"),
+        ResolutionPolicy::DirectOnly, false,
+    );
+
+    let CSharpCallResolution::Ambiguous(candidates) = resolution else {
+        panic!("a call with an unknown receiver must stay ambiguous");
+    };
+    let mut lines: Vec<_> = candidates.iter()
+        .map(|&candidate| index.definitions[candidate as usize].line_start)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [2, 6]);
+}

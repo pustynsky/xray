@@ -1558,6 +1558,106 @@ fn test_d20_named_arguments_bind_by_parameter_name() {
     assert_eq!(pick_nodes[0]["line"].as_u64(), Some(3), "{}", output);
 }
 
+fn csharp_target_lines(source: &str) -> Vec<u64> {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Binding.cs", source);
+    let result = dispatch_tool(
+        &context,
+        "xray_callers",
+        &json!({
+            "method": ["Caller"],
+            "class": "Binder",
+            "direction": "down",
+            "depth": 1
+        }),
+    );
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    let mut lines: Vec<_> = output["callTree"].as_array().unwrap().iter()
+        .filter(|node| node["method"] == "Target" && node["nodeKind"] == "callee")
+        .map(|node| node["line"].as_u64().unwrap())
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn test_csharp_argument_binding_follows_modifier_and_name_rules() {
+    let cases = [
+        ("in int value", "in local", true),
+        ("in int value", "local", true),
+        ("in int value", "ref local", true),
+        ("in int value", "out local", false),
+        ("ref readonly int value", "in local", true),
+        ("ref readonly int value", "ref local", true),
+        ("ref readonly int value", "local", true),
+        ("ref readonly int value", "out local", false),
+        ("ref int value", "ref local", true),
+        ("ref int value", "local", false),
+        ("ref int value", "in local", false),
+        ("out int value", "out local", true),
+        ("out int value", "ref local", false),
+        ("out int value", "out var created", true),
+        ("out int value", "value: out _", true),
+        ("ref int value", "ref items[0]", true),
+        ("ref int value", "ref this.field", true),
+        ("scoped ref int value", "ref local", true),
+        ("ref Item value", "ref item", true),
+        ("ref Item value", "item", false),
+        ("ref readonly Item value", "item", true),
+        ("scoped ref Span<int> value", "ref span", true),
+        ("scoped ref Span<int> value", "span", false),
+        ("System.Action value", "() => Other(out local)", true),
+        ("int value", "in local", false),
+        ("int @value", "value: 1", true),
+        ("int value", "@value: 1", true),
+        ("int @value", "@value: 1", true),
+        ("int value", "Value: 1", false),
+        ("in int @value", "value: in local", true),
+        // Words inside an expression or a default value are not modifiers.
+        ("string value", "\"ran out of space in ref data\"", true),
+        ("string value = \"runs out of b\"", "\"x\"", true),
+        ("object value", "from item in items select item", true),
+    ];
+    let mut failures = Vec::new();
+    for (parameter, argument, binds) in cases {
+        let source = format!(
+            "class Binder {{\n    private void Target({parameter}) {{}}\n    public void Caller() {{ int local = 1; Target({argument}); }}\n}}\n",
+        );
+        let expected: &[u64] = if binds { &[2] } else { &[] };
+        let actual = csharp_target_lines(&source);
+        if actual != expected {
+            failures.push(format!(
+                "parameter `{parameter}`, argument `{argument}`: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn test_csharp_unmodified_argument_prefers_by_value_overload() {
+    for (argument, expected) in [("local", 2), ("in local", 3)] {
+        let source = format!(
+            "class Binder {{\n    void Target(int value) {{}}\n    void Target(in int value) {{}}\n    public void Caller() {{ int local = 1; Target({argument}); }}\n}}\n",
+        );
+        assert_eq!(csharp_target_lines(&source), [expected], "argument `{argument}`");
+    }
+}
+
+#[test]
+fn test_csharp_by_value_preference_spans_partial_type_parts() {
+    let source = "partial class Binder {\n    void Target(int value) {}\n    public void Caller() { int local = 1; Target(local); }\n}\npartial class Binder {\n    void Target(in int value) {}\n}\n";
+    assert_eq!(csharp_target_lines(source), [2]);
+}
+
+#[test]
+fn test_csharp_by_value_overload_does_not_hide_interface_implementation() {
+    let source = "interface IRouter {\n    void Target(in int value);\n}\nclass Router : IRouter {\n    public void Target(in int value) {}\n    public void Target(int value) {}\n}\nclass Binder {\n    private IRouter router;\n    public void Caller() { int local = 1; router.Target(local); }\n}\n";
+    assert_eq!(csharp_target_lines(source), [2, 5]);
+}
+
 #[test]
 fn test_d20_integer_suffix_selects_long_overload() {
     let temp = tempfile::tempdir().unwrap();

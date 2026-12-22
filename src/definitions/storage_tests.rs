@@ -341,7 +341,7 @@ fn test_find_def_index_meta_rejects_extension_mismatch() {
 
 #[test]
 fn test_definition_index_version_is_pinned() {
-    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 13);
+    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 14);
 }
 
 fn parser_reuse_save_cache(index: &DefinitionIndex, base: &std::path::Path, sharded: bool, sidecar: bool) {
@@ -373,7 +373,7 @@ fn parser_reuse_reject_literal_v12(panics: usize, sharded: bool, sidecar: bool) 
         "fallback discovery must not revive literal v12");
 
     let mut current = cache_467_definition_fixture(root, 'b', 1);
-    current.format_version = 13;
+    current.format_version = crate::definitions::DEFINITION_INDEX_VERSION;
     current.method_calls.insert(0, vec![crate::definitions::CallSite {
         method_name: "TargetSentinel".into(), receiver_type: None, line: 7,
         call_kind: crate::definitions::CallSiteKind::Unknown, receiver_is_generic: false,
@@ -385,7 +385,7 @@ fn parser_reuse_reject_literal_v12(panics: usize, sharded: bool, sidecar: bool) 
     let direct = load_definition_index(root, "cs", &base).unwrap();
     let fallback = find_definition_index_for_dir(root, &base, &["cs".into()]).unwrap();
     for loaded in [direct, fallback] {
-        assert_eq!(loaded.format_version, 13);
+        assert_eq!(loaded.format_version, crate::definitions::DEFINITION_INDEX_VERSION);
         assert_eq!(loaded.worker_panics, 0);
         assert_eq!(serde_json::to_value(&loaded.definitions).unwrap(), serde_json::to_value(&current.definitions).unwrap());
         assert_eq!(loaded.method_calls, current.method_calls);

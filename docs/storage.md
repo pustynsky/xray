@@ -111,9 +111,13 @@ zero worker panics is rejected. Direct loading and fallback discovery enforce th
 same version gate for legacy compressed and sharded caches, with or without
 metadata sidecars.
 
+Version **14** also rejects version-13 caches: they can hold wrong C# argument and
+parameter modifiers, taken from words such as `out` or `in` inside strings and
+nested expressions, which hides calls in `xray_callers`.
+
 On the next definitions-enabled `xray serve` startup for a bound workspace, the
 rejected cache is a cache miss: Xray automatically builds a fresh definition
-index, saves version 13, and reloads it. Unchanged source files are reparsed;
+index, saves version 14, and reloads it. Unchanged source files are reparsed;
 changing their timestamps, clearing panic counters, editing configuration or
 manually deleting caches is not a repair requirement. Explicit recovery is also
 available through `xray_reindex_definitions` or `xray def-index`; preserve the

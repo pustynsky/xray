@@ -625,7 +625,7 @@ fn extract_csharp_parameter_shapes(
             Some(CSharpLocalParameterShape {
                 name: node_text(name, source).trim().to_string(),
                 ty: canonical_csharp_type(node_text(ty, source)),
-                ref_kind: csharp_ref_kind(parameter_text),
+                ref_kind: csharp_ref_kind(parameter, source),
                 optional: parameter_text.contains('='),
                 is_params: false,
             })
@@ -648,8 +648,14 @@ fn extract_csharp_parameter_shapes(
     parameters
 }
 
-fn csharp_ref_kind(text: &str) -> CSharpRefKind {
-    let tokens: Vec<_> = text.split_whitespace().collect();
+/// Read the modifier tokens of a parameter or argument. Only direct children
+/// count: the same words can appear inside strings, queries and default values.
+fn csharp_ref_kind(node: tree_sitter::Node, source: &[u8]) -> CSharpRefKind {
+    let mut cursor = node.walk();
+    let tokens: Vec<_> = node.children(&mut cursor)
+        .filter(|child| matches!(child.kind(), "modifier" | "ref" | "out" | "in"))
+        .map(|child| node_text(child, source).trim())
+        .collect();
     if tokens.windows(2).any(|pair| pair == ["ref", "readonly"]) {
         CSharpRefKind::RefReadonly
     } else if tokens.contains(&"out") {
@@ -1240,10 +1246,9 @@ fn extract_csharp_argument_shapes(
             } else {
                 Some(argument)
             };
-            let text = node_text(argument, source);
             CSharpLocalArgumentShape {
                 name: csharp_argument_name(argument, source),
-                ref_kind: csharp_ref_kind(text),
+                ref_kind: csharp_ref_kind(argument, source),
                 ty: expression
                     .map(|value| csharp_argument_type_evidence(value, source, field_types))
                     .unwrap_or_default(),
