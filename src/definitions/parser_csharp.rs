@@ -76,6 +76,7 @@ pub(crate) fn parse_csharp_definitions_with_semantics(
                 has_body: find_child_by_kind(method_node, "block").is_some()
                     || find_child_by_kind(method_node, "arrow_expression_clause").is_some(),
                 generic_arity: csharp_method_generic_arity(method_node),
+                extension: csharp_extension_parameter(method_node, source_bytes),
                 parameters: extract_csharp_parameter_shapes(method_node, source_bytes),
             });
         }
@@ -608,6 +609,67 @@ fn csharp_method_generic_arity(node: tree_sitter::Node) -> u16 {
         .unwrap_or(0)
 }
 
+/// Describe the `this` parameter of an extension method.
+fn csharp_extension_parameter(
+    method_node: tree_sitter::Node,
+    source: &[u8],
+) -> Option<CSharpExtensionParameter> {
+    let parameter_list = find_child_by_kind(method_node, "parameter_list")?;
+    let mut cursor = parameter_list.walk();
+    let first = parameter_list.named_children(&mut cursor)
+        .find(|child| child.kind() == "parameter")?;
+    let mut cursor = first.walk();
+    if !first.children(&mut cursor)
+        .any(|child| child.kind() == "modifier" && node_text(child, source).trim() == "this")
+    {
+        return None;
+    }
+
+    let ty = canonical_csharp_type(node_text(find_child_by_field(first, "type")?, source));
+    let mut type_parameters: HashMap<&str, bool> = HashMap::new();
+    if let Some(list) = find_child_by_kind(method_node, "type_parameter_list") {
+        let mut cursor = list.walk();
+        for parameter in list.named_children(&mut cursor) {
+            if let Some(name) = find_child_by_kind(parameter, "identifier") {
+                type_parameters.insert(node_text(name, source).trim(), false);
+            }
+        }
+    }
+    let mut cursor = method_node.walk();
+    for clause in method_node.named_children(&mut cursor)
+        .filter(|child| child.kind() == "type_parameter_constraints_clause")
+    {
+        if let Some(constrained) = find_child_by_kind(clause, "identifier")
+            .and_then(|name| type_parameters.get_mut(node_text(name, source).trim()))
+        {
+            *constrained = true;
+        }
+    }
+
+    if let Some(&constrained) = type_parameters.get(ty.as_str()) {
+        return Some(if constrained {
+            CSharpExtensionParameter::ConstrainedTypeParameter
+        } else {
+            CSharpExtensionParameter::TypeParameter
+        });
+    }
+    let (_, arguments) = split_csharp_type_arguments(&ty);
+    let arguments = arguments.map(split_csharp_type_list).unwrap_or_default();
+    let is_free = |argument: &&str| type_parameters.get(argument) == Some(&false);
+    let distinct = arguments.iter().collect::<std::collections::HashSet<_>>().len() == arguments.len();
+    let mentions_type_parameter = || {
+        ty.split(|character: char| character != '_' && character != '@' && !character.is_alphanumeric())
+            .any(|name| type_parameters.contains_key(name))
+    };
+    Some(if !arguments.is_empty() && distinct && arguments.iter().all(is_free) {
+        CSharpExtensionParameter::OpenType
+    } else if mentions_type_parameter() {
+        CSharpExtensionParameter::PartlyOpenType
+    } else {
+        CSharpExtensionParameter::Type
+    })
+}
+
 fn extract_csharp_parameter_shapes(
     method_node: tree_sitter::Node,
     source: &[u8],
@@ -621,12 +683,11 @@ fn extract_csharp_parameter_shapes(
         .filter_map(|parameter| {
             let name = find_child_by_field(parameter, "name")?;
             let ty = find_child_by_field(parameter, "type")?;
-            let parameter_text = node_text(parameter, source);
             Some(CSharpLocalParameterShape {
                 name: node_text(name, source).trim().to_string(),
                 ty: canonical_csharp_type(node_text(ty, source)),
                 ref_kind: csharp_ref_kind(parameter, source),
-                optional: parameter_text.contains('='),
+                optional: has_direct_child_kind(parameter, "="),
                 is_params: false,
             })
         })
@@ -667,130 +728,6 @@ fn csharp_ref_kind(node: tree_sitter::Node, source: &[u8]) -> CSharpRefKind {
     } else {
         CSharpRefKind::None
     }
-}
-
-fn canonical_csharp_type(type_text: &str) -> String {
-    let value = type_text.trim().trim_start_matches("global::");
-    if value.starts_with('(') && value.ends_with(')') {
-        let elements = split_csharp_type_list(&value[1..value.len() - 1]);
-        if elements.len() > 1 {
-            return format!(
-                "({})",
-                elements.into_iter()
-                    .map(canonical_csharp_tuple_element)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-        }
-    }
-
-    let mut result = String::with_capacity(value.len());
-    let chars: Vec<char> = value.chars().collect();
-    let mut index = 0;
-    while index < chars.len() {
-        let current = chars[index];
-        if current.is_whitespace() || current == '?' {
-            index += 1;
-            continue;
-        }
-        if chars[index..].starts_with(&['g', 'l', 'o', 'b', 'a', 'l', ':', ':']) {
-            index += 8;
-            continue;
-        }
-        if current == '_' || current == '@' || current.is_alphabetic() {
-            let start = index;
-            index += 1;
-            while index < chars.len()
-                && (chars[index] == '_' || chars[index].is_alphanumeric())
-            {
-                index += 1;
-            }
-            let identifier: String = chars[start..index].iter().collect();
-            result.push_str(canonical_csharp_identifier(&identifier));
-            continue;
-        }
-        result.push(current);
-        index += 1;
-    }
-    result
-}
-
-fn canonical_csharp_identifier(identifier: &str) -> &str {
-    match identifier {
-        "bool" => "System.Boolean",
-        "byte" => "System.Byte",
-        "sbyte" => "System.SByte",
-        "short" => "System.Int16",
-        "ushort" => "System.UInt16",
-        "int" => "System.Int32",
-        "uint" => "System.UInt32",
-        "long" => "System.Int64",
-        "ulong" => "System.UInt64",
-        "nint" => "System.IntPtr",
-        "nuint" => "System.UIntPtr",
-        "char" => "System.Char",
-        "float" => "System.Single",
-        "double" => "System.Double",
-        "decimal" => "System.Decimal",
-        "string" => "System.String",
-        "object" => "System.Object",
-        "void" => "System.Void",
-        other => other,
-    }
-}
-
-fn split_csharp_type_list(value: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut angle_depth = 0u32;
-    let mut bracket_depth = 0u32;
-    let mut paren_depth = 0u32;
-    for (index, character) in value.char_indices() {
-        match character {
-            '<' => angle_depth += 1,
-            '>' => angle_depth = angle_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            ',' if angle_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
-                parts.push(value[start..index].trim());
-                start = index + character.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(value[start..].trim());
-    parts
-}
-
-fn canonical_csharp_tuple_element(value: &str) -> String {
-    let mut angle_depth = 0u32;
-    let mut bracket_depth = 0u32;
-    let mut paren_depth = 0u32;
-    let mut last_space = None;
-    for (index, character) in value.char_indices() {
-        match character {
-            '<' => angle_depth += 1,
-            '>' => angle_depth = angle_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            _ if character.is_whitespace()
-                && angle_depth == 0
-                && bracket_depth == 0
-                && paren_depth == 0 => last_space = Some(index),
-            _ => {}
-        }
-    }
-    let type_part = last_space.and_then(|index| {
-        let suffix = value[index..].trim();
-        (!suffix.is_empty()
-            && suffix.chars().all(|character| character == '_' || character.is_alphanumeric()))
-            .then_some(value[..index].trim())
-    }).unwrap_or(value);
-    canonical_csharp_type(type_part)
 }
 
 fn type_evidence_from_text(type_text: &str) -> CSharpLocalTypeEvidence {
@@ -1010,14 +947,53 @@ fn extract_csharp_call_site_shape(
             .unwrap_or_default()
     };
 
+    let receiver_form = csharp_receiver_form(node, source, &receiver);
     CSharpLocalCallSiteShape {
         source_start: node.start_byte().min(u32::MAX as usize) as u32,
         source_end: node.end_byte().min(u32::MAX as usize) as u32,
         receiver,
+        receiver_form,
         base_receiver: csharp_invocation_has_base_receiver(node, source),
         self_receiver: csharp_invocation_has_self_receiver(node, source),
         method_generic_arity: csharp_call_generic_arity(node),
         arguments: extract_csharp_argument_shapes(node, source, field_types),
+    }
+}
+
+/// Tell a value receiver, which can bind to the `this` parameter of an extension
+/// method, from a type name.
+fn csharp_receiver_form(
+    node: tree_sitter::Node,
+    source: &[u8],
+    receiver_type: &CSharpLocalTypeEvidence,
+) -> CSharpReceiverForm {
+    if node.kind() != "invocation_expression" {
+        return CSharpReceiverForm::Implicit;
+    }
+    let Some(expression) = node.child(0) else {
+        return CSharpReceiverForm::Implicit;
+    };
+    let receiver = match expression.kind() {
+        "member_access_expression" | "conditional_access_expression" => {
+            find_child_by_field(expression, "expression").or_else(|| expression.child(0))
+        }
+        _ => None,
+    };
+    let Some(receiver) = receiver else {
+        return CSharpReceiverForm::Implicit;
+    };
+    let text = node_text(receiver, source).trim();
+    match receiver.kind() {
+        _ if text == "base" => CSharpReceiverForm::NotAValue,
+        "predefined_type" | "generic_name" => CSharpReceiverForm::NotAValue,
+        "alias_qualified_name" => CSharpReceiverForm::Name,
+        "identifier"
+            if matches!(receiver_type, CSharpLocalTypeEvidence::Unknown)
+                && text.trim_start_matches('@').starts_with(char::is_uppercase) =>
+        {
+            CSharpReceiverForm::Name
+        }
+        _ => CSharpReceiverForm::Value,
     }
 }
 

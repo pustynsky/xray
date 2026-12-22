@@ -1658,6 +1658,332 @@ fn test_csharp_by_value_overload_does_not_hide_interface_implementation() {
     assert_eq!(csharp_target_lines(source), [2, 5]);
 }
 
+/// `Caller` in `Binder` calls `Target`. Returns resolved lines, lines reported as
+/// ambiguous, and whether the answer claims to be exhaustive.
+fn csharp_caller_targets(source: &str) -> (Vec<u64>, Vec<u64>, bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Binding.cs", source);
+    let result = dispatch_tool(
+        &context,
+        "xray_callers",
+        &json!({ "method": ["Caller"], "class": "Binder", "direction": "down", "depth": 1 }),
+    );
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    let sorted_lines = |nodes: Vec<&Value>| {
+        let mut lines: Vec<_> = nodes.iter().map(|node| node["line"].as_u64().unwrap()).collect();
+        lines.sort_unstable();
+        lines
+    };
+    let targets: Vec<_> = output["callTree"].as_array().unwrap().iter()
+        .filter(|node| node["method"] == "Target")
+        .collect();
+    let resolved = targets.iter().copied().filter(|node| node["nodeKind"] == "callee").collect();
+    let ambiguous = targets.iter()
+        .filter(|node| node["nodeKind"] == "ambiguousCall")
+        .flat_map(|node| node["resolution"]["candidates"].as_array().unwrap())
+        .collect();
+    (
+        sorted_lines(resolved),
+        sorted_lines(ambiguous),
+        output["resultStatus"]["safeForExhaustiveClaims"].as_bool().unwrap(),
+    )
+}
+
+/// Extension methods start on line 2. `types` follow them on one line.
+fn csharp_extension_source(methods: &[&str], types: &str, parameters: &str, call: &str) -> String {
+    format!(
+        "static class Ext {{\n{}\n}}\n{types}\nclass Binder {{\n    public void Caller({parameters}) {{ {call}; }}\n}}\n",
+        methods.iter()
+            .map(|method| format!("    public static void {method} {{}}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+#[test]
+fn test_csharp_extension_call_on_value_resolves_to_extension_method() {
+    let types = "interface IItem {} class Base {} class Mid : Base {} class Item : Mid, IItem {} class Bag<T> {} class Items : List<Item> {}";
+    let cases = [
+        ("Target(this string value)", "string text", "text.Target()"),
+        ("Target(this string value)", "string text", "text?.Target()"),
+        ("Target(this string value)", "string text", "(text).Target()"),
+        ("Target(this string value, int count)", "string text", "text.Target(1)"),
+        ("Target(this string value, int count)", "string text", "text.Target(count: 1)"),
+        ("Target(this string value, int count = 1)", "string text", "text.Target()"),
+        ("Target(this string value, params int[] items)", "string text", "text.Target()"),
+        ("Target(this string value, params int[] items)", "string text", "text.Target(1, 2)"),
+        ("Target([NotNull] this string value)", "string text", "text.Target()"),
+        ("Target(this in Item value)", "Item item", "item.Target()"),
+        ("Target(this Item value)", "Item item", "item.Target()"),
+        ("Target(this Base value)", "Item item", "item.Target()"),
+        ("Target(this IItem value)", "Item item", "item.Target()"),
+        ("Target(this object value)", "Item item", "item.Target()"),
+        ("Target<T>(this T value)", "Item item", "item.Target()"),
+        ("Target<T>(this T value)", "Item item", "item.Target<Item>()"),
+        ("Target<T>(this IEnumerable<T> source)", "List<Item> items", "items.Target()"),
+        ("Target<T>(this IEnumerable<T> source)", "Item[] items", "items.Target()"),
+        ("Target<T>(this IEnumerable<T> source)", "Items items", "items.Target()"),
+        ("Target(this IEnumerable<int> source)", "List<int> items", "items.Target()"),
+        ("Target<K, V>(this Dictionary<K, V> source)", "Dictionary<string, Item> map", "map.Target()"),
+        ("Target<T>(this T[] source)", "int[] items", "items.Target()"),
+        ("Target(this Bag<int> bag)", "Bag<int> bag", "bag.Target()"),
+        ("Target(this Binder value)", "", "this.Target()"),
+        ("Target(this List<string> values)", "List<string> values", "values.Target()"),
+        ("Target(this IEnumerable values)", "List<int> values", "values.Target()"),
+        ("Target(this ICollection<int> values)", "HashSet<int> values", "values.Target()"),
+        ("Target<T>(this IEnumerable<T> source)", "Dictionary<string, Item> map", "map.Target()"),
+        ("Target(this IEnumerable<char> source)", "string text", "text.Target()"),
+        ("Target(this string value, object other)", "string text", "text.Target(Unknown())"),
+        // Every argument converts to `object`.
+        ("Target(this string value, params object[] items)", "string text", "text.Target(text, 1)"),
+        ("Target(this string value, object other)", "string text", "text.Target(text)"),
+        // The receiver type is unknown, so only the name and the arguments decide.
+        ("Target(this string value)", "string text", "text!.Target()"),
+        ("Target(this string value)", "Item item", "item.Name.Target()"),
+        ("Target(this string value)", "Item item", "item.GetName().Target()"),
+        ("Target(this string value)", "", "\"x\".Target()"),
+        ("Target(this string value, object other)", "Item item", "item.Name.Target(1)"),
+        // The static form keeps working.
+        ("Target(this string value)", "string text", "Ext.Target(text)"),
+        ("Target(this string value, int count)", "string text", "Ext.Target(text, 1)"),
+    ];
+    let mut failures = Vec::new();
+    for (method, parameters, call) in cases {
+        let actual = csharp_caller_targets(&csharp_extension_source(&[method], types, parameters, call));
+        if actual != (vec![2], vec![], true) {
+            failures.push(format!("`{method}`, `{parameters}`, `{call}`: {actual:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn test_csharp_extension_call_is_not_bound_when_it_cannot_apply() {
+    let types = "interface IItem {} class Item {} class Bag<T> {}";
+    let cases = [
+        ("Target(this int value)", "string text", "text.Target()"),
+        ("Target(this Item value)", "string text", "text.Target()"),
+        ("Target(this string value)", "Item item", "item.Target()"),
+        ("Target(this IItem value)", "Item item", "item.Target()"),
+        ("Target(this IItem value)", "List<Item> items", "items.Target()"),
+        ("Target(this Bag<string> bag)", "Bag<int> bag", "bag.Target()"),
+        ("Target<T>(this Bag<T> bag)", "Item item", "item.Target()"),
+        ("Target(this List<int> values)", "IEnumerable<int> values", "values.Target()"),
+        ("Target(this IEnumerable<string> values)", "List<int> values", "values.Target()"),
+        ("Target<T>(this T[] values)", "List<int> values", "values.Target()"),
+        ("Target(this string value)", "string text", "text.Target(1)"),
+        ("Target(this string value)", "string text", "text.Target(text)"),
+        ("Target(this string value, int count)", "string text", "text.Target()"),
+        ("Target(this string value)", "", "Target()"),
+        ("Target(this Binder value)", "", "Target()"),
+        ("Target(this object value)", "", "base.Target()"),
+        ("Target(this string value, string other)", "string text", "string.Target(text)"),
+        ("Target(this object value)", "dynamic item", "item.Target()"),
+    ];
+    let mut failures = Vec::new();
+    for (method, parameters, call) in cases {
+        let (resolved, ambiguous, _) =
+            csharp_caller_targets(&csharp_extension_source(&[method], types, parameters, call));
+        if !resolved.is_empty() || !ambiguous.is_empty() {
+            failures.push(format!("`{method}`, `{parameters}`, `{call}`: {resolved:?} {ambiguous:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn test_csharp_extension_call_with_unproven_receiver_is_ambiguous() {
+    let types = "interface IItem {} class Item : ExternalBase {}";
+    let cases = [
+        ("Target(this IItem value)", "Item item", "item.Target()"),
+        ("Target(this IItem value)", "External item", "item.Target()"),
+        ("Target(this IComparable value)", "string text", "text.Target()"),
+        ("Target<T>(this T value) where T : IItem", "Item item", "item.Target()"),
+        ("Target<T>(this IEnumerable<T> source) where T : IItem", "List<Item> items", "items.Target()"),
+        ("Target(this IEnumerable<object> source)", "List<Item> items", "items.Target()"),
+        ("Target(this IList values)", "List<Item> values", "values.Target()"),
+        // Argument conversions other than to `object` are not proven.
+        ("Target(this string value, long count)", "string text", "text.Target(1)"),
+        ("Target(this string value, Item other)", "string text, Other other", "text.Target(other)"),
+        ("Target<T>(this string value, T other)", "string text", "text.Target(text)"),
+        // `Name` may be an inherited property or a type.
+        ("Target(this string value)", "", "Name.Target()"),
+    ];
+    let mut failures = Vec::new();
+    for (method, parameters, call) in cases {
+        let actual = csharp_caller_targets(&csharp_extension_source(&[method], types, parameters, call));
+        if actual != (vec![], vec![2], false) {
+            failures.push(format!("`{method}`, `{parameters}`, `{call}`: {actual:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn test_csharp_extension_overload_with_closest_receiver_wins() {
+    let types = "class Base {} class Item : Base {}";
+    type Case<'a> = (&'a [&'a str], &'a str, &'a str, &'a [u64]);
+    let cases: [Case; 6] = [
+        (&["Target(this object value)", "Target(this Item value)"], "Item item", "item.Target()", &[3]),
+        (&["Target(this object value)", "Target(this Base value)"], "Item item", "item.Target()", &[3]),
+        (&["Target<T>(this T value)", "Target(this Item value)"], "Item item", "item.Target()", &[3]),
+        (&["Target<T>(this T value)", "Target(this Base value)"], "Item item", "item.Target()", &[2]),
+        (&["Target(this string value)", "Target(this string value, int count)"], "string text", "text.Target(1)", &[3]),
+        // The static form does not bind the longer overload to its receiver.
+        (&["Target(this string value)", "Target(this string value, string other)"], "string text", "Ext.Target(text)", &[2]),
+    ];
+    for (methods, parameters, call, expected) in cases {
+        let actual = csharp_caller_targets(&csharp_extension_source(methods, types, parameters, call));
+        assert_eq!(actual, (expected.to_vec(), vec![], true), "{methods:?}, `{call}`");
+    }
+
+    // The same extension method in two classes: `using` directives decide.
+    let source = csharp_extension_source(
+        &["Target(this Item value)"],
+        "class Item {} static class Other { public static void Target(this Item value) {} }",
+        "Item item",
+        "item.Target()",
+    );
+    assert_eq!(csharp_caller_targets(&source), (vec![], vec![2, 4], false));
+
+    // An exact argument type wins over a conversion, and a numeric conversion may
+    // win over a conversion to `object`.
+    let source = csharp_extension_source(
+        &["Target(this string value, object other)", "Target(this string value, int count)"],
+        "", "string text", "text.Target(1)",
+    );
+    assert_eq!(csharp_caller_targets(&source), (vec![3], vec![], true));
+    let source = csharp_extension_source(
+        &["Target(this string value, object other)", "Target(this string value, long count)"],
+        "", "string text", "text.Target(1)",
+    );
+    assert_eq!(csharp_caller_targets(&source), (vec![], vec![2, 3], false));
+
+    // A `this` parameter closer to the receiver competes with an exact argument
+    // type: here C# selects the generic method.
+    for closer in ["Target<T>(this Item value, T key)", "Target<T>(this Base value, T key)"] {
+        let source = csharp_extension_source(
+            &["Target(this object value, string key)", closer], types, "Item item", "item.Target(\"k\")",
+        );
+        assert_eq!(csharp_caller_targets(&source), (vec![], vec![2, 3], false), "`{closer}`");
+    }
+    // The exact argument type wins when its `this` parameter is at least as close.
+    for other in ["Target<T>(this Item value, T key)", "Target<T>(this object value, T key)"] {
+        let source = csharp_extension_source(
+            &["Target(this Item value, string key)", other], types, "Item item", "item.Target(\"k\")",
+        );
+        assert_eq!(csharp_caller_targets(&source), (vec![2], vec![], true), "`{other}`");
+    }
+
+    // Different other parameters: an argument of unknown type decides, not the receiver.
+    let source = csharp_extension_source(
+        &["Target(this Item value, int count)", "Target(this object value, string name)"],
+        types,
+        "Item item",
+        "item.Target(Unknown())",
+    );
+    assert_eq!(csharp_caller_targets(&source), (vec![], vec![2, 3], false));
+}
+
+/// Nothing is known about the type of `item.Name`, so a method that needs an
+/// argument conversion can be the target as well.
+#[test]
+fn test_csharp_extension_call_on_unknown_receiver_keeps_every_possible_target() {
+    let cases: [(&[&str], &str, &str, &[u64]); 5] = [
+        (&["Target(this string value)", "Target(this int value)"], "", "item.Name.Target()", &[2, 3]),
+        (&["Target(this string value, int count)", "Target(this Item value, long count)"], "", "item.Name.Target(1)", &[2, 3]),
+        (&["Target(this string value, int count)"], "class Label { public void Target(long count) {} }", "item.Name.Target(1)", &[2, 4]),
+        (&["Target(this string value, long count)"], "class Label { public void Target(double count) {} }", "item.Name.Target(1)", &[2, 4]),
+        (&["Target(this string value, object other)"], "class Label { public void Target(long count) {} }", "item.Name.Target(1)", &[2, 4]),
+    ];
+    for (methods, types, call, expected) in cases {
+        let actual = csharp_caller_targets(&csharp_extension_source(methods, types, "Item item", call));
+        assert_eq!(actual, (vec![], expected.to_vec(), false), "{methods:?}, `{types}`, `{call}`");
+    }
+
+    // A method that cannot take the argument does not compete.
+    let source = csharp_extension_source(
+        &["Target(this string value, int count)", "Target(this Item value, string text)"],
+        "class Label { public void Target(bool flag) {} }",
+        "Item item",
+        "item.Name.Target(1)",
+    );
+    assert_eq!(csharp_caller_targets(&source), (vec![2], vec![], true));
+}
+
+#[test]
+fn test_csharp_instance_method_wins_over_extension_method() {
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [u64], &'a [u64]);
+    let cases: [Case; 8] = [
+        ("Target(this Item value)", "class Item { public void Target() {} }", "item.Target()", &[4], &[]),
+        // Not applicable, so C# continues with extension methods.
+        ("Target(this Item value)", "class Item { public void Target(int count) {} }", "item.Target()", &[2], &[]),
+        // An unrelated type does not compete with the extension method.
+        ("Target(this Item value)", "class Item {} class Other { public void Target() {} }", "item.Target()", &[2], &[]),
+        // An inherited method wins, but the inheritance itself is reported as unproven.
+        ("Target(this Item value)", "class Item : Base {} class Base { public void Target() {} }", "item.Target()", &[], &[4]),
+        ("Target(this Item value, string text)", "class Item { public void Target(object value) {} }", "item.Target(\"a\")", &[], &[2, 4]),
+        ("Target(this Item value, string text)", "class Item { public void Target(int value) {} }", "item.Target(\"a\")", &[2], &[]),
+        // An exact instance method is not doubted because of a converted argument.
+        ("Target(this Item value, object other)", "class Item { public void Target(int value) {} }", "item.Target(1)", &[4], &[]),
+        // `1` converts to `long`, which this resolver does not prove.
+        ("Target(this Item value, int count)", "class Item { public void Target(long count) {} }", "item.Target(1)", &[], &[2, 4]),
+    ];
+    for (method, types, call, resolved, ambiguous) in cases {
+        let actual = csharp_caller_targets(&csharp_extension_source(&[method], types, "Item item", call));
+        assert_eq!(
+            actual,
+            (resolved.to_vec(), ambiguous.to_vec(), ambiguous.is_empty()),
+            "`{method}`, `{types}`, `{call}`"
+        );
+    }
+}
+
+#[test]
+fn test_csharp_extension_symbol_id_finds_instance_form_callers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let source = csharp_extension_source(
+        &["Target(this string value)", "Target(this Binder value)"],
+        "",
+        "string text",
+        "text.Target()",
+    );
+    let context = d20_callers_context(&root, "Binding.cs", &source);
+    for (signature, expected) in [("string value", 1), ("Binder value", 0)] {
+        let symbol_id = d20_symbol_id(&context, "Target", signature);
+        let result = dispatch_tool(
+            &context,
+            "xray_callers",
+            &json!({ "targets": [{ "symbolId": symbol_id }], "direction": "up", "depth": 1 }),
+        );
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["callTree"].as_array().unwrap().len(), expected, "{signature}: {output}");
+    }
+}
+
+#[test]
+fn test_csharp_attribute_argument_does_not_make_parameter_optional() {
+    for (parameter, optional) in [
+        ("[Range(1)] int value", false),
+        ("[Range(Min = 1)] int value", false),
+        ("[Range(Min = 1)] int value = 5", true),
+        ("int value = 5", true),
+        ("string value = \"a=b\"", true),
+    ] {
+        let source = format!(
+            "class Binder {{\n    private void Target({parameter}) {{}}\n    public void Caller() {{ Target(); }}\n}}\n",
+        );
+        let expected: &[u64] = if optional { &[2] } else { &[] };
+        assert_eq!(csharp_target_lines(&source), expected, "`{parameter}`");
+    }
+    let source = "class Binder {\n    void Target([Range(Min = 1)] int value) {}\n    void Target() {}\n    public void Caller() { Target(); }\n}\n";
+    assert_eq!(csharp_caller_targets(source), (vec![3], vec![], true));
+}
+
 #[test]
 fn test_d20_integer_suffix_selects_long_overload() {
     let temp = tempfile::tempdir().unwrap();

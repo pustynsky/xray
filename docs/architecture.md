@@ -739,6 +739,7 @@ src/
         ├── fast.rs           # handle_xray_fast
         ├── definitions.rs    # handle_xray_definitions + body/doccomment injection + audit
         ├── callers.rs        # handle_xray_callers + caller/callee tree builders + impactAnalysis
+        ├── csharp_receiver_types.rs # C# receiver types: extension method fit, inheritance
         ├── git.rs            # Git history MCP handlers (history/diff/authors/activity/blame/branch_status)
         ├── edit.rs           # handle_xray_edit — atomic multi-file edits, dryRun preview, sync reindex
         ├── xml_on_demand.rs  # XML/.csproj/.config on-demand parser (no persisted index)

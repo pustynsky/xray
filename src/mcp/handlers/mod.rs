@@ -2,6 +2,7 @@
 
 mod advisory_hints;
 mod callers;
+mod csharp_receiver_types;
 mod arg_validation;
 mod definitions;
 mod edit;
