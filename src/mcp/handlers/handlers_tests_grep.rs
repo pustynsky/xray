@@ -421,8 +421,10 @@ fn test_trigram_rebuild_skipped_when_file_filter_narrows_scope() {
         trigram_dirty: true,
         ..Default::default()
     };
+    let index_base = tempfile::tempdir().unwrap();
     let ctx = HandlerContextBuilder::new()
         .with_content_index(content_index)
+        .with_index_base(index_base.path().to_path_buf())
         .build();
     // lineRegex with file= filter — should NOT trigger trigram rebuild
     let result = dispatch_tool(&ctx, "xray_grep", &json!({
@@ -493,8 +495,10 @@ fn test_scoped_grep_finds_new_token_despite_stale_trigram() {
         // trigram is DEFAULT (empty) — simulates "stale" trigram
         ..Default::default()
     };
+    let index_base = tempfile::tempdir().unwrap();
     let ctx = HandlerContextBuilder::new()
         .with_content_index(content_index)
+        .with_index_base(index_base.path().to_path_buf())
         .build();
 
     // Scoped substring grep for the new token — must find it
@@ -1938,6 +1942,7 @@ fn test_xray_grep_cursor_walks_all_ranked_modes() {
     let ctx = HandlerContextBuilder::new()
         .with_content_index(content_index)
         .with_server_dir(root.to_string_lossy().to_string())
+        .with_index_base(root.join(".index"))
         .build();
     let queries = [
         ("token-regex", json!({ "terms": ["target.*"], "regex": true })),
@@ -2031,9 +2036,11 @@ fn test_xray_grep_sql_extension_filter() {
         ..Default::default()
     };
 
+    let index_base = tempfile::tempdir().unwrap();
     let ctx = HandlerContextBuilder::new()
         .with_content_index(index)
         .with_server_ext("cs,sql")
+        .with_index_base(index_base.path().to_path_buf())
         .build();
 
     let result = dispatch_tool(&ctx, "xray_grep", &json!({

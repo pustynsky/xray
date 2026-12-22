@@ -5,7 +5,7 @@
 #![allow(clippy::field_reassign_with_default)] // tests prefer mutate-after-default for readability
 
 use super::*;
-use super::handlers_test_utils::make_ctx_with_defs;
+use super::handlers_test_utils::{make_ctx_with_defs, make_isolated_ctx};
 use crate::Posting;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -725,9 +725,10 @@ fn test_dispatch_reindex_not_blocked_when_content_not_ready() {
     // It should proceed to execute (not return "already building").
     // This is critical for the workspace switch flow where content_ready=false
     // but no background build is running.
+    let (_tmp, ctx) = make_isolated_ctx();
     let ctx = HandlerContext {
         content_ready: Arc::new(AtomicBool::new(false)),
-        ..make_empty_ctx()
+        ..ctx
     };
     let result = dispatch_tool(&ctx, "xray_reindex", &json!({}));
     // Should succeed (not error), even though content_ready is false
@@ -767,9 +768,10 @@ fn test_reindex_sets_content_ready_true_after_completion() {
     // Regression test: when content_ready=false (e.g., after roots/list reset),
     // xray_reindex must set it back to true after loading the index.
     // Without this, xray_grep stays permanently blocked with "building" error.
+    let (_tmp, ctx) = make_isolated_ctx();
     let ctx = HandlerContext {
         content_ready: Arc::new(AtomicBool::new(false)),
-        ..make_empty_ctx()
+        ..ctx
     };
     assert!(!ctx.content_ready.load(std::sync::atomic::Ordering::Acquire));
     let result = dispatch_tool(&ctx, "xray_reindex", &json!({}));
@@ -782,9 +784,10 @@ fn test_reindex_sets_content_ready_true_after_completion() {
 fn test_dispatch_fast_while_content_index_building() {
     // xray_fast uses its own file-list index, NOT the content index.
     // It should work even when content index is still building.
+    let (_tmp, ctx) = make_isolated_ctx();
     let ctx = HandlerContext {
         content_ready: Arc::new(AtomicBool::new(false)),
-        ..make_empty_ctx()
+        ..ctx
     };
     let result = dispatch_tool(&ctx, "xray_fast", &json!({"pattern": ["foo"]}));
     assert!(!result.is_error,

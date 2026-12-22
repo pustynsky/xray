@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Update vulnerable dependencies.** Upgrade `serde_json` to 1.0.157 and `url` to
+  2.5.9 to resolve RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and
+  RUSTSEC-2026-0592. Replace the yanked `pin-project-lite` 0.2.16 with 0.2.19.
+
 - **Avoid a global trigram rebuild for narrowly scoped substring searches** ([#398](https://github.com/pustynsky/xray/issues/398)). Selective `ext=` and `dir=` queries can search the current tokens while trigrams are dirty or rebuilding. Broad scopes and line-regex searches keep their existing rebuild behavior.
 
 - **Report definition snapshot freshness in MCP.** Index-backed `xray_callers`

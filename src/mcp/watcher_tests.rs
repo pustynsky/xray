@@ -1204,6 +1204,7 @@ fn run_watcher_token_regex(
     let mut ctx = crate::mcp::handlers::HandlerContext::default();
     ctx.index = Arc::clone(index);
     ctx.server_ext = "cs".to_string();
+    ctx.index_base = std::path::Path::new(&index.read().unwrap().root).join(".index");
     let result = crate::mcp::handlers::dispatch_tool(&ctx, "xray_grep", &json!({
         "terms": [".*"],
         "regex": true,
