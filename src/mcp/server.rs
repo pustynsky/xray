@@ -125,6 +125,10 @@ fn handle_pending_response(raw: &Value, state: &mut ServerState, ctx: &HandlerCo
                                 // Successful switch: disarm the guard so its
                                 // Drop will not roll back the new state.
                                 state_guard.dismiss();
+                                drop(ws);
+                                if !code_xray::path_eq(&path, &old_dir) {
+                                    ctx.trigram_build_gate.stop_worker(false);
+                                }
                             }
                     if roots.len() > 1 {
                         warn!(count = roots.len(), "Multiple roots received, using first one");
@@ -764,6 +768,7 @@ fn shared_config_error(ctx: &HandlerContext, method: &str, params: &Option<Value
 
 pub(crate) fn save_indexes_on_shutdown(ctx: &HandlerContext) {
     use std::sync::atomic::Ordering;
+    ctx.trigram_build_gate.stop_worker(true);
 
     // Save content index
     if !ctx.content_ready.load(Ordering::Acquire) {

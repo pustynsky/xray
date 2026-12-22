@@ -1083,6 +1083,7 @@ impl TrigramDirtyTrigger {
 pub(crate) enum TrigramBuildTrigger {
     Startup,
     Edit,
+    Watcher,
     Query,
     Unknown,
 }
@@ -1092,6 +1093,7 @@ impl TrigramBuildTrigger {
         match self {
             Self::Startup => "startup",
             Self::Edit => "edit",
+            Self::Watcher => "watcher",
             Self::Query => "query",
             Self::Unknown => "unknown",
         }
@@ -1131,6 +1133,12 @@ pub struct TrigramRebuildGate {
     pub(crate) building: std::sync::Mutex<bool>,
     pub(crate) done: std::sync::Condvar,
     telemetry: std::sync::Mutex<TrigramTelemetry>,
+    pub(super) worker: std::sync::Mutex<super::grep::TrigramWorker>,
+    pub(super) wake: std::sync::Condvar,
+    #[cfg(test)]
+    pub(crate) after_snapshot: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(crate) attempts: std::sync::atomic::AtomicUsize,
 }
 
 impl TrigramRebuildGate {
@@ -1139,6 +1147,12 @@ impl TrigramRebuildGate {
             building: std::sync::Mutex::new(false),
             done: std::sync::Condvar::new(),
             telemetry: std::sync::Mutex::new(TrigramTelemetry::default()),
+            worker: Default::default(),
+            wake: Default::default(),
+            #[cfg(test)]
+            after_snapshot: Default::default(),
+            #[cfg(test)]
+            attempts: Default::default(),
         }
     }
 

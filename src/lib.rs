@@ -796,6 +796,9 @@ pub struct ContentIndex {
     /// Whether the trigram index needs rebuilding before next substring search
     #[serde(default)]
     pub trigram_dirty: bool,
+    /// Process-local identity for a dirty token snapshot. Never persisted.
+    #[serde(skip)]
+    pub trigram_generation: u64,
     /// Path → file_id lookup (populated with --watch)
     #[serde(default)]
     pub path_to_id: Option<HashMap<PathBuf, u32>>,
@@ -817,6 +820,18 @@ pub struct ContentIndex {
     pub respect_git_exclude: bool,
     pub hidden: bool,
     pub no_ignore: bool,
+}
+
+impl ContentIndex {
+    pub fn invalidate_trigram(&mut self) {
+        self.trigram_generation = Self::next_trigram_generation();
+        self.trigram_dirty = true;
+    }
+
+    fn next_trigram_generation() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 // `ContentIndex::clone()` is used by periodic autosave to take a snapshot
@@ -843,6 +858,7 @@ impl Clone for ContentIndex {
             file_token_counts: self.file_token_counts.clone(),
             trigram: self.trigram.clone(),
             trigram_dirty: self.trigram_dirty,
+            trigram_generation: Self::next_trigram_generation(),
             path_to_id: self.path_to_id.clone(),
             read_errors: self.read_errors,
             lossy_file_count: self.lossy_file_count,
@@ -971,6 +987,7 @@ impl ContentIndex {
             file_token_counts: head.file_token_counts,
             trigram: head.trigram,
             trigram_dirty: head.trigram_dirty,
+            trigram_generation: Self::next_trigram_generation(),
             path_to_id: head.path_to_id,
             read_errors: head.read_errors,
             lossy_file_count: head.lossy_file_count,
@@ -1129,6 +1146,7 @@ impl Default for ContentIndex {
             file_token_counts: Vec::new(),
             trigram: TrigramIndex::default(),
             trigram_dirty: false,
+            trigram_generation: Self::next_trigram_generation(),
             path_to_id: None,
             read_errors: 0,
             lossy_file_count: 0,

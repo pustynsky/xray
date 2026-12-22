@@ -32,6 +32,11 @@
   changing source files. Existing timeout, size-limit and skipped-file behavior
   remain unchanged; see [definition-cache recovery](docs/storage.md#definition-cache-recovery).
 
+- **Rebuild substring indexes after watcher updates (#399).** File saves and
+  `xray_edit` share a debounced background rebuild. Wide searches can still
+  rebuild on demand, and checkpoints stay dirty until publication.
+
+
 ## 0.10.1 (2026-11-07)
 
 - **Clarify source-reading guidance.** Read identified symbols directly; use

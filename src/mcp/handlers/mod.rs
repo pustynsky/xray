@@ -10,7 +10,7 @@ mod fast;
 mod git;
 mod grep;
 pub(crate) mod token_regex;
-pub(crate) use grep::{start_warm_trigram_index, warm_trigram_index};
+pub(crate) use grep::{schedule_watcher_trigram, start_warm_trigram_index, warm_trigram_index};
 pub(crate) mod utils;
 mod body_delivery;
 pub(crate) use body_delivery::transport_limit as response_transport_limit;
@@ -2838,6 +2838,9 @@ fn complete_workspace_reindex(
     content_primary: bool,
     filters_changed: bool,
 ) -> Option<&'static str> {
+    if completion_needed {
+        ctx.trigram_build_gate.stop_worker(false);
+    }
     let companion_action = if completion_needed {
         if content_primary {
             cross_load_definition_index_at_generation(ctx, dir, generation)

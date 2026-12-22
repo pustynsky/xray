@@ -233,7 +233,10 @@ build_content_index() → save to disk → drop(build result)
 
 Building creates many temporary allocations that fragment the heap. Reloading from the serialized binary gives compact contiguous memory, saving ~1.5 GB of RAM. The same pattern is used for the definition index.
 
-**Trigram pre-warm:** After the content index is loaded (from disk or background build), a separate thread reads the index under a read lock to build the trigram index eagerly. This eliminates the cold-start penalty on the first substring search query.
+**Trigram pre-warm:** Cache startup snapshots dirty token keys synchronously
+before reverse-map initialization, then builds offline. The same gate protects
+startup, edits, watcher work and queries. Dirty stays set until publication;
+failed spawn or panic releases the gate without marking stale tokens ready.
 
 ## Phase 3: File Watcher
 
@@ -330,7 +333,14 @@ When multiple files change at once (git pull, branch switch), the watcher uses `
 | 300 files (git pull) | ~30s (300 scans)       | ~500ms (1 scan)              |
 | 10K files (checkout) | ~120s (10K scans)      | ~500ms (1 scan)              |
 
-After the batch purge, dirty files are re-tokenized individually via `reindex_file_after_purge()`. The trigram index is marked dirty and rebuilt lazily on the next substring search.
+Applied content changes invalidate the trigram and signal a shared worker. It
+coalesces saves until 1 s of quiet or 15 s of pending work. It releases the gate
+after one attempt, even when the snapshot lost a generation race. A pending
+update schedules one more attempt; a clean index needs no work. The worker exits
+when idle. Workspace changes cancel pending work and join outside index locks;
+shutdown closes scheduling and joins before saving. Both transitions may wait
+for one full build already in progress. Wide queries can rebuild on
+demand or scan the current dictionary if an update raced their snapshot.
 
 ### Dual Index Updates
 
@@ -500,7 +510,7 @@ acquisitions are reserved for single-lock paths and tests.
 
 | Data              | Owner                                       | Synchronization                             | Invariant                                                                                |
 | ----------------- | ------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `ContentIndex`    | `Arc<RwLock<ContentIndex>>`                 | Read: server thread, trigram warmup. Write: watcher thread, background build thread (once at startup). | Inverted index + file metadata always consistent within a single write lock acquisition. |
+| `ContentIndex` | `Arc<RwLock<ContentIndex>>` | Readers include trigram snapshot and page-in. Writers include content publication, updates and trigram swap. | Dirty and token generation change together under the write lock. |
 | `DefinitionIndex` | `Arc<RwLock<DefinitionIndex>>`              | Same as ContentIndex.                       | Multi-indexes (name, kind, attr, etc.) always consistent within a single write.          |
 | `GitHistoryCache` | `Arc<RwLock<Option<GitHistoryCache>>>`      | Write: background build thread (once). Read: server thread (git tools). | `Option<T>` — `None` until cache is built; git tools fall back to CLI when unavailable. |
 | `content_ready`   | `Arc<AtomicBool>`                           | Write: background build thread (once). Read: server thread (every dispatch). | `Ordering::Release` on write, `Ordering::Acquire` on read — guarantees index data is visible. |

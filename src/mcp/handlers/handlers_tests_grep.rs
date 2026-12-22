@@ -585,6 +585,167 @@ fn selective_substring_fixture() -> (HandlerContext, tempfile::TempDir) {
 }
 
 #[test]
+fn trigram_race_parallel_queries_share_watcher_build() {
+    let (ctx, _tmp) = trigram_race_fixture();
+    let (started, entered) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *ctx.trigram_build_gate.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        resume.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }));
+    watcher_save(&ctx, "UpdatedFromWatcher");
+    entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let barrier = std::sync::Barrier::new(5);
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| {
+                barrier.wait();
+                let out = regex_queue_output(&ctx, &json!({"terms":["fromwatcher"], "substring":true}));
+                assert_eq!(out["files"].as_array().unwrap().len(), 1);
+            });
+        }
+        barrier.wait();
+        release.send(()).unwrap();
+    });
+    wait_for_watcher_trigram(&ctx, 1);
+}
+
+#[test]
+fn trigram_race_switch_cancels_pending_and_shutdown_joins() {
+    let (ctx, _tmp) = trigram_race_fixture();
+    watcher_save(&ctx, "OldWorkspace");
+    let gate = &ctx.trigram_build_gate;
+    gate.stop_worker(false);
+    assert_eq!(gate.attempts.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let (started, entered) = std::sync::mpsc::channel();
+    *gate.after_snapshot.lock().unwrap() = Some(Box::new(move || started.send(()).unwrap()));
+    watcher_save(&ctx, "NewWorkspace");
+    entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    crate::mcp::server::save_indexes_on_shutdown(&ctx);
+    assert!(!gate.is_building());
+    assert_eq!(Arc::strong_count(gate), 1);
+    assert!(!ctx.index.read().unwrap().trigram_dirty);
+}
+
+#[test]
+fn trigram_race_wide_query_uses_current_snapshot_after_discard() {
+    for request in [
+        json!({"terms":["duringbuild"], "substring":true}),
+        json!({"terms":["^AddedDuringBuild$"], "lineRegex":true}),
+    ] {
+        let (ctx, _tmp) = trigram_race_fixture();
+        let ctx = Arc::new(ctx);
+        let writer = Arc::clone(&ctx);
+        *ctx.trigram_build_gate.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+            watcher_save(&writer, "AddedDuringBuild");
+        }));
+        let out = regex_queue_output(&ctx, &request);
+        assert_eq!(out["files"].as_array().unwrap().len(), 1, "{request}: {out}");
+        let gate = &ctx.trigram_build_gate;
+        assert_eq!(gate.attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        gate.stop_worker(true);
+        assert!(ctx.index.read().unwrap().trigram_dirty);
+        assert_eq!(Arc::strong_count(gate), 1);
+    }
+}
+
+fn trigram_race_fixture() -> (HandlerContext, tempfile::TempDir) {
+    let (mut ctx, tmp) = selective_substring_fixture();
+    ctx.index_base = tmp.path().join("indexes");
+    ctx.index.write().unwrap().format_version = code_xray::CONTENT_INDEX_VERSION;
+    ctx.index.write().unwrap().root = crate::clean_path(&tmp.path().canonicalize().unwrap().to_string_lossy());
+    (ctx, tmp)
+}
+
+fn watcher_save(ctx: &HandlerContext, token: &str) {
+    let path = std::path::PathBuf::from(&ctx.index.read().unwrap().files[0]);
+    std::fs::write(&path, token).unwrap();
+    assert!(crate::mcp::watcher::process_batch(
+        &ctx.index, &None, &mut [path].into_iter().collect(), &mut Default::default(),
+        &ctx.trigram_build_gate,
+    ));
+}
+
+#[test]
+fn trigram_race_checkpoint_reloads_dirty() {
+    let (ctx, _tmp) = trigram_race_fixture();
+    let index = Arc::clone(&ctx.index);
+    let base = ctx.index_base.clone();
+    *ctx.trigram_build_gate.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+        crate::save_content_index(&index.read().unwrap(), &base).unwrap();
+    }));
+    super::grep::warm_trigram_index(&ctx.index, &ctx.trigram_build_gate);
+    let idx = ctx.index.read().unwrap();
+    let saved = crate::load_content_index(&idx.root, &idx.extensions.join(","), &ctx.index_base).unwrap();
+    assert!(saved.trigram_dirty);
+    drop(idx);
+    *ctx.index.write().unwrap() = saved;
+    let out = regex_queue_output(&ctx, &json!({"terms":["brandnewneedle"], "substring":true}));
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn trigram_race_replacement_rejects_old_tokens() {
+    let (ctx, _tmp) = trigram_race_fixture();
+    let index = Arc::clone(&ctx.index);
+    *ctx.trigram_build_gate.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+        *index.write().unwrap() = ContentIndex::default();
+    }));
+    super::grep::warm_trigram_index(&ctx.index, &ctx.trigram_build_gate);
+    assert!(ctx.index.read().unwrap().trigram.tokens.is_empty());
+}
+
+#[test]
+fn trigram_race_panic_preserves_dirty_and_releases_gate() {
+    let (ctx, _tmp) = trigram_race_fixture();
+    *ctx.trigram_build_gate.after_snapshot.lock().unwrap() = Some(Box::new(|| panic!("injected")));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::grep::warm_trigram_index(&ctx.index, &ctx.trigram_build_gate);
+    }));
+    assert!(result.is_err());
+    assert!(!ctx.trigram_build_gate.is_building());
+    assert!(ctx.index.read().unwrap().trigram_dirty);
+}
+
+#[test]
+fn trigram_race_update_yields_then_rebuilds_once() {
+    let (ctx, _tmp) = trigram_race_fixture();
+    let ctx = Arc::new(ctx);
+    let writer = Arc::clone(&ctx);
+    *ctx.trigram_build_gate.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+        watcher_save(&writer, "LateArrivalNeedle");
+    }));
+    super::grep::warm_trigram_index(&ctx.index, &ctx.trigram_build_gate);
+    assert_eq!(ctx.trigram_build_gate.attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(!ctx.trigram_build_gate.is_building());
+    wait_for_watcher_trigram(&ctx, 2);
+    let out = regex_queue_output(&ctx, &json!({"terms":["arrivalneedle"], "substring":true}));
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+}
+
+fn wait_for_watcher_trigram(ctx: &HandlerContext, attempts: usize) {
+    let gate = &ctx.trigram_build_gate;
+    let (busy, _) = gate.done.wait_timeout_while(gate.building.lock().unwrap(),
+        std::time::Duration::from_secs(5), |busy| {
+            *busy || gate.attempts.load(std::sync::atomic::Ordering::Relaxed) < attempts
+        }).unwrap();
+    assert!(!*busy);
+    drop(busy);
+    let state = gate.snapshot(&ctx.index);
+    assert_eq!(state.status.as_str(), "ready");
+    assert_eq!(state.last_build_trigger.as_str(), "watcher");
+    assert_eq!(gate.attempts.load(std::sync::atomic::Ordering::Relaxed), attempts);
+}
+
+#[test]
+fn trigram_race_burst_ready_without_query() {
+    let (ctx, _tmp) = trigram_race_fixture();
+    for n in 0..10 { watcher_save(&ctx, &format!("NewToken{n}")); }
+    wait_for_watcher_trigram(&ctx, 1);
+}
+
+
+#[test]
 fn test_selective_substring_scopes_skip_dirty_trigram_and_preserve_mixed_pages() {
     for scope in [json!({"ext": ["csproj"]}), json!({"dir": "projects"})] {
         let (ctx, _tmp) = selective_substring_fixture();
@@ -738,19 +899,16 @@ fn test_xray_edit_schedules_background_trigram_rebuild() {
     let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
     assert_eq!(output["contentIndexUpdated"], true);
 
-    let mut rebuilt = false;
-    for _ in 0..100 {
-        {
-            let idx = ctx.index.read().unwrap();
-            rebuilt = !idx.trigram_dirty && idx.trigram.tokens.iter().any(|token| token == "afterneedle");
-            if rebuilt {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-
-    assert!(rebuilt, "background rebuild should publish a clean trigram containing the edited token");
+    let gate = &ctx.trigram_build_gate;
+    let (busy, _) = gate.done.wait_timeout_while(gate.building.lock().unwrap(),
+        std::time::Duration::from_secs(5), |busy| {
+            *busy || gate.attempts.load(std::sync::atomic::Ordering::Relaxed) == 0
+        }).unwrap();
+    assert!(!*busy);
+    drop(busy);
+    let idx = ctx.index.read().unwrap();
+    assert!(!idx.trigram_dirty && idx.trigram.tokens.iter().any(|token| token == "afterneedle"));
+    drop(idx);
     let trigram = ctx.trigram_build_gate.snapshot(&ctx.index);
     assert_eq!(trigram.last_dirty_trigger, super::utils::TrigramDirtyTrigger::Edit);
     assert_eq!(trigram.last_build_trigger, super::utils::TrigramBuildTrigger::Edit);
@@ -1170,16 +1328,10 @@ fn make_e2e_substring_ctx() -> (HandlerContext, std::path::PathBuf) {
     cleanup_tmp(&tmp_dir);
 }
 
-/// Regression: `start_warm_trigram_index` (the split-phase wrapper used by
-/// `cmd_serve` cache-load) must do phase-1 (snapshot + clear dirty)
-/// synchronously on the caller thread AND release the single-flight gate
-/// after the bg thread completes — not leave it latched. We assert (a)
-/// dirty bit is cleared synchronously before return, and (b) within a
-/// short bound the gate becomes releasable again, proving the bg thread
-/// reached its `TrigramBuildGuard` drop.
-#[test] fn start_warm_trigram_index_clears_dirty_sync_and_releases_gate() {
+#[test]
+fn start_warm_trigram_index_preserves_dirty_until_publication() {
     use std::io::Write;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let (ctx, tmp_dir) = make_e2e_substring_ctx();
     {
         let mut idx = ctx.index.write().unwrap();
@@ -1199,29 +1351,19 @@ fn make_e2e_substring_ctx() -> (HandlerContext, std::path::PathBuf) {
         idx.trigram_dirty = true;
     }
 
+    let (entered, snapshot) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *ctx.trigram_build_gate.after_snapshot.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
     crate::mcp::handlers::start_warm_trigram_index(&ctx.index, &ctx.trigram_build_gate);
-
-    // Phase-1 sync invariant: dirty bit MUST be cleared on this thread
-    // before the call returns. If this assertion races, the split-phase
-    // sync contract is broken.
-    assert!(
-        !ctx.index.read().unwrap().trigram_dirty,
-        "start_warm_trigram_index must clear trigram_dirty synchronously on caller thread",
-    );
-
-    // Bg thread must release the gate within a short bound.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let busy = *ctx.trigram_build_gate.building.lock().unwrap();
-        if !busy {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "start_warm_trigram_index bg thread did not release the gate within 5s — gate is latched",
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(ctx.index.read().unwrap().trigram_dirty);
+    assert!(ctx.trigram_build_gate.is_building());
+    release.send(()).unwrap();
+    ctx.trigram_build_gate.stop_worker(true);
+    assert!(!ctx.trigram_build_gate.is_building());
 
     // After bg completes, the trigram must contain the new token (proves
     // the rebuild actually ran, not just dirty-cleared).
