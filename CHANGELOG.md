@@ -7,6 +7,18 @@
   modified or deleted), its first letter was cut off: `HANGELOG.md` instead of
   `CHANGELOG.md`.
 
+- **Report exact file names from Git.** `xray_git_activity` without the cache no
+  longer returns quoted and escaped names for non-ASCII files or drops leading
+  and trailing spaces, so `includeDeleted` no longer lists such live files as
+  deleted
+  ([#471](https://github.com/pustynsky/xray/issues/471)). `dirtyFiles` in
+  `xray_branch_status` also uses exact names and lists a renamed file once, under
+  its new path, instead of `old -> new`.
+
+- **Support SHA-256 repositories in `xray_git_blame`** ([#475](https://github.com/pustynsky/xray/issues/475)).
+  Blame returned an empty successful result there. Output that cannot be parsed
+  is now reported as an error.
+
 - **Update vulnerable dependencies.** Upgrade `serde_json` to 1.0.157 and `url` to
   2.5.9 to resolve RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and
   RUSTSEC-2026-0592. Replace the yanked `pin-project-lite` 0.2.16 with 0.2.19.

@@ -1448,7 +1448,7 @@ fn handle_branch_status(_ctx: &HandlerContext, args: &Value) -> ToolCallResult {
 
 /// Run a git command in the given repo directory and return its stdout without
 /// trailing whitespace. Leading whitespace is kept: `git status --porcelain`
-/// lines can start with a significant space.
+/// entries can start with a significant space.
 fn run_git_command(repo: &str, args: &[&str]) -> Result<String, String> {
     let output = crate::background_command("git")
         .args(args)
@@ -1686,24 +1686,26 @@ fn count_left_right(repo: &str, remote_ref: &str) -> (Option<u64>, Option<u64>) 
     }
 }
 
-/// Get list of dirty (uncommitted) files via `git status --porcelain`.
+/// Get list of dirty (uncommitted) files via `git status --porcelain -z`.
+/// A renamed or copied file is listed once, under its new path.
 fn get_dirty_files(repo: &str) -> Vec<String> {
-    match run_git_command(repo, &["status", "--porcelain"]) {
-        Ok(output) => {
-            if output.is_empty() {
-                Vec::new()
-            } else {
-                output
-                    .lines()
-                    .map(|line| {
-                        // git status --porcelain format: "XY filename" (first 3 chars are status + space)
-                        if line.len() > 3 { line[3..].to_string() } else { line.to_string() }
-                    })
-                    .collect()
-            }
+    let Ok(output) = run_git_command(repo, &["status", "--porcelain", "-z"]) else {
+        return Vec::new();
+    };
+
+    let mut files = Vec::new();
+    let mut entries = output.split('\0');
+    while let Some(entry) = entries.next() {
+        // "XY <path>"; renames and copies are followed by the original path.
+        let (Some(status), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        files.push(path.to_string());
+        if status.contains(['R', 'C']) {
+            entries.next();
         }
-        Err(_) => Vec::new(),
     }
+    files
 }
 
 /// Get fetch info: ISO timestamp, human-readable age, and warning if stale.

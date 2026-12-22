@@ -2000,6 +2000,8 @@ Shows whether you're on the right branch before investigating production bugs. R
 }
 ```
 
+`dirtyFiles` contains exact file names. A renamed file is listed once, under its new path.
+
 ### Fetch age warning thresholds
 
 | Time since last fetch | Warning |
