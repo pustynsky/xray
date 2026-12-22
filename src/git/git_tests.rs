@@ -359,6 +359,54 @@ fn test_repo_activity_bad_repo() {
     assert!(result.is_err(), "Should fail for nonexistent repo");
 }
 
+#[test]
+fn test_repo_activity_preserves_exact_file_names_and_commit_mapping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    run_git(repo, &["init", "--quiet", "-b", "main"]);
+    run_git(repo, &["config", "commit.gpgsign", "false"]);
+    run_git(repo, &["config", "core.quotepath", "true"]);
+
+    let mut names = vec!["plain.rs", " leading.rs", "two words.rs", "пример.rs"];
+    if cfg!(unix) {
+        names.extend(["trailing.rs ", "line\n\nbreak.rs", "quote\".rs"]);
+    }
+    for name in &names {
+        std::fs::write(repo.join(name), "first\n").unwrap();
+    }
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "--quiet", "-m", "first"]);
+    run_git(repo, &["commit", "--quiet", "--allow-empty", "-m", "empty"]);
+    run_git(repo, &["checkout", "--quiet", "-b", "side"]);
+    std::fs::write(repo.join("side.rs"), "side\n").unwrap();
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "--quiet", "-m", "side"]);
+    run_git(repo, &["checkout", "--quiet", "main"]);
+    std::fs::write(repo.join("plain.rs"), "second\n").unwrap();
+    run_git(repo, &["commit", "--quiet", "-am", "second"]);
+    run_git(repo, &["merge", "--quiet", "--no-ff", "-m", "merge", "side"]);
+
+    let filter = DateFilter { from_date: None, to_date: None };
+    let (files, commits) =
+        repo_activity(repo.to_str().unwrap(), &filter, None, None, None).unwrap();
+
+    assert_eq!(commits, 5);
+    let actual: std::collections::HashSet<String> = files.keys().cloned().collect();
+    assert_eq!(actual, list_tracked_files_under(repo.to_str().unwrap(), ""));
+    let subjects = |name: &str| -> Vec<&str> {
+        files[name].iter().map(|commit| commit.message.as_str()).collect()
+    };
+    assert_eq!(subjects("plain.rs"), ["second", "first"]);
+    assert_eq!(subjects("side.rs"), ["side"]);
+    for name in &names[1..] {
+        assert_eq!(subjects(name), ["first"], "{name:?}");
+    }
+
+    let (scoped, _) =
+        repo_activity(repo.to_str().unwrap(), &filter, None, None, Some("пример.rs")).unwrap();
+    assert_eq!(scoped.keys().collect::<Vec<_>>(), ["пример.rs"]);
+}
+
 // ─── Commit info field tests ────────────────────────────────────────
 
 #[test]
@@ -513,6 +561,13 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 2 2\n\
     // Both should have Alice's info (reused from cache of first occurrence)
     assert_eq!(lines[1].author_name, "Alice");
     assert_eq!(lines[1].author_email, "alice@example.com");
+}
+
+#[test]
+fn test_parse_blame_porcelain_rejects_output_without_records() {
+    let error = parse_blame_porcelain("abc123 1 1 1\nauthor Alice\n\tlet x = 42;\n")
+        .expect_err("unrecognized output must not look like an empty blame");
+    assert!(error.contains("git blame"), "got: {error}");
 }
 
 #[test]

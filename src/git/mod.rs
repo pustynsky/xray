@@ -781,7 +781,10 @@ pub fn repo_activity(
     cmd.current_dir(repo_path)
         .arg("log")
         .arg(format!("--format={}", format))
-        .arg("--name-only");
+        .arg("--name-only")
+        .arg("-z")
+        // `log.showSignature` would mix signature text into the records.
+        .arg("--no-show-signature");
 
     add_date_args(&mut cmd, filter);
 
@@ -802,32 +805,32 @@ pub fn repo_activity(
     let mut file_history: HashMap<String, Vec<CommitInfo>> = HashMap::new();
     let mut commits_processed = 0u64;
 
-    // Parse output: each record starts with RECORD_SEP, followed by commit info,
-    // then blank line, then file names (one per line)
-    for record in output.split(RECORD_SEP) {
-        let record = record.trim();
-        if record.is_empty() {
+    // With -z every commit header and file name ends with NUL. Git puts one
+    // newline between a header and its first file name; everything else in a
+    // name, including spaces and newlines, belongs to the name.
+    let mut current_commit: Option<CommitInfo> = None;
+    let mut after_header = false;
+    for token in output.split('\0') {
+        if let Some(info) = token.strip_prefix(RECORD_SEP).and_then(parse_commit_record) {
+            commits_processed += 1;
+            current_commit = Some(info);
+            after_header = true;
             continue;
         }
 
-        // Split at blank line: first part is commit info, rest is file list
-        let parts: Vec<&str> = record.splitn(2, "\n\n").collect();
-
-        let commit_info_str = parts[0];
-        let file_list_str = if parts.len() > 1 { parts[1] } else { "" };
-
-        if let Some(info) = parse_commit_record(commit_info_str) {
-            commits_processed += 1;
-
-            for file_line in file_list_str.lines() {
-                let file_path = file_line.trim();
-                if !file_path.is_empty() {
-                    file_history
-                        .entry(file_path.to_string())
-                        .or_default()
-                        .push(info.clone());
-                }
-            }
+        let file_path = if after_header {
+            token.strip_prefix('\n').unwrap_or(token)
+        } else {
+            token
+        };
+        after_header = false;
+        if let Some(info) = &current_commit
+            && !file_path.is_empty()
+        {
+            file_history
+                .entry(file_path.to_string())
+                .or_default()
+                .push(info.clone());
         }
     }
 
@@ -1460,8 +1463,8 @@ pub(crate) fn parse_blame_porcelain(output: &str) -> Result<Vec<BlameLine>, Stri
         }
 
         let hash = parts[0];
-        // Validate it looks like a hash (40 hex chars)
-        if hash.len() != 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Validate it looks like a full hash (SHA-1 or SHA-256)
+        if !matches!(hash.len(), 40 | 64) || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
 
@@ -1526,6 +1529,10 @@ pub(crate) fn parse_blame_porcelain(output: &str) -> Result<Vec<BlameLine>, Stri
             date,
             content,
         });
+    }
+
+    if results.is_empty() && !output.trim().is_empty() {
+        return Err("git blame returned output in an unrecognized format".to_string());
     }
 
     Ok(results)

@@ -1339,6 +1339,82 @@ fn test_branch_status_keeps_full_name_of_first_unstaged_file() {
 }
 
 #[test]
+fn test_branch_status_reports_exact_dirty_file_names() {
+    let (_temp, repo, _head) = make_revision_status_repo();
+    git_in(&repo, &["config", "core.quotepath", "true"]);
+    git_in(&repo, &["config", "status.renames", "true"]);
+    std::fs::write(repo.join(" leading.txt"), "first\n").unwrap();
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "--quiet", "-m", "leading"]);
+
+    std::fs::write(repo.join(" leading.txt"), "changed\n").unwrap();
+    git_in(&repo, &["mv", "revision.txt", "new name.txt"]);
+    std::fs::write(repo.join("пример.txt"), "untracked\n").unwrap();
+
+    let output = branch_status_output(&repo, None);
+    assert_eq!(
+        output["dirtyFiles"],
+        json!([" leading.txt", "new name.txt", "пример.txt"])
+    );
+    assert_eq!(output["dirtyFileCount"], 3);
+}
+
+#[test]
+fn test_git_activity_cli_include_deleted_keeps_live_unicode_file_out() {
+    let (_temp, repo, _head) = make_revision_status_repo();
+    git_in(&repo, &["config", "core.quotepath", "true"]);
+    std::fs::write(repo.join("живой.txt"), "live\n").unwrap();
+    std::fs::write(repo.join("удалён.txt"), "deleted\n").unwrap();
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "--quiet", "-m", "add"]);
+    git_in(&repo, &["rm", "--quiet", "удалён.txt"]);
+    git_in(&repo, &["commit", "--quiet", "-m", "remove"]);
+
+    let result = handle_git_activity(
+        &make_git_test_ctx(),
+        &json!({ "repo": repo.to_string_lossy(), "noCache": true, "includeDeleted": true }),
+    );
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    let paths: Vec<_> = output["activity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["удалён.txt"]);
+}
+
+#[test]
+fn test_git_blame_returns_lines_from_sha256_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    git_in(&repo, &["init", "--quiet", "-b", "main", "--object-format=sha256"]);
+    let head = commit_revision(&repo, "first\nsecond\n", "add");
+    assert_eq!(head.len(), 64);
+
+    let result = handle_git_blame(
+        &make_git_test_ctx(),
+        &json!({
+            "repo": repo.to_string_lossy(),
+            "file": "revision.txt",
+            "startLine": 1,
+            "endLine": 2,
+        }),
+    );
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    let blame = output["blame"].as_array().unwrap();
+    assert_eq!(blame.len(), 2);
+    for (entry, content) in blame.iter().zip(["first", "second"]) {
+        assert_eq!(entry["content"], content);
+        assert_eq!(entry["hash"], head[..8]);
+        assert_ne!(entry["author"], "");
+    }
+    assert_eq!(output["summary"]["uniqueCommits"], 1);
+}
+
+#[test]
 fn test_branch_status_expected_ref_unresolved() {
     let (_temp, repo, head) = make_revision_status_repo();
     let output = branch_status_output(&repo, Some("refs/heads/missing"));
