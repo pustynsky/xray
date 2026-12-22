@@ -95,7 +95,7 @@ function Assert-CiResults {
         throw "CI classification returned an invalid mode: '$mode'."
     }
 
-    $jobs = @('setup', 'clippy', 'test-windows', 'test-ubuntu',
+    $jobs = @('setup', 'clippy', 'build-windows', 'test-windows', 'test-ubuntu',
         'setup-integration', 'feature-matrix', 'audit', 'deny')
     if (@($Needs.PSObject.Properties).Count -ne ($jobs.Count + 1)) {
         throw 'CI gate received an unexpected dependency set.'

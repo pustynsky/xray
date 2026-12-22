@@ -74,7 +74,7 @@ function New-Needs {
             outputs = [pscustomobject]@{ mode = $Mode }
         }
     }
-    foreach ($job in @('setup', 'clippy', 'test-windows', 'test-ubuntu',
+    foreach ($job in @('setup', 'clippy', 'build-windows', 'test-windows', 'test-ubuntu',
         'setup-integration', 'feature-matrix', 'audit', 'deny')) {
         $result = if ($Mode -eq 'docs') { 'skipped' } else { 'success' }
         $needs[$job] = [pscustomobject]@{ result = $result }
@@ -192,7 +192,7 @@ try {
         Test-Case "gate accepts the exact $mode result set" {
             Assert-CiResults (New-Needs $mode)
         }
-        foreach ($job in @('setup', 'clippy', 'test-windows', 'test-ubuntu',
+        foreach ($job in @('setup', 'clippy', 'build-windows', 'test-windows', 'test-ubuntu',
             'setup-integration', 'feature-matrix', 'audit', 'deny')) {
             foreach ($result in @('failure', 'cancelled', '')) {
                 Test-Case "gate rejects $mode / $job / '$result'" {
