@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Find C# extension methods called on a value.** `xray_callers` with
+  `direction=down` returned no callee for `text.Target()` and claimed the answer
+  was complete. The same calls were missing from `direction=up` with a `symbolId`
+  ([#564](https://github.com/pustynsky/xray/issues/564)). The receiver now binds
+  to the `this` parameter: through its own type, indexed base types and
+  interfaces, common .NET collections, or a type parameter. Applicable indexed
+  instance methods win. When the index does not show whether the receiver or an
+  argument converts, the call is reported as ambiguous. When the receiver type
+  is unknown, the name and the arguments decide. The definition cache is rebuilt
+  once after the update.
+
+- **Do not treat a C# parameter as optional because of its attribute.** `=` in
+  `[Range(Min = 1)] int x` was read as a default value, so calls without this
+  argument matched
+  ([#565](https://github.com/pustynsky/xray/issues/565)).
+
 - **Keep the full name of the first changed file in `xray_branch_status`.** When
   the first entry of `dirtyFiles` was changed but not staged (for example,
   modified or deleted), its first letter was cut off: `HANGELOG.md` instead of

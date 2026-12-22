@@ -12,11 +12,12 @@ use crate::ContentIndex;
 use crate::definitions::{
     csharp_source_code_only, csharp_type_owner_name, CallSite, CallSiteKind,
     CSharpCallSiteShape,
-    CSharpCallableRecord, CSharpRefKind, CSharpStringId, CSharpTypeEvidence, DefinitionEntry,
+    CSharpCallableRecord, CSharpParameterShape, CSharpReceiverForm, CSharpRefKind, CSharpStringId, CSharpTypeEvidence, DefinitionEntry,
     AngularTemplateSource, DefinitionIndex, DefinitionKind, StaticValue,
 };
 
 use super::HandlerContext;
+use super::csharp_receiver_types::{CSharpExtensionFit, CSharpInheritance, CSharpReceiverTypes};
 use super::advisory_hints::{interface_vias_caveat, interfaces_declaring_method, low_count_caveat};
 use super::utils::{self, add_collection_accounting, build_result_status, count_tree_nodes, inject_body_into_obj, inject_branch_warning, inject_index_degraded, intersect_trigram_postings, json_to_string, name_similarity, read_enum_string_with_default, read_string};
 
@@ -5481,7 +5482,7 @@ fn is_interface_type(def_idx: &DefinitionIndex, type_name_lower: &str) -> bool {
 
 
 /// Detect generic parameters on the declared type, excluding generic base types.
-fn csharp_type_definition_is_generic(definition: &DefinitionEntry) -> bool {
+pub(super) fn csharp_type_definition_is_generic(definition: &DefinitionEntry) -> bool {
     let Some(signature) = definition.signature.as_deref() else {
         return false;
     };
@@ -5663,8 +5664,11 @@ fn resolve_call_site_for_graph_with_evidence(
         return with_evidence(CSharpCallResolution::Resolved(legacy));
     }
 
-    let applicable: Vec<_> = structured.into_iter()
-        .filter(|(_, callable)| csharp_candidate_applies(def_idx, callable, shape))
+    let applicable: Vec<_> = structured.iter().copied()
+        .filter(|(_, callable)| {
+            csharp_static_form_is_possible(def_idx, call, callable, shape)
+                && csharp_candidate_applies(def_idx, callable, shape)
+        })
         .collect();
     let owner_matches: Vec<_> = applicable.iter()
         .filter(|(candidate, callable)| {
@@ -5680,6 +5684,11 @@ fn resolve_call_site_for_graph_with_evidence(
         .map(|(candidate, _)| *candidate)
         .collect();
     let owner_matches = csharp_prefer_by_value_overload(def_idx, owner_matches);
+    if let Some(resolution) = csharp_resolve_extension_call(
+        def_idx, call, caller_def_idx, shape, &structured, &applicable, &owner_matches,
+    ) {
+        return with_evidence(resolution);
+    }
 
     if owner_matches.is_empty() {
         let candidates: Vec<_> = applicable.iter()
@@ -5716,30 +5725,317 @@ fn resolve_call_site_for_graph_with_evidence(
     }
 }
 
+/// Whether the text before the method name is the short name of the class that
+/// declares the candidate, as in `Extensions.Target(text)`.
+fn csharp_receiver_names_declaring_type(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    callable: &CSharpCallableRecord,
+) -> bool {
+    call.receiver_type.as_deref().is_some_and(|receiver| {
+        def_idx.csharp_semantics.strings.get(callable.qualified_parent)
+            .is_some_and(|parent| parent.rsplit('.').next() == Some(receiver))
+    })
+}
+
+/// An extension method takes all its parameters as arguments only when the call
+/// names its class or nothing at all.
+fn csharp_static_form_is_possible(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    callable: &CSharpCallableRecord,
+    shape: &CSharpCallSiteShape,
+) -> bool {
+    if callable.extension.is_none() {
+        return true;
+    }
+    match shape.receiver_form {
+        CSharpReceiverForm::Implicit | CSharpReceiverForm::Name => true,
+        CSharpReceiverForm::Value => shape.receiver == CSharpTypeEvidence::Unknown
+            && csharp_receiver_names_declaring_type(def_idx, call, callable),
+        CSharpReceiverForm::NotAValue => false,
+    }
+}
+
+/// Resolve `value.Target()` to an extension method. Returns `None` when the call
+/// cannot be one, or when an instance method takes precedence.
+fn csharp_resolve_extension_call(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    caller_def_idx: u32,
+    shape: &CSharpCallSiteShape,
+    structured: &[(u32, &CSharpCallableRecord)],
+    applicable: &[(u32, &CSharpCallableRecord)],
+    owner_matches: &[u32],
+) -> Option<CSharpCallResolution> {
+    if !matches!(shape.receiver_form, CSharpReceiverForm::Value | CSharpReceiverForm::Name)
+        || (shape.receiver_form == CSharpReceiverForm::Name && !owner_matches.is_empty())
+    {
+        return None;
+    }
+    [CSharpArgumentTypes::Equal, CSharpArgumentTypes::MayConvert].into_iter()
+        .find_map(|argument_types| {
+            csharp_resolve_extension_call_with(
+                def_idx, call, caller_def_idx, shape, structured, applicable, owner_matches,
+                argument_types,
+            )
+        })
+}
+
+fn csharp_extension_arguments_apply(
+    def_idx: &DefinitionIndex,
+    callable: &CSharpCallableRecord,
+    shape: &CSharpCallSiteShape,
+    argument_types: CSharpArgumentTypes,
+) -> bool {
+    callable.extension.is_some()
+        && callable.parameters.get(1..).is_some_and(|parameters| {
+            csharp_arguments_apply(
+                def_idx, parameters, callable.generic_arity, shape, argument_types,
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn csharp_resolve_extension_call_with(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    caller_def_idx: u32,
+    shape: &CSharpCallSiteShape,
+    structured: &[(u32, &CSharpCallableRecord)],
+    applicable: &[(u32, &CSharpCallableRecord)],
+    owner_matches: &[u32],
+    argument_types: CSharpArgumentTypes,
+) -> Option<CSharpCallResolution> {
+    let extensions: Vec<_> = structured.iter().copied()
+        .filter(|(_, callable)| {
+            csharp_extension_arguments_apply(def_idx, callable, shape, argument_types)
+        })
+        .collect();
+    if extensions.is_empty() {
+        return None;
+    }
+
+    let mut proven = shape.receiver_form == CSharpReceiverForm::Value;
+    let mut candidates: Vec<u32>;
+    // Methods that apply only when an argument converts.
+    let converting = || structured.iter().copied().filter(|(_, callable)| {
+        argument_types == CSharpArgumentTypes::Equal
+            && !csharp_extension_arguments_apply(def_idx, callable, shape, CSharpArgumentTypes::Equal)
+            && csharp_extension_arguments_apply(def_idx, callable, shape, CSharpArgumentTypes::MayConvert)
+    });
+    match shape.receiver {
+        CSharpTypeEvidence::Exact(receiver) => {
+            if !owner_matches.is_empty() {
+                return None;
+            }
+            let receiver = def_idx.csharp_semantics.strings.get(receiver)?;
+            let types = CSharpReceiverTypes::new(def_idx, receiver, shape.self_receiver);
+            let fits: Vec<_> = extensions.into_iter()
+                .filter_map(|(candidate, callable)| {
+                    let target = def_idx.csharp_semantics.strings.get(callable.parameters[0].ty)?;
+                    let fit = types.fit(target, callable.extension?);
+                    (fit != CSharpExtensionFit::No).then_some((candidate, callable, fit))
+                })
+                .collect();
+            if fits.is_empty() {
+                return None;
+            }
+            let inheritance = |callable: &CSharpCallableRecord| {
+                def_idx.csharp_semantics.strings.get(callable.qualified_parent)
+                    .map_or(CSharpInheritance::No, |parent| types.inheritance(parent))
+            };
+            if applicable.iter()
+                .any(|(_, callable)| inheritance(callable) == CSharpInheritance::Yes)
+            {
+                return None;
+            }
+            // An instance method that would accept a converted argument also wins,
+            // but argument conversions are not resolved here.
+            let instance_methods = structured.iter()
+                .filter(|(candidate, callable)| {
+                    callable.extension.is_none() && match inheritance(callable) {
+                        CSharpInheritance::Yes => true,
+                        CSharpInheritance::Unknown => csharp_candidate_applies(def_idx, callable, shape),
+                        CSharpInheritance::No => csharp_receiver_matches(
+                            def_idx, call, caller_def_idx, *candidate, callable, shape,
+                        ),
+                    } && csharp_arguments_apply(
+                        def_idx,
+                        &callable.parameters,
+                        callable.generic_arity,
+                        shape,
+                        CSharpArgumentTypes::MayConvert,
+                    )
+                })
+                .map(|(candidate, _)| *candidate);
+            let closest = csharp_closest_extensions(&fits);
+            let farthest = closest.iter().map(|(_, fit)| *fit).max()?;
+            proven = farthest != CSharpExtensionFit::Unproven;
+            candidates = csharp_prefer_by_value_overload(
+                def_idx,
+                closest.into_iter().map(|(candidate, _)| candidate).collect(),
+            );
+            candidates.extend(instance_methods);
+            // An exact argument type does not outweigh a closer `this` parameter.
+            if farthest != CSharpExtensionFit::SameType {
+                let this_types: HashSet<_> = fits.iter()
+                    .map(|(_, callable, _)| callable.parameters[0].ty)
+                    .collect();
+                candidates.extend(converting()
+                    .filter(|(_, callable)| {
+                        let this_type = callable.parameters[0].ty;
+                        !this_types.contains(&this_type)
+                            && def_idx.csharp_semantics.strings.get(this_type)
+                                .zip(callable.extension)
+                                .map(|(target, extension)| types.fit(target, extension))
+                                .is_some_and(|fit| {
+                                    fit <= farthest || fit == CSharpExtensionFit::Unproven
+                                })
+                    })
+                    .map(|(candidate, _)| candidate));
+            }
+        }
+        CSharpTypeEvidence::Unknown => {
+            if applicable.iter().any(|(_, callable)| {
+                csharp_receiver_names_declaring_type(def_idx, call, callable)
+            }) {
+                return None;
+            }
+            if argument_types != CSharpArgumentTypes::Equal && !applicable.is_empty() {
+                return None;
+            }
+            let this_types: HashSet<_> = extensions.iter()
+                .map(|(_, callable)| callable.parameters[0].ty)
+                .collect();
+            candidates = csharp_prefer_by_value_overload(
+                def_idx,
+                extensions.into_iter().map(|(candidate, _)| candidate).collect(),
+            );
+            candidates.extend(owner_matches);
+            candidates.extend(converting()
+                .filter(|(_, callable)| !this_types.contains(&callable.parameters[0].ty))
+                .map(|(candidate, _)| candidate));
+            candidates.extend(structured.iter()
+                .filter(|(_, callable)| {
+                    callable.extension.is_none() && csharp_arguments_apply(
+                        def_idx,
+                        &callable.parameters,
+                        callable.generic_arity,
+                        shape,
+                        CSharpArgumentTypes::MayConvert,
+                    )
+                })
+                .map(|(candidate, _)| *candidate));
+        }
+        CSharpTypeEvidence::Dynamic | CSharpTypeEvidence::NullLiteral => return None,
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if argument_types != CSharpArgumentTypes::Equal {
+        proven &= structured.iter()
+            .filter(|(candidate, _)| candidates.binary_search(candidate).is_ok())
+            .all(|(_, callable)| {
+                csharp_extension_arguments_apply(
+                    def_idx, callable, shape, CSharpArgumentTypes::EqualOrObject,
+                )
+            });
+    }
+    Some(if proven
+        && (candidates.len() == 1 || csharp_candidates_share_shape(def_idx, &candidates))
+    {
+        CSharpCallResolution::Resolved(candidates)
+    } else {
+        CSharpCallResolution::Ambiguous(candidates)
+    })
+}
+
+/// Of extension methods that differ only in the `this` parameter, keep those
+/// whose `this` parameter is closest to the receiver type.
+fn csharp_closest_extensions(
+    fits: &[(u32, &CSharpCallableRecord, CSharpExtensionFit)],
+) -> Vec<(u32, CSharpExtensionFit)> {
+    let other_parameters = |callable: &CSharpCallableRecord| -> Vec<_> {
+        callable.parameters[1..].iter()
+            .map(|parameter| (parameter.ty, parameter.is_params))
+            .collect()
+    };
+    let mut best: HashMap<Vec<(CSharpStringId, bool)>, CSharpExtensionFit> = HashMap::new();
+    for (_, callable, fit) in fits {
+        best.entry(other_parameters(callable))
+            .and_modify(|best| *best = (*best).min(*fit))
+            .or_insert(*fit);
+    }
+    fits.iter()
+        .filter(|(_, callable, fit)| {
+            best.get(&other_parameters(callable)).is_none_or(|best| !best.is_closer_than(*fit))
+        })
+        .map(|(candidate, _, fit)| (*candidate, *fit))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CSharpArgumentTypes {
+    /// Known argument types must equal the parameter types.
+    Equal,
+    /// The parameter type can also be `object`, which accepts every argument.
+    EqualOrObject,
+    /// Only argument types that cannot convert to the parameter type are rejected.
+    MayConvert,
+}
+
+fn csharp_argument_may_convert(argument: &str, parameter: &str) -> bool {
+    let is_numeric = |ty: &str| {
+        super::csharp_receiver_types::is_predefined_type(ty)
+            && !matches!(ty, "System.String" | "System.Boolean" | "System.Object")
+    };
+    argument == parameter
+        || parameter == "System.Object"
+        || !super::csharp_receiver_types::is_predefined_type(argument)
+        || !super::csharp_receiver_types::is_predefined_type(parameter)
+        || (is_numeric(argument) && is_numeric(parameter))
+}
+
 fn csharp_candidate_applies(
     def_idx: &DefinitionIndex,
     callable: &CSharpCallableRecord,
     shape: &CSharpCallSiteShape,
 ) -> bool {
+    csharp_arguments_apply(
+        def_idx,
+        &callable.parameters,
+        callable.generic_arity,
+        shape,
+        CSharpArgumentTypes::Equal,
+    )
+}
+
+fn csharp_arguments_apply(
+    def_idx: &DefinitionIndex,
+    parameters: &[CSharpParameterShape],
+    candidate_generic_arity: u16,
+    shape: &CSharpCallSiteShape,
+    argument_types: CSharpArgumentTypes,
+) -> bool {
     if let Some(generic_arity) = shape.method_generic_arity
-        && generic_arity != callable.generic_arity
+        && generic_arity != candidate_generic_arity
     {
         return false;
     }
 
-    let has_params = callable.parameters.last().is_some_and(|parameter| parameter.is_params);
-    if (!has_params && shape.arguments.len() > callable.parameters.len())
-        || (callable.parameters.is_empty() && !shape.arguments.is_empty())
+    let has_params = parameters.last().is_some_and(|parameter| parameter.is_params);
+    if (!has_params && shape.arguments.len() > parameters.len())
+        || (parameters.is_empty() && !shape.arguments.is_empty())
     {
         return false;
     }
 
-    let mut bound = vec![false; callable.parameters.len()];
+    let mut bound = vec![false; parameters.len()];
     let mut next_position = 0usize;
     let mut params_expanded = false;
     for argument in &shape.arguments {
         let parameter_index = if let Some(argument_name) = argument.name {
-            let Some(index) = callable.parameters.iter()
+            let Some(index) = parameters.iter()
                 .position(|parameter| csharp_same_identifier(def_idx, parameter.name, argument_name))
             else {
                 return false;
@@ -5754,12 +6050,12 @@ fn csharp_candidate_applies(
                 next_position += 1;
                 index
             } else if has_params {
-                callable.parameters.len() - 1
+                parameters.len() - 1
             } else {
                 return false;
             }
         };
-        let parameter = &callable.parameters[parameter_index];
+        let parameter = &parameters[parameter_index];
         let repeated_params = parameter.is_params
             && bound[parameter_index]
             && argument.name.is_none();
@@ -5780,7 +6076,18 @@ fn csharp_candidate_applies(
             let Some(parameter_type) = def_idx.csharp_semantics.strings.get(parameter.ty) else {
                 return false;
             };
-            if parameter.is_params {
+            if argument_types != CSharpArgumentTypes::Equal {
+                let accepts = |ty: &str| match argument_types {
+                    CSharpArgumentTypes::MayConvert => csharp_argument_may_convert(argument_type, ty),
+                    _ => argument_type == ty || ty == "System.Object",
+                };
+                let element_type = parameter_type.strip_suffix("[]")
+                    .filter(|_| parameter.is_params);
+                if !accepts(parameter_type) && !element_type.is_some_and(accepts) {
+                    return false;
+                }
+                params_expanded |= parameter.is_params;
+            } else if parameter.is_params {
                 if !repeated_params && argument_type == parameter_type {
                     params_expanded = false;
                 } else if parameter_type.strip_suffix("[]") == Some(argument_type) {
@@ -5791,11 +6098,11 @@ fn csharp_candidate_applies(
             } else if argument_type != parameter_type {
                 return false;
             }
-        } else if parameter.is_params && shape.arguments.len() > callable.parameters.len() {
+        } else if parameter.is_params && shape.arguments.len() > parameters.len() {
             params_expanded = true;
         }
     }
-    callable.parameters.iter().zip(bound).all(|(parameter, is_bound)| {
+    parameters.iter().zip(bound).all(|(parameter, is_bound)| {
         is_bound || parameter.optional || parameter.is_params
     })
 }

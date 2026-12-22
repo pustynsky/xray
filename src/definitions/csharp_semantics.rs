@@ -69,6 +69,36 @@ pub struct CSharpParameterShape {
     pub is_params: bool,
 }
 
+/// What the `this` parameter of an extension method accepts.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "lang-csharp"), allow(dead_code))]
+pub enum CSharpExtensionParameter {
+    /// `this string` or `this List<int>`.
+    Type,
+    /// `this List<T>` or `this T[]`: any type arguments fit.
+    OpenType,
+    /// `this List<Item<T>>`, or `T` has constraints: some type arguments fit.
+    PartlyOpenType,
+    /// `this T`
+    TypeParameter,
+    /// `this T` with `where T : ...`
+    ConstrainedTypeParameter,
+}
+
+/// How a call names the object or type before the method name.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "lang-csharp"), allow(dead_code))]
+pub enum CSharpReceiverForm {
+    /// `Target()` or `new Item()`
+    Implicit,
+    /// `item.Target()`. Includes `a.B.Target()`, where `a.B` can still be a type.
+    Value,
+    /// `Name.Target()`, where `Name` is a type or a member declared elsewhere.
+    Name,
+    /// `base.Target()` or `string.Target()`
+    NotAValue,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CSharpCallableRecord {
     pub symbol_id: CSharpSymbolId,
@@ -78,6 +108,7 @@ pub struct CSharpCallableRecord {
     pub explicit_interface: Option<CSharpStringId>,
     pub has_body: bool,
     pub generic_arity: u16,
+    pub extension: Option<CSharpExtensionParameter>,
     pub parameters: Vec<CSharpParameterShape>,
 }
 
@@ -110,6 +141,152 @@ pub(crate) fn csharp_type_owner_name(type_name: &str) -> (String, bool) {
         }
     }
     (owner, owner_is_generic)
+}
+
+/// Split `Dictionary<K,V>` into `Dictionary` and `K,V`, and `T[]` into `[]` and `T`.
+/// Type arguments of outer types are dropped.
+pub(crate) fn split_csharp_type_arguments(type_name: &str) -> (String, Option<&str>) {
+    if let Some(element) = type_name.strip_suffix("[]") {
+        return ("[]".to_string(), Some(element));
+    }
+    if let Some(body) = type_name.strip_suffix('>') {
+        let mut depth = 0_usize;
+        for (index, character) in body.char_indices().rev() {
+            match character {
+                '>' => depth += 1,
+                '<' if depth == 0 => {
+                    return (csharp_type_owner_name(&type_name[..index]).0, Some(&body[index + 1..]));
+                }
+                '<' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    (csharp_type_owner_name(type_name).0, None)
+}
+
+pub(crate) fn canonical_csharp_type(type_text: &str) -> String {
+    let value = type_text.trim().trim_start_matches("global::");
+    if value.starts_with('(') && value.ends_with(')') {
+        let elements = split_csharp_type_list(&value[1..value.len() - 1]);
+        if elements.len() > 1 {
+            return format!(
+                "({})",
+                elements.into_iter()
+                    .map(canonical_csharp_tuple_element)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+    }
+
+    let mut result = String::with_capacity(value.len());
+    let chars: Vec<char> = value.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let current = chars[index];
+        if current.is_whitespace() || current == '?' {
+            index += 1;
+            continue;
+        }
+        if chars[index..].starts_with(&['g', 'l', 'o', 'b', 'a', 'l', ':', ':']) {
+            index += 8;
+            continue;
+        }
+        if current == '_' || current == '@' || current.is_alphabetic() {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index] == '_' || chars[index].is_alphanumeric())
+            {
+                index += 1;
+            }
+            let identifier: String = chars[start..index].iter().collect();
+            result.push_str(canonical_csharp_identifier(&identifier));
+            continue;
+        }
+        result.push(current);
+        index += 1;
+    }
+    result
+}
+
+fn canonical_csharp_identifier(identifier: &str) -> &str {
+    match identifier {
+        "bool" => "System.Boolean",
+        "byte" => "System.Byte",
+        "sbyte" => "System.SByte",
+        "short" => "System.Int16",
+        "ushort" => "System.UInt16",
+        "int" => "System.Int32",
+        "uint" => "System.UInt32",
+        "long" => "System.Int64",
+        "ulong" => "System.UInt64",
+        "nint" => "System.IntPtr",
+        "nuint" => "System.UIntPtr",
+        "char" => "System.Char",
+        "float" => "System.Single",
+        "double" => "System.Double",
+        "decimal" => "System.Decimal",
+        "string" => "System.String",
+        "object" => "System.Object",
+        "void" => "System.Void",
+        other => other,
+    }
+}
+
+pub(crate) fn split_csharp_type_list(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut angle_depth = 0u32;
+    let mut bracket_depth = 0u32;
+    let mut paren_depth = 0u32;
+    for (index, character) in value.char_indices() {
+        match character {
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' if angle_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
+                parts.push(value[start..index].trim());
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(value[start..].trim());
+    parts
+}
+
+fn canonical_csharp_tuple_element(value: &str) -> String {
+    let mut angle_depth = 0u32;
+    let mut bracket_depth = 0u32;
+    let mut paren_depth = 0u32;
+    let mut last_space = None;
+    for (index, character) in value.char_indices() {
+        match character {
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            _ if character.is_whitespace()
+                && angle_depth == 0
+                && bracket_depth == 0
+                && paren_depth == 0 => last_space = Some(index),
+            _ => {}
+        }
+    }
+    let type_part = last_space.and_then(|index| {
+        let suffix = value[index..].trim();
+        (!suffix.is_empty()
+            && suffix.chars().all(|character| character == '_' || character.is_alphanumeric()))
+            .then_some(value[..index].trim())
+    }).unwrap_or(value);
+    canonical_csharp_type(type_part)
 }
 
 pub(crate) fn csharp_source_without_comments(source: &str) -> String {
@@ -404,6 +581,7 @@ pub struct CSharpCallSiteShape {
     pub source_start: u32,
     pub source_end: u32,
     pub receiver: CSharpTypeEvidence,
+    pub receiver_form: CSharpReceiverForm,
     pub base_receiver: bool,
     pub self_receiver: bool,
     pub method_generic_arity: Option<u16>,
@@ -627,6 +805,7 @@ impl CSharpSemanticIndex {
                 }),
                 has_body: callable.has_body,
                 generic_arity: callable.generic_arity,
+                extension: callable.extension,
                 parameters: callable.parameters.into_iter().map(|parameter| CSharpParameterShape {
                     name: self.strings.intern(parameter.name),
                     ty: self.strings.intern(parameter.ty),
@@ -746,6 +925,7 @@ impl CSharpSemanticIndex {
             source_start: shape.source_start,
             source_end: shape.source_end,
             receiver: self.intern_evidence(shape.receiver),
+            receiver_form: shape.receiver_form,
             base_receiver: shape.base_receiver,
             self_receiver: shape.self_receiver,
             method_generic_arity: shape.method_generic_arity,
@@ -783,6 +963,7 @@ pub struct CSharpLocalCallable {
     pub explicit_interface: Option<String>,
     pub has_body: bool,
     pub generic_arity: u16,
+    pub extension: Option<CSharpExtensionParameter>,
     pub parameters: Vec<CSharpLocalParameterShape>,
 }
 
@@ -859,6 +1040,7 @@ pub struct CSharpLocalCallSiteShape {
     pub source_start: u32,
     pub source_end: u32,
     pub receiver: CSharpLocalTypeEvidence,
+    pub receiver_form: CSharpReceiverForm,
     pub base_receiver: bool,
     pub self_receiver: bool,
     pub method_generic_arity: Option<u16>,

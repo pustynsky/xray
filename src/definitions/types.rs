@@ -263,8 +263,9 @@ pub struct CallSite {
 
 /// Format version for DefinitionIndex. Bump when changing layout or call-analysis semantics.
 /// Loading an index with a different version triggers a rebuild.
-/// Version 14 invalidates C# argument modifiers that were read from strings and nested expressions.
-pub const DEFINITION_INDEX_VERSION: u32 = 14;
+/// Version 15 adds C# extension parameters and receiver forms, and stops reading `=` in a
+/// parameter attribute as a default value.
+pub const DEFINITION_INDEX_VERSION: u32 = 15;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
