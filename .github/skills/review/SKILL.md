@@ -1,6 +1,6 @@
 ---
 name: review
-description: "Review and fix an explicit Xray diff: route changes to scoped reviewers, validate fixes, and stop on SHIP or a precise scope/validation blocker."
+description: "Review and fix an explicit Xray diff with scoped reviewers. Stop on SHIP, SHIP-WITH-NITS or a precise unresolved blocker."
 disable-model-invocation: true
 argument-hint: "What to review, e.g. current branch, staged diff, PR, or changed files"
 ---
@@ -8,7 +8,9 @@ argument-hint: "What to review, e.g. current branch, staged diff, PR, or changed
 
 You are running the local `xray` review loop.
 
-Route Rust, Cargo, MCP/CLI, general repository docs/config, and CI workflows to `xray-code-reviewer`. Route installer, git-filter, and their tests or documentation to `xray-script-reviewer`. Invoke both for a mixed diff. Each reviewer returns `SHIP`, `SHIP-WITH-NITS`, or `BLOCK` for its scope.
+Follow [repository review routing](../../../AGENTS.md). Each reviewer returns
+`SHIP`, `SHIP-WITH-NITS`, or `BLOCK` for its scope. This standalone loop does
+not grant publication approval for an autonomous queue.
 
 ## Resolve The Target
 
@@ -66,13 +68,7 @@ as approval of local changes.
 
 ## Test Defaults
 
-Prefer the smallest command that covers the changed behavior, then broaden when shared contracts are touched:
-
-```powershell
-cargo test --bin xray <specific_test_or_module>
-cargo test --bin xray
-```
-
+Use the [repository test defaults](../../../AGENTS.md) and validation matrix.
 For MCP/tooling changes, include the relevant e2e or handler tests when available.
 
 ## Output
@@ -82,6 +78,6 @@ When the loop finishes, report:
 - Final reviewer verdict
 - Files changed by fixes
 - Tests run and results
-- Remaining risks or user decisions, if any
+- Unchecked scope, skipped checks, remaining risks and pending decisions (or none)
 
 Do not commit unless the user explicitly asks.

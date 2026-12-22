@@ -57,8 +57,10 @@ fix set are supplied. Reacquire the diff in either mode.
 - Expand to FULL when scope or shared contracts change, the earlier review was
   partial, or the prior reviewed state cannot be reconciled. A validation-hash
   mismatch alone requires fresh validation, not rereading unrelated code.
-- Batch fixes and follow-up reviews. SHIP-WITH-NITS does not require another pass;
-  optional nit fixes get at most one consolidated follow-up unless they change behavior.
+- Batch fixes and follow-up reviews. SHIP-WITH-NITS ends standalone review unless
+  fixes are requested. A publication workflow requiring SHIP needs scoped follow-up
+  after fixes; never upgrade a verdict without evidence. Limit nit-only changes
+  to one consolidated follow-up per task; report any remaining nits.
 
 Stop when the requested surface is covered, actionable findings are supported,
 and applicable checks have results or explicit blockers. Do not repeat checks for

@@ -9,7 +9,7 @@ Once required checks pass, repeat only after relevant changes or new evidence.
 
 | Changed surface | Required evidence |
 | --- | --- |
-| Rust behavior or regression fix | Narrow `cargo test --bin xray <filter>` covering the changed scenario; Clippy for non-trivial production changes |
+| Rust behavior or regression fix | Focused regression per [repository test defaults](../../../AGENTS.md); Clippy for non-trivial production changes |
 | Rust production code or Cargo build configuration | `cargo check --all-targets` and `cargo clippy --all-targets -- -D warnings` |
 | Feature wiring, parser registration, optional dependencies | `cargo check --no-default-features` and individual `lang-*` feature checks from current Cargo metadata |
 | Persisted format or public shared contract | Relevant compatibility/reload tests and direct-consumer tests; broaden to full bin tests when affected callers cannot be isolated |
@@ -17,8 +17,7 @@ Once required checks pass, repeat only after relevant changes or new evidence.
 | Test-only additions | Relevant bin tests, assertion/fixture inspection, and counterfactual analysis |
 | Docs/comments only | Verify changed claims against current code/docs; no build, Clippy, or unrelated tests |
 
-Tests live in the binary target. Do not substitute a zero-test library run.
-Do not serialize the full test suite by default. Do not run rustfmt.
+Keep default test parallelism unless the scenario requires isolation.
 
 ## Scripts
 
@@ -56,9 +55,7 @@ for those variants; otherwise state which variant remains unverified.
 
 ## Common Gates
 
-- User-facing changes need CHANGELOG coverage and `scripts/check-product-names.ps1`.
-  Inspect changed paths that the gate does not enumerate, including untracked and
-  `.github` Markdown, for product-specific names.
+- Apply the [repository gates](../../../AGENTS.md) for user-facing changes.
 - Review new Markdown justification and any relevant dependency-policy gates.
 - Respect hooks and agent execution limits. Never bypass a gate to finish a review.
 - Missing optional checks lower coverage as appropriate. Missing required checks

@@ -11,10 +11,10 @@ Use concise technical language, with workspace-relative file links and line anch
 | BLOCKER | Concrete security, soundness, corruption, data-loss, or destructive Git-state failure |
 | MAJOR | Concrete correctness/contract regression, or a changed behavior lacking a test for an identified failure scenario |
 | MINOR | Safe but consequential inefficiency or weak error behavior |
-| NIT | Optional style/naming feedback; at most three, omitted when higher-severity defects exist |
+| NIT | Optional style/naming feedback with a concrete benefit |
 
-- SHIP: no actionable defects, requested coverage complete, required gates satisfied.
-- SHIP-WITH-NITS: only non-blocking observations remain and required gates are satisfied.
+- SHIP: no findings, requested coverage complete, required gates satisfied.
+- SHIP-WITH-NITS: only non-blocking observations remain, requested coverage complete and required gates satisfied.
 - BLOCK: a BLOCKER/MAJOR exists, or required validation/coverage is incomplete.
   Classify each blocker as `defect` (supported blocking finding), `validation`
   (missing required check/evidence), or `scope` (unresolved target/coverage).
@@ -27,7 +27,9 @@ Use concise technical language, with workspace-relative file links and line anch
 
 ## Finding Contract
 
-For each BLOCKER/MAJOR, name the location, concrete failing scenario, affected
+Report every supported finding in severity order, even when one blocks shipment.
+Group duplicate instances with their locations; express priority through severity
+and verdict, not omission. For each BLOCKER/MAJOR, name the location, concrete failing scenario, affected
 contract, supporting evidence, why current tests do not prevent it, and the specific
 change needed. Keep one concern per finding. An inference must be labeled as such.
 For optional feedback, use `nit: Suggestion:` without changing its original severity.
@@ -36,7 +38,7 @@ For optional feedback, use `nit: Suggestion:` without changing its original seve
 
 ```text
 Findings: <severity, file link, failure mode, evidence, suggested change>
-Coverage gaps: <only material unknowns, unavailable checks, or out-of-scope surfaces>
+Coverage gaps: <unread scope, unverified behavior, skipped checks and exclusions, or none>
 Verdict: SHIP | SHIP-WITH-NITS | BLOCK
 Block reasons: <none | comma-separated defect, validation, scope>
 Reason: <1-2 sentences explaining the verdict and any blocker>
@@ -51,8 +53,8 @@ any supplied evidence separately. State skips and whether each blocks the verdic
 For installer changes, include a compact affected-entry-point matrix with rows
 marked tested, argued, or unverified and the corresponding test/repro or gap.
 
-For FOLLOW-UP, add one short prior-finding resolution table; do not repeat unchanged
-findings or previously cleared files. Keep negative evidence to at most five points.
+For FOLLOW-UP, include every prior finding and its status in a short resolution
+table. Reference unchanged findings by ID instead of repeating their descriptions.
 For a clean small review, aim for a few paragraphs. Expand only for actionable
 findings or evidence the requester needs to evaluate the verdict.
 

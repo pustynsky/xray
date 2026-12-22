@@ -1,6 +1,6 @@
 ---
 applyTo: "**"
-description: "Use when implementing or resuming an authorized queue of fixes autonomously with three independent actors, Xray analysis, acceptance, SHIP review, CI, and merge gates."
+description: "Use for an authorized autonomous fix queue with risk-based technical decisions, conditional acceptance, independent SHIP review, CI and merge gates."
 ---
 
 # Autonomous Fix Workflow
