@@ -1331,6 +1331,14 @@ fn test_branch_status_expected_ref_match_keeps_dirty_separate() {
 }
 
 #[test]
+fn test_branch_status_keeps_full_name_of_first_unstaged_file() {
+    let (_temp, repo, _head) = make_revision_status_repo();
+    std::fs::write(repo.join("revision.txt"), "changed\n").unwrap();
+    let output = branch_status_output(&repo, None);
+    assert_eq!(output["dirtyFiles"], json!(["revision.txt"]));
+}
+
+#[test]
 fn test_branch_status_expected_ref_unresolved() {
     let (_temp, repo, head) = make_revision_status_repo();
     let output = branch_status_output(&repo, Some("refs/heads/missing"));
