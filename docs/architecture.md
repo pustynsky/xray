@@ -307,8 +307,9 @@ That's ~23% overhead on top of the 242 MB content index.
 
 Applied watcher batches, startup reconciliation, periodic rescans and `xray_edit`
 invalidate the trigram under the content write lock. They share one pending
-request: run after 1 s of quiet, or 15 s from the first pending update, whichever
-comes first. This bounds scheduling delay, not build time. `xray_info` reports
+request: run 1 s after the later of the last content update and the latest
+matching filesystem notification, or 30 s from the first pending update,
+whichever comes first. This bounds scheduling delay, not build time. `xray_info` reports
 `lastBuildTrigger: "watcher"` after a successful watcher rebuild.
 
 Startup, maintenance and wide queries use one single-flight gate. A builder

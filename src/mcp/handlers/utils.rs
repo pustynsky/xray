@@ -1135,6 +1135,7 @@ pub struct TrigramRebuildGate {
     telemetry: std::sync::Mutex<TrigramTelemetry>,
     pub(super) worker: std::sync::Mutex<super::grep::TrigramWorker>,
     pub(super) wake: std::sync::Condvar,
+    pub(crate) last_content_event: std::sync::Mutex<Option<std::time::Instant>>,
     #[cfg(test)]
     pub(crate) after_snapshot: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -1149,6 +1150,7 @@ impl TrigramRebuildGate {
             telemetry: std::sync::Mutex::new(TrigramTelemetry::default()),
             worker: Default::default(),
             wake: Default::default(),
+            last_content_event: Default::default(),
             #[cfg(test)]
             after_snapshot: Default::default(),
             #[cfg(test)]

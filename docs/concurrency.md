@@ -334,8 +334,12 @@ When multiple files change at once (git pull, branch switch), the watcher uses `
 | 10K files (checkout) | ~120s (10K scans)      | ~500ms (1 scan)              |
 
 Applied content changes invalidate the trigram and signal a shared worker. It
-coalesces saves until 1 s of quiet or 15 s of pending work. It releases the gate
-after one attempt, even when the snapshot lost a generation race. A pending
+waits for 1 s of quiet after both the last applied update and the latest
+content-extension notification outside `.git`. The notify callback records
+activity before enqueueing, even during autosave. Notifications alone cannot
+start a rebuild. During continuous activity, the first pending update sets a
+30 s deadline that later events cannot move. The gate is released after one
+attempt, even when the snapshot lost a generation race. A pending
 update schedules one more attempt; a clean index needs no work. The worker exits
 when idle. Workspace changes cancel pending work and join outside index locks;
 shutdown closes scheduling and joins before saving. Both transitions may wait

@@ -33,8 +33,10 @@
   remain unchanged; see [definition-cache recovery](docs/storage.md#definition-cache-recovery).
 
 - **Rebuild substring indexes after watcher updates (#399).** File saves and
-  `xray_edit` share a debounced background rebuild. Wide searches can still
-  rebuild on demand, and checkpoints stay dirty until publication.
+  `xray_edit` share a background rebuild that waits for quiet between actual
+  file events, not just watcher batches. Continuous saves allow one background
+  attempt per 30 seconds. Wide searches can still rebuild on demand, and
+  checkpoints stay dirty until publication.
 
 
 ## 0.10.1 (2026-11-07)

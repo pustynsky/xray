@@ -1123,6 +1123,52 @@ fn test_trigram_build_gate() -> Arc<crate::mcp::handlers::utils::TrigramRebuildG
     Arc::new(crate::mcp::handlers::utils::TrigramRebuildGate::new())
 }
 
+#[test]
+fn trigram_debounce_observes_saves_between_forced_batches() {
+    let gate = test_trigram_build_gate();
+    let first = Instant::now();
+    let extensions = ["cs".to_string()];
+    let save = Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+        .add_path("file.cs".into());
+    let mut last_batch = first;
+    for tick in 1..=60 {
+        let event_at = first + Duration::from_millis(tick * 500);
+        if tick % 6 == 0 { last_batch = event_at; }
+        observe_trigram_event(&gate, &save, &extensions, event_at);
+        let deadline = gate.trigram_deadline(first, last_batch);
+        if tick < 60 {
+            assert!(deadline > event_at, "early attempt at tick {tick}");
+        } else {
+            assert_eq!(deadline, event_at, "continuous writes must not starve maintenance");
+        }
+    }
+}
+
+#[test]
+fn trigram_debounce_retry_after_save_waits_for_quiet() {
+    let gate = test_trigram_build_gate();
+    let first = Instant::now();
+    let save = Event::new(EventKind::Create(notify::event::CreateKind::File))
+        .add_path("file.cs".into());
+    let at = first + Duration::from_millis(5800);
+    observe_trigram_event(&gate, &save, &["cs".into()], at);
+    assert_eq!(gate.trigram_deadline(first, first), at + Duration::from_secs(1));
+}
+
+#[test]
+fn trigram_debounce_ignores_unrelated_activity() {
+    let gate = test_trigram_build_gate();
+    let first = Instant::now();
+    for event in [
+        Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path("other.bin".into()),
+        Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(".git/file.cs".into()),
+        Event::new(EventKind::Access(notify::event::AccessKind::Any)).add_path("file.cs".into()),
+    ] {
+        observe_trigram_event(&gate, &event, &["cs".into()], first + Duration::from_millis(900));
+    }
+    assert_eq!(gate.trigram_deadline(first, first), first + Duration::from_secs(1));
+}
+
 
 fn make_batch_test_setup()
     -> (tempfile::TempDir, std::path::PathBuf, Arc<RwLock<ContentIndex>>)
@@ -3910,6 +3956,7 @@ fn initial_build_watcher_buffers_changes_until_completion() {
     let content_terminal = Arc::new(AtomicBool::new(false));
     let original_files = index.read().unwrap().live_file_count();
     let index_base = tempfile::tempdir().unwrap();
+    let gate = test_trigram_build_gate();
     super::start_watcher(
         Arc::clone(&index),
         None,
@@ -3927,11 +3974,18 @@ fn initial_build_watcher_buffers_changes_until_completion() {
         Arc::new(super::WatcherStats::new()),
         false,
         Arc::new(AtomicBool::new(false)),
-        test_trigram_build_gate(),
+        Arc::clone(&gate),
         [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))],
     ).unwrap();
     let new_file = root.join("buffered.cs");
     std::fs::write(&new_file, "class BufferedDuringBuild {}").unwrap();
+    // The consumer cannot drain the queue until content_terminal is set.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while gate.last_content_event.lock().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let observed = gate.last_content_event.lock().unwrap().is_some();
+    // Preserve the negative check across several 20 ms consumer debounce intervals.
     thread::sleep(Duration::from_millis(100));
     let pending_files = index.read().unwrap().live_file_count();
     content_terminal.store(true, Ordering::Release);
@@ -3946,6 +4000,8 @@ fn initial_build_watcher_buffers_changes_until_completion() {
         thread::sleep(Duration::from_millis(20));
     }
     generation.fetch_add(1, Ordering::Release);
+    gate.stop_worker(true);
+    assert!(observed, "notify must postpone trigram work even while the consumer is blocked");
     assert_eq!(pending_files, original_files, "pending build must not be mutated");
     assert!(found, "files changed during the initial build must be reconciled");
 }

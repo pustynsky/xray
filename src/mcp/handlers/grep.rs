@@ -2113,6 +2113,14 @@ pub(super) struct TrigramWorker {
 }
 
 impl utils::TrigramRebuildGate {
+    pub(crate) fn trigram_deadline(&self, first: Instant, last: Instant) -> Instant {
+        // A forced batch is not a quiet period. New notifications can only push
+        // the quiet deadline out, so recheck on wake rather than waking per event.
+        let event = *self.last_content_event.lock().unwrap_or_else(|e| e.into_inner());
+        let quiet = last.max(event.unwrap_or(last)) + Duration::from_secs(1);
+        quiet.min(first + Duration::from_secs(30))
+    }
+
     pub(crate) fn stop_worker(&self, shutdown: bool) {
         let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         worker.closed |= shutdown;
@@ -2179,14 +2187,13 @@ fn run_trigram_worker(
     gate: Arc<utils::TrigramRebuildGate>,
     generation: u64,
 ) {
-    use std::time::Duration;
     let mut worker = gate.worker.lock().unwrap_or_else(|e| e.into_inner());
     while worker.generation == generation {
         let Some((first, last, trigger)) = worker.pending else {
             worker.running = false;
             return;
         };
-        let deadline = (last + Duration::from_secs(1)).min(first + Duration::from_secs(15));
+        let deadline = gate.trigram_deadline(first, last);
         if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
             worker = gate.wake.wait_timeout(worker, delay).unwrap_or_else(|e| e.into_inner()).0;
             continue;

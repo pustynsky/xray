@@ -240,6 +240,19 @@ pub(crate) fn record_watcher_event_error(stats: &WatcherStats, err: &notify::Err
     warn!(error = %err, "File watcher error");
 }
 
+fn observe_trigram_event(
+    gate: &crate::mcp::handlers::utils::TrigramRebuildGate,
+    event: &Event,
+    extensions: &[String],
+    now: Instant,
+) {
+    if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_))
+        && event.paths.iter().any(|p| matches_extensions(p, extensions) && !is_inside_git_dir(p))
+    {
+        *gate.last_content_event.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+}
+
 
 #[allow(clippy::too_many_arguments)]
 pub fn start_watcher(
@@ -264,7 +277,19 @@ pub fn start_watcher(
 ) -> notify::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
 
-    let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
+    // Observe before enqueueing: the consumer may be flushing a batch or saving
+    // indexes. Only applied content changes below can schedule a rebuild.
+    let event_gate = Arc::clone(&trigram_build_gate);
+    let event_extensions = content_extensions.clone();
+    let generation = Arc::clone(&watcher_generation);
+    let mut watcher = RecommendedWatcher::new(move |result: notify::Result<Event>| {
+        if let Ok(event) = &result && generation.load(Ordering::Acquire) == my_generation {
+            observe_trigram_event(&event_gate, event, &event_extensions, Instant::now());
+        }
+        if tx.send(result).is_err() {
+            debug!("watcher receiver closed");
+        }
+    }, Config::default())?;
     watcher.watch(&dir, RecursiveMode::Recursive)?;
 
     let dir_str = clean_path(&dir.to_string_lossy());
