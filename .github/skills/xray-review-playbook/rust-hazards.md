@@ -57,8 +57,4 @@ project-profile fact against current Cargo metadata and code before citing it.
 - Tests should exercise the changed branch and observable result. Check that a
   fallback or inverted condition would not make a regression test pass accidentally.
 - Windows drive-letter or UNC literals need Windows gating or portable construction.
-- User-facing changes require CHANGELOG coverage and the product-name gate;
-  inspect changed files outside that gate's enumerated paths separately.
-- New Markdown files need justification; do not bypass repository hooks.
-- Never run or recommend `cargo fmt` or `rustfmt`. Unrelated formatting churn is
-  review noise to identify, not a reason to rewrite surrounding files.
+- Flag unrelated formatting churn as review noise rather than rewriting files.

@@ -1,0 +1,25 @@
+# Xray repository rules
+
+## Build and validation
+
+- Build the CLI with `cargo build --bin xray`. For a focused regression run
+  `cargo test --bin xray <filter>` and confirm the expected tests ran. A library
+  run misses binary tests. Broaden to `cargo test --bin xray` for shared behavior
+  and select integration tests separately with `cargo test --test <target>`.
+- Use the [validation matrix](.github/skills/xray-review-playbook/validation-matrix.md)
+  for required checks by surface. These examples do not expand agent permissions.
+- Match local style by hand. Never run or recommend `cargo fmt` or `rustfmt`,
+  including check modes: the repository hook rejects them to avoid unrelated churn.
+- For user-facing changes, update `CHANGELOG.md` and run
+  `scripts/check-product-names.ps1`. Inspect changed paths outside its coverage
+  separately, including untracked files and `.github` Markdown.
+
+## Review routing
+
+- `xray-script-reviewer`: installer, setup, Git filters, shell scripts and their
+  tests and documentation.
+- `xray-code-reviewer`: Rust, Cargo, MCP/CLI, other documentation, configuration
+  and CI, including agent and skill definitions.
+- For mixed changes assign disjoint scopes to both. Report each verdict and gaps;
+  reuse unchanged coverage. The [review instructions](.github/instructions/review-agent.instructions.md)
+  specify when independent review is required.

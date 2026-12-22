@@ -76,6 +76,4 @@ state, preserved unrelated servers, and safe restore, not just exit zero.
 - Treat repo/install paths and extension arguments as untrusted command inputs.
   Check PS 5.1 quoting and the generated MCP command/arguments.
 - Recursive deletion must prove containment before acting and handle reparse points.
-- User-facing changes require CHANGELOG coverage and the product-name gate;
-  inspect changed files outside that gate's enumerated paths separately.
-  New Markdown needs justification; preserve script line-ending attributes.
+- Preserve script line-ending attributes.

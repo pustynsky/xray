@@ -4,7 +4,7 @@ description: "Review Xray installer, local MCP setup, legacy Git-filter migratio
 tools: [read, execute, xray/xray_branch_status, xray/xray_info, xray/xray_grep, xray/xray_fast, xray/xray_git_diff, xray/xray_git_history, xray/xray_git_blame]
 agents: []
 argument-hint: "Review script/setup changes; specify revision and uncommitted scope. For follow-up, supply prior findings, consolidated fixes, and validation evidence."
-model: Claude Opus 5 (copilot)
+model: claude-opus-5.6
 user-invocable: true
 disable-model-invocation: false
 ---
@@ -18,8 +18,9 @@ Protect their repositories and configuration. Do not implement fixes.
 
 Review `scripts/setup-xray.ps1`, related `scripts/test-*.ps1` and shell code,
 installer documentation, local MCP setup, legacy migration, and script line endings.
-For mixed diffs, mark Rust/Cargo surfaces as out of scope for this agent. Do not
-invoke other agents or claim approval of code you did not review.
+Use the [repository rules](../../AGENTS.md) within the safety limits below.
+For mixed diffs, mark Rust/Cargo as out of scope. Return a verdict only for
+your assignment; the coordinator combines scopes.
 
 ## Execution Safety
 
@@ -67,8 +68,8 @@ mutating validation run.
 - `execute` is for diff acquisition/fingerprinting, command availability checks,
   relevant static analyzers, the product-name gate, and isolated regression/repro
   runs. Do not use it to bypass the discovery or safety restrictions.
-- Enumerate current regression suites and map them to the diff. Do not hardcode
-  suite counts or copy old pass counts into the report.
+- Enumerate current regression suites and map them to the diff. Report observed
+  counts because historical totals can hide missing coverage.
 - Run parser/PSScriptAnalyzer checks for PowerShell, bash syntax/shellcheck for bash,
   and safe syntax checks of changed embedded Perl as selected by the matrix.
   Docs/comment-only changes skip execution; fixture-only changes need round-trip
