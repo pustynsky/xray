@@ -2779,7 +2779,10 @@ mod serve_respect_git_exclude_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let assert_recovered = |index: &definitions::DefinitionIndex| {
-            assert_eq!(index.format_version, 13, "old cache must be rebuilt, not relabelled");
+            assert_eq!(
+                index.format_version, crate::definitions::DEFINITION_INDEX_VERSION,
+                "old cache must be rebuilt, not relabelled"
+            );
             assert_eq!(index.worker_panics, 0);
             assert_eq!(index.parse_errors, 0);
             assert_eq!(index.empty_file_ids.len(), 1, "the genuinely empty fixture is the only skip");

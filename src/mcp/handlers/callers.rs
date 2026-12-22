@@ -12,7 +12,7 @@ use crate::ContentIndex;
 use crate::definitions::{
     csharp_source_code_only, csharp_type_owner_name, CallSite, CallSiteKind,
     CSharpCallSiteShape,
-    CSharpCallableRecord, CSharpRefKind, CSharpTypeEvidence, DefinitionEntry,
+    CSharpCallableRecord, CSharpRefKind, CSharpStringId, CSharpTypeEvidence, DefinitionEntry,
     AngularTemplateSource, DefinitionIndex, DefinitionKind, StaticValue,
 };
 
@@ -5679,6 +5679,7 @@ fn resolve_call_site_for_graph_with_evidence(
         })
         .map(|(candidate, _)| *candidate)
         .collect();
+    let owner_matches = csharp_prefer_by_value_overload(def_idx, owner_matches);
 
     if owner_matches.is_empty() {
         let candidates: Vec<_> = applicable.iter()
@@ -5739,7 +5740,7 @@ fn csharp_candidate_applies(
     for argument in &shape.arguments {
         let parameter_index = if let Some(argument_name) = argument.name {
             let Some(index) = callable.parameters.iter()
-                .position(|parameter| parameter.name == argument_name)
+                .position(|parameter| csharp_same_identifier(def_idx, parameter.name, argument_name))
             else {
                 return false;
             };
@@ -5769,7 +5770,7 @@ fn csharp_candidate_applies(
             return false;
         }
         bound[parameter_index] = true;
-        if argument.ref_kind != parameter.ref_kind {
+        if !csharp_argument_modifier_applies(argument.ref_kind, parameter.ref_kind) {
             return false;
         }
         if let CSharpTypeEvidence::Exact(argument_type) = argument.ty {
@@ -5799,15 +5800,108 @@ fn csharp_candidate_applies(
     })
 }
 
-fn csharp_candidate_owner_is_generic(
+/// `@name` and `name` are the same C# identifier.
+fn csharp_same_identifier(
     def_idx: &DefinitionIndex,
-    candidate: u32,
-) -> Option<bool> {
+    left: CSharpStringId,
+    right: CSharpStringId,
+) -> bool {
+    let identity = |id| {
+        def_idx.csharp_semantics.strings.get(id)
+            .map(|name| name.strip_prefix('@').unwrap_or(name))
+    };
+    left == right || identity(left).is_some_and(|left| identity(right) == Some(left))
+}
+
+/// Call-site modifiers the C# compiler accepts for a parameter, including the
+/// combinations it accepts with a warning.
+fn csharp_argument_modifier_applies(argument: CSharpRefKind, parameter: CSharpRefKind) -> bool {
+    match parameter {
+        CSharpRefKind::In | CSharpRefKind::RefReadonly => matches!(
+            argument,
+            CSharpRefKind::None | CSharpRefKind::In | CSharpRefKind::Ref
+        ),
+        CSharpRefKind::None | CSharpRefKind::Ref | CSharpRefKind::Out => argument == parameter,
+    }
+}
+
+/// C# prefers a by-value overload over an otherwise identical `in` or
+/// `ref readonly` overload when the argument has no modifier. Both can only
+/// apply to the same call in that case, so the other overload is never chosen.
+fn csharp_prefer_by_value_overload(def_idx: &DefinitionIndex, candidates: Vec<u32>) -> Vec<u32> {
+    let callable = |candidate| def_idx.csharp_semantics.callable_for_definition(candidate);
+    let accepts_unmodified_by_ref = |candidate: &u32| {
+        callable(*candidate).is_some_and(|callable| {
+            callable.parameters.iter().any(|parameter| {
+                matches!(parameter.ref_kind, CSharpRefKind::In | CSharpRefKind::RefReadonly)
+            })
+        })
+    };
+    if candidates.len() < 2 || !candidates.iter().any(accepts_unmodified_by_ref) {
+        return candidates;
+    }
+    let mut by_parent: HashMap<CSharpStringId, Vec<u32>> = HashMap::new();
+    for &candidate in &candidates {
+        if let Some(callable) = callable(candidate) {
+            by_parent.entry(callable.qualified_parent).or_default().push(candidate);
+        }
+    }
+    candidates.into_iter()
+        .filter(|candidate| {
+            !accepts_unmodified_by_ref(candidate)
+                || callable(*candidate)
+                    .and_then(|callable| by_parent.get(&callable.qualified_parent))
+                    .is_none_or(|siblings| {
+                        !siblings.iter()
+                            .any(|&other| csharp_by_value_overload_of(def_idx, other, *candidate))
+                    })
+        })
+        .collect()
+}
+
+fn csharp_by_value_overload_of(def_idx: &DefinitionIndex, by_value: u32, by_ref: u32) -> bool {
+    let callable = |candidate| def_idx.csharp_semantics.callable_for_definition(candidate);
+    let (Some(left), Some(right)) = (callable(by_value), callable(by_ref)) else {
+        return false;
+    };
+    left.explicit_interface == right.explicit_interface
+        && left.generic_arity == right.generic_arity
+        && left.parameters.len() == right.parameters.len()
+        && left.parameters.iter().zip(&right.parameters).all(|(left, right)| {
+            left.ty == right.ty
+                && left.is_params == right.is_params
+                && (left.ref_kind == right.ref_kind || left.ref_kind == CSharpRefKind::None)
+        })
+        && !csharp_callable_member_shapes_match(left, right)
+        && csharp_same_declaring_type(def_idx, by_value, by_ref)
+}
+
+/// Whether two members with the same qualified parent name belong to one type.
+/// Parts of a generic partial type are not matched: `Foo<T>` and `Foo<T, U>`
+/// share a name.
+fn csharp_same_declaring_type(def_idx: &DefinitionIndex, left: u32, right: u32) -> bool {
+    let (Some(left), Some(right)) = (
+        csharp_candidate_owner(def_idx, left),
+        csharp_candidate_owner(def_idx, right),
+    ) else {
+        return false;
+    };
+    let is_plain_partial = |owner: u32| {
+        def_idx.definitions.get(owner as usize).is_some_and(|definition| {
+            definition.modifiers.iter().any(|modifier| modifier == "partial")
+                && !csharp_type_definition_is_generic(definition)
+        })
+    };
+    left == right || (is_plain_partial(left) && is_plain_partial(right))
+}
+
+/// Index of the innermost type declaration that contains the candidate.
+fn csharp_candidate_owner(def_idx: &DefinitionIndex, candidate: u32) -> Option<u32> {
     let member = def_idx.definitions.get(candidate as usize)?;
     let file_definitions = def_idx.file_index.get(&member.file_id)?;
-    file_definitions.iter()
-        .filter_map(|&definition_index| def_idx.definitions.get(definition_index as usize))
-        .filter(|definition| {
+    file_definitions.iter().copied()
+        .filter_map(|index| Some((index, def_idx.definitions.get(index as usize)?)))
+        .filter(|(_, definition)| {
             matches!(
                 definition.kind,
                 DefinitionKind::Class
@@ -5817,7 +5911,16 @@ fn csharp_candidate_owner_is_generic(
             ) && definition.line_start <= member.line_start
                 && definition.line_end >= member.line_end
         })
-        .min_by_key(|definition| definition.line_end.saturating_sub(definition.line_start))
+        .min_by_key(|(_, definition)| definition.line_end.saturating_sub(definition.line_start))
+        .map(|(index, _)| index)
+}
+
+fn csharp_candidate_owner_is_generic(
+    def_idx: &DefinitionIndex,
+    candidate: u32,
+) -> Option<bool> {
+    csharp_candidate_owner(def_idx, candidate)
+        .and_then(|owner| def_idx.definitions.get(owner as usize))
         .filter(|definition| definition.signature.is_some())
         .map(csharp_type_definition_is_generic)
 }

@@ -7,6 +7,19 @@
   modified or deleted), its first letter was cut off: `HANGELOG.md` instead of
   `CHANGELOG.md`.
 
+- **Find C# calls that `xray_callers` missed because of argument modifiers or
+  names.** Calls to `in` and `ref readonly` parameters now match every call form
+  C# accepts, including no modifier
+  ([#480](https://github.com/pustynsky/xray/issues/480)). Named arguments match
+  parameters regardless of the `@` prefix
+  ([#481](https://github.com/pustynsky/xray/issues/481)). The words `ref`, `out`
+  and `in` inside strings, LINQ queries and default values are no longer read as
+  modifiers. The definition cache is rebuilt once after the update.
+
+  An argument without a modifier selects `M(int)` over `M(in int)`, as in C#.
+  `symbolId` changes for methods whose parameter text contained one of these
+  words outside a modifier.
+
 - **Report exact file names from Git.** `xray_git_activity` without the cache no
   longer returns quoted and escaped names for non-ASCII files or drops leading
   and trailing spaces, so `includeDeleted` no longer lists such live files as
@@ -43,7 +56,7 @@
 - **Recover definition indexing after interrupted parses.** Reset reused C#,
   TypeScript/TSX and Rust parsers before each independent document so a timeout
   cannot leak the previous file's nodes into the next file or discard an entire
-  worker chunk through a buffer-bounds panic. Definition-cache version 13 rejects
+  worker chunk through a buffer-bounds panic. Definition-cache version 13 and later reject
   older caches, including zero-panic caches that may contain mixed-source results;
   definitions-enabled serve startup rebuilds and persists fresh results without
   changing source files. Existing timeout, size-limit and skipped-file behavior
