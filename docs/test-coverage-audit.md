@@ -151,8 +151,9 @@ The current tracked workflow is [.github/workflows/ci.yml](../.github/workflows/
 | `classify` | Ubuntu, PowerShell 7 | Policy regression tests and conservative PR change classification | Synthetic Git repositories |
 | `setup` | Windows, PowerShell 5.1 and 7 | Local MCP setup, legacy migration, extension detection, and setup dependencies | Setup fixtures |
 | `clippy` | Windows, Ubuntu | `cargo clippy --workspace --all-targets --locked -- -D warnings` | No |
+| `build-windows` | Windows | `cargo build --bin xray --locked`; uploads the debug executable | No |
 | `test-windows`, `test-ubuntu` | Windows, Ubuntu | `cargo test --workspace --locked` | No |
-| `setup-integration` | Windows, PowerShell 5.1 and 7 | `test-mcp-setup.ps1 -UserMcpOnly -XrayBinary ...` and `test-setup-xray-repos.ps1 -XrayBinary ...` | Real-process setup scenarios |
+| `setup-integration` | Windows, PowerShell 5.1 and 7 | `test-mcp-setup.ps1 -UserMcpOnly -XrayBinary ...` and `test-setup-xray-repos.ps1 -XrayBinary ...`, in separate jobs | Real-process setup scenarios |
 | `feature-matrix` | Ubuntu | default, all features, no default, and isolated C#/TypeScript/Rust/XML checks | No |
 | `audit` | Ubuntu | `cargo audit --deny warnings --ignore RUSTSEC-2025-0141` | No |
 | `deny` | Ubuntu | `cargo deny check` | No |
@@ -197,15 +198,16 @@ to succeed and every heavy job to be skipped. Check that the gate summary says
 heavy checks were not required, rather than claiming they passed. A manual run
 always selects Full and cannot verify this documentation-only path.
 
-The Windows Rust job uploads its debug executable as a one-day artifact.
-Both `setup-integration` jobs download that binary from the same workflow run
-and run the full user and bulk setup suites in parallel. They depend only on
-`test-windows`, not on the Ubuntu job. Rust test jobs have a 30-minute timeout;
-local and integration setup jobs have a 20-minute timeout.
+The `build-windows` job uploads its debug executable as a one-day artifact. The
+four `setup-integration` jobs download that binary from the same workflow run
+and run in parallel, one job per suite (user or bulk) and PowerShell version.
+They depend only on `build-windows`, not on the Rust test jobs.
+Rust build and test jobs have a 30-minute timeout; local and integration setup
+jobs have a 20-minute timeout.
 
-Re-running the Windows job replaces its artifact. Once the one-day retention
-expires, use "Re-run all jobs" rather than "Re-run failed jobs" so the Windows
-job builds and uploads the executable again.
+Re-running the build job replaces its artifact. Once the one-day retention
+expires, use "Re-run all jobs" rather than "Re-run failed jobs" so the build
+job uploads the executable again.
 
 These setup scenarios do not replace the broader public-tool E2E suite.
 No workflow invokes [e2e-test.ps1](../e2e-test.ps1).

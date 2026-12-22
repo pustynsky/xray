@@ -97,6 +97,27 @@ jobs:
       - name: cargo clippy --workspace --all-targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  build-windows:
+    name: Build (windows-latest)
+    needs: classify
+    if: needs.classify.outputs.mode == 'full'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build --bin xray --locked
+        run: cargo build --bin xray --locked
+      - name: Upload Windows test binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-windows-test-binary
+          path: .\target\debug\xray.exe
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   test-windows:
     name: Test (windows-latest)
     needs: classify
@@ -122,14 +143,6 @@ jobs:
           $stray = git ls-files --others -- '*.file-list*' '*.word-search*' '*.code-structure*' '*.git-history*' '*.debug.log' ':!target'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($stray) { throw "Tests must set index_base to a temp directory. Stray index files: $($stray -join ', ')" }
-      - name: Upload Windows test binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: xray-windows-test-binary
-          path: .\target\debug\xray.exe
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
 
   test-ubuntu:
     name: Test (ubuntu-latest)
@@ -154,8 +167,9 @@ jobs:
           if ($stray) { throw "Tests must set index_base to a temp directory. Stray index files: $($stray -join ', ')" }
 
   setup-integration:
-    name: MCP user setup (${{ matrix.shell }})
-    needs: [classify, test-windows]
+    name: MCP user setup (${{ matrix.shell }}, ${{ matrix.suite }})
+    # Needs only the binary, so it runs in parallel with the Rust tests.
+    needs: [classify, build-windows]
     if: needs.classify.outputs.mode == 'full'
     runs-on: windows-latest
     timeout-minutes: 20
@@ -163,6 +177,7 @@ jobs:
       fail-fast: false
       matrix:
         shell: [powershell, pwsh]
+        suite: [user, bulk]
     env:
       XRAY_BINARY: ${{ github.workspace }}\ci-artifacts\xray.exe
     steps:
@@ -181,19 +196,27 @@ jobs:
           & $env:XRAY_BINARY --version
           exit $LASTEXITCODE
       - name: Test user MCP setup (PowerShell 5.1)
-        if: matrix.shell == 'powershell'
+        if: matrix.suite == 'user' && matrix.shell == 'powershell'
         shell: powershell
         run: |
           & .\scripts\test-mcp-setup.ps1 -UserMcpOnly -XrayBinary $env:XRAY_BINARY
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\scripts\test-setup-xray-repos.ps1 -XrayBinary $env:XRAY_BINARY
           exit $LASTEXITCODE
       - name: Test user MCP setup (PowerShell 7)
-        if: matrix.shell == 'pwsh'
+        if: matrix.suite == 'user' && matrix.shell == 'pwsh'
         shell: pwsh
         run: |
           & .\scripts\test-mcp-setup.ps1 -UserMcpOnly -XrayBinary $env:XRAY_BINARY
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit $LASTEXITCODE
+      - name: Test bulk MCP setup (PowerShell 5.1)
+        if: matrix.suite == 'bulk' && matrix.shell == 'powershell'
+        shell: powershell
+        run: |
+          & .\scripts\test-setup-xray-repos.ps1 -XrayBinary $env:XRAY_BINARY
+          exit $LASTEXITCODE
+      - name: Test bulk MCP setup (PowerShell 7)
+        if: matrix.suite == 'bulk' && matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
           & .\scripts\test-setup-xray-repos.ps1 -XrayBinary $env:XRAY_BINARY
           exit $LASTEXITCODE
 
@@ -261,7 +284,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [classify, setup, clippy, test-windows, test-ubuntu, setup-integration, feature-matrix, audit, deny]
+    needs: [classify, setup, clippy, build-windows, test-windows, test-ubuntu, setup-integration, feature-matrix, audit, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
