@@ -240,6 +240,19 @@ pub(crate) fn record_watcher_event_error(stats: &WatcherStats, err: &notify::Err
     warn!(error = %err, "File watcher error");
 }
 
+fn observe_trigram_event(
+    gate: &crate::mcp::handlers::utils::TrigramRebuildGate,
+    event: &Event,
+    extensions: &[String],
+    now: Instant,
+) {
+    if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_))
+        && event.paths.iter().any(|p| matches_extensions(p, extensions) && !is_inside_git_dir(p))
+    {
+        *gate.last_content_event.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
+}
+
 
 #[allow(clippy::too_many_arguments)]
 pub fn start_watcher(
@@ -264,7 +277,19 @@ pub fn start_watcher(
 ) -> notify::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
 
-    let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
+    // Observe before enqueueing: the consumer may be flushing a batch or saving
+    // indexes. Only applied content changes below can schedule a rebuild.
+    let event_gate = Arc::clone(&trigram_build_gate);
+    let event_extensions = content_extensions.clone();
+    let generation = Arc::clone(&watcher_generation);
+    let mut watcher = RecommendedWatcher::new(move |result: notify::Result<Event>| {
+        if let Ok(event) = &result && generation.load(Ordering::Acquire) == my_generation {
+            observe_trigram_event(&event_gate, event, &event_extensions, Instant::now());
+        }
+        if tx.send(result).is_err() {
+            debug!("watcher receiver closed");
+        }
+    }, Config::default())?;
     watcher.watch(&dir, RecursiveMode::Recursive)?;
 
     let dir_str = clean_path(&dir.to_string_lossy());
@@ -351,6 +376,9 @@ pub fn start_watcher(
         // no-ops on read failure).
         let (content_added, content_modified, content_removed) =
             reconcile_content_index_with_scope(&index, &dir_str, &content_extensions, respect_git_exclude, &scope);
+        if content_added + content_modified + content_removed > 0 {
+            crate::mcp::handlers::schedule_watcher_trigram(&index, &trigram_build_gate);
+        }
 
         let def_changed = if let Some(ref def_idx) = def_index {
             // Non-blocking reconciliation: parse files OUTSIDE the lock, apply INSIDE.
@@ -916,7 +944,7 @@ fn process_watcher_batch_with_scope(
 
 
 #[cfg(test)]
-fn process_batch(
+pub(crate) fn process_batch(
     index: &Arc<RwLock<ContentIndex>>,
     def_index: &Option<Arc<RwLock<DefinitionIndex>>>,
     dirty_files: &mut HashSet<PathBuf>,
@@ -1006,9 +1034,7 @@ fn process_batch_with_scope(
         };
     }
     if content_result.applied_changes {
-        trigram_build_gate.mark_dirty(
-            crate::mcp::handlers::utils::TrigramDirtyTrigger::Watcher,
-        );
+        crate::mcp::handlers::schedule_watcher_trigram(index, trigram_build_gate);
     }
 
     // Update definition index (if available)
@@ -1359,7 +1385,7 @@ fn update_content_index_with_scope(
                 // A targeted batch cannot certify the whole index: another path
                 // may still need a retry. Only reconciliation can
                 // advance the persisted content watermark.
-                idx.trigram_dirty = true;
+                idx.invalidate_trigram();
             }
 
             // Conditionally shrink collections after retain() to release excess capacity.
@@ -2399,7 +2425,7 @@ fn ensure_path_to_id(index: &mut ContentIndex) {
             postings.retain(|posting| !duplicate_ids.contains(&posting.file_id));
         }
         index.index.retain(|_, postings| !postings.is_empty());
-        index.trigram_dirty = true;
+        index.invalidate_trigram();
         warn!(duplicates = duplicate_ids.len(), "Removed duplicate content-index path IDs");
     }
 
@@ -3132,9 +3158,7 @@ fn periodic_rescan_once_with_scope(
         // watermark, so any reported def delta must also be persisted.
         let content_changed = applied_added + applied_modified + applied_removed > 0;
         if content_changed {
-            trigram_build_gate.mark_dirty(
-                crate::mcp::handlers::utils::TrigramDirtyTrigger::Watcher,
-            );
+            crate::mcp::handlers::schedule_watcher_trigram(index, trigram_build_gate);
         }
         index_changed = content_changed || definition_changed;
         if index_changed {
@@ -3542,7 +3566,7 @@ fn reconcile_content_index_with_disk_files_scoped(
                 if !has_failed_indexed_files {
                     idx.created_at = walk_start;
                 }
-                idx.trigram_dirty = true;
+                idx.invalidate_trigram();
             }
 
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

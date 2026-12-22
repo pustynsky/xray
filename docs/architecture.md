@@ -249,7 +249,7 @@ The `TrigramIndex` is a field of `ContentIndex`, not an `Option`. It is always b
 pub struct ContentIndex {
     // ... existing fields ...
     pub trigram: TrigramIndex,        // always populated
-    pub trigram_dirty: bool,          // lazy rebuild flag for watcher
+    pub trigram_dirty: bool,          // true until a matching rebuild commits
 }
 ```
 
@@ -303,22 +303,25 @@ Build time is ~200ms for 754K tokens. Negligible next to the main index build (~
 
 That's ~23% overhead on top of the 242 MB content index.
 
-#### Watcher integration (lazy rebuild)
+#### Watcher integration (background rebuild)
 
-The watcher uses a **lazy rebuild strategy** rather than incrementally maintaining the trigram index on every file change:
+Applied watcher batches, startup reconciliation, periodic rescans and `xray_edit`
+invalidate the trigram under the content write lock. They share one pending
+request: run 1 s after the later of the last content update and the latest
+matching filesystem notification, or 30 s from the first pending update,
+whichever comes first. This bounds scheduling delay, not build time. `xray_info` reports
+`lastBuildTrigger: "watcher"` after a successful watcher rebuild.
 
-1. On file change: watcher updates the main inverted index incrementally (as before) and sets `trigram_dirty = true`.
-2. On the next substring search: if `trigram_dirty`, the trigram index is rebuilt from scratch and swapped in. Then `trigram_dirty = false`.
-3. On bulk reindex (changes > threshold): trigram is rebuilt alongside the main index.
+Startup, maintenance and wide queries use one single-flight gate. A builder
+copies token keys and a process-local generation under a read lock, builds
+without the lock and swaps under a write lock only if the dirty generation still
+matches. Checkpoints taken before publication stay dirty. An overlapping update
+queues one follow-up rather than extending the current gate hold. Full builds
+still temporarily retain both old and new data; discarded attempts cost CPU too.
 
-**Locking discipline (`ensure_trigram_index` in [`src/mcp/handlers/grep.rs`](../src/mcp/handlers/grep.rs)).** The rebuild work itself runs under the `ContentIndex` **read lock**. It does not block other readers. Concurrent `xray_grep` / `xray_callers` queries continue without contention. Only the final pointer swap takes the **write lock**, and a double-checked `trigram_dirty` re-test inside the write critical section guards against duplicate work when two readers race into rebuild. The historical "~200ms write-lock stall on rebuild" no longer applies. The write critical section is microseconds (assignment + flag flip). The rebuild itself is the dominant cost but does not stall readers.
-
-```text
-(reader path on a dirty trigram)
-  read-lock  → build new TrigramIndex from inverted index (the hot work)
-  write-lock → if still dirty: index.trigram = new; trigram_dirty = false (microseconds)
-  read-lock  → normal substring query against fresh trigram
-```
+A wide search can beat the timer or wait for one attempt. If the acquired search
+snapshot is dirty, substring search uses current tokens and lineRegex scans
+files without a trigram prefilter.
 
 This keeps the watcher fast (no O(n) index shifting) and keeps reader latency bounded even when a rebuild is in flight.
 
@@ -643,7 +646,7 @@ A single consolidated reference for all indexing scenarios. For detailed interna
 
 | Trigger | What Happens | Indexes Affected | Time |
 |---------|-------------|-----------------|------|
-| Substring search after file watcher update | `trigram_dirty` flag → trigram index rebuilt from inverted index on next `xray_grep` with `substring=true`. Build runs under read-lock (does **not** block other readers); only the pointer swap takes the write-lock (microseconds, double-checked). | TrigramIndex (in-memory, part of ContentIndex) | rebuild dominates request latency; concurrent reads unaffected |
+| Substring search after file watcher update | Coalesced background rebuild; on-demand fallback before readiness. | TrigramIndex (part of ContentIndex) | No rebuild in a query after successful publication. |
 | `xray fast` with stale FileIndex | Auto-rebuild if `--auto-reindex true` (default) | FileIndex | ~2–4s |
 | `xray grep` with stale ContentIndex | Auto-rebuild if `--auto-reindex true` (default) | ContentIndex | ~7–16s |
 

@@ -1113,6 +1113,7 @@ fn load_or_build_content_index(
         file_token_counts: Vec::new(),
         trigram: TrigramIndex::default(),
         trigram_dirty: false,
+        trigram_generation: 0,
         path_to_id: if watch { Some(HashMap::new()) } else { None },
         read_errors: 0,
         lossy_file_count: 0,
@@ -1204,8 +1205,8 @@ fn load_or_build_content_index(
         crate::mcp::handlers::utils::record_content_index_publish(index_epoch);
         let publish_elapsed = publish_start.elapsed();
         // ── Trigram warm-up: phase-1 SYNCHRONOUS on this thread. ──
-        // `start_warm_trigram_index` snapshots tokens + clears `trigram_dirty`
-        // under a brief write-lock grab BEFORE returning, then spawns the
+        // `start_warm_trigram_index` snapshots tokens under a brief read lock
+        // BEFORE returning, then spawns the
         // long offline build in the background. This must happen before
         // `schedule_rebuild_file_tokens` below, because file_tokens rebuild
         // holds the `ContentIndex` write lock for ~3 s on a 76K-file

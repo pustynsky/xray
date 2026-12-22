@@ -2500,6 +2500,7 @@ pub fn build_content_index(args: &ContentIndexArgs) -> Result<ContentIndex, Sear
         file_token_counts,
         trigram,
         trigram_dirty: false,
+        trigram_generation: 0,
         path_to_id: None,
         read_errors,
         lossy_file_count,

@@ -203,6 +203,7 @@ fn test_content_index_field_count_guard() {
         file_tokens_authoritative: false,
         trigram: TrigramIndex::default(),
         trigram_dirty: false,
+        trigram_generation: 0,
         path_to_id: None,
         read_errors: 0,
         lossy_file_count: 0,

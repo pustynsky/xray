@@ -2102,23 +2102,117 @@ fn attach_trigram_query_timing(
 }
 
 
-pub(crate) fn schedule_trigram_rebuild_after_edit(ctx: &HandlerContext) {
-    let index = Arc::clone(&ctx.index);
-    let gate = Arc::clone(&ctx.trigram_build_gate);
-    gate.mark_dirty(utils::TrigramDirtyTrigger::Edit);
+#[derive(Default)]
+pub(super) struct TrigramWorker {
+    pending: Option<(Instant, Instant, utils::TrigramBuildTrigger)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    warmup: Option<std::thread::JoinHandle<()>>,
+    running: bool,
+    closed: bool,
+    generation: u64,
+}
 
-    if let Err(error) = std::thread::Builder::new()
-        .name("xray-trigram-rebuild".to_string())
-        .spawn(move || {
-            rebuild_trigram_index_singleflight(
-                &index,
-                &gate,
-                false,
-                utils::TrigramBuildTrigger::Edit,
-            )
-        })
+impl utils::TrigramRebuildGate {
+    pub(crate) fn trigram_deadline(&self, first: Instant, last: Instant) -> Instant {
+        // A forced batch is not a quiet period. New notifications can only push
+        // the quiet deadline out, so recheck on wake rather than waking per event.
+        let event = *self.last_content_event.lock().unwrap_or_else(|e| e.into_inner());
+        let quiet = last.max(event.unwrap_or(last)) + Duration::from_secs(1);
+        quiet.min(first + Duration::from_secs(30))
+    }
+
+    pub(crate) fn stop_worker(&self, shutdown: bool) {
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        worker.closed |= shutdown;
+        worker.pending = None;
+        worker.generation += 1;
+        worker.running = false;
+        let handles = [worker.handle.take(), worker.warmup.take()];
+        self.wake.notify_all();
+        drop(worker);
+        for handle in handles.into_iter().flatten() {
+            if handle.join().is_err() {
+                warn!("trigram worker panicked; dirty index will be rebuilt on demand");
+            }
+        }
+    }
+}
+
+pub(crate) fn schedule_watcher_trigram(
+    index: &Arc<RwLock<ContentIndex>>,
+    gate: &Arc<utils::TrigramRebuildGate>,
+) {
+    gate.mark_dirty(utils::TrigramDirtyTrigger::Watcher);
+    schedule_trigram(index, gate, utils::TrigramBuildTrigger::Watcher);
+}
+
+pub(crate) fn schedule_trigram_rebuild_after_edit(ctx: &HandlerContext) {
+    ctx.trigram_build_gate.mark_dirty(utils::TrigramDirtyTrigger::Edit);
+    schedule_trigram(&ctx.index, &ctx.trigram_build_gate, utils::TrigramBuildTrigger::Edit);
+}
+
+fn schedule_trigram(
+    index: &Arc<RwLock<ContentIndex>>,
+    gate: &Arc<utils::TrigramRebuildGate>,
+    trigger: utils::TrigramBuildTrigger,
+) {
+    let mut worker = gate.worker.lock().unwrap_or_else(|e| e.into_inner());
+    if worker.closed { return; }
+    let now = Instant::now();
+    let first = worker.pending.map_or(now, |p| p.0);
+    worker.pending = Some((first, now, trigger));
+    if worker.running {
+        gate.wake.notify_one();
+        return;
+    }
+    let generation = worker.generation;
+    let index = Arc::clone(index);
+    let bg_gate = Arc::clone(gate);
+    match std::thread::Builder::new().name("xray-trigram-rebuild".into())
+        .spawn(move || run_trigram_worker(index, bg_gate, generation))
     {
-        warn!(error = %error, "[grep-trace] failed to spawn background trigram rebuild");
+        Ok(handle) => {
+            worker.handle = Some(handle);
+            worker.running = true;
+        }
+        Err(error) => {
+            worker.pending = None;
+            warn!(%error, "failed to start trigram worker; falling back to query rebuild");
+        }
+    }
+}
+
+fn run_trigram_worker(
+    index: Arc<RwLock<ContentIndex>>,
+    gate: Arc<utils::TrigramRebuildGate>,
+    generation: u64,
+) {
+    let mut worker = gate.worker.lock().unwrap_or_else(|e| e.into_inner());
+    while worker.generation == generation {
+        let Some((first, last, trigger)) = worker.pending else {
+            worker.running = false;
+            return;
+        };
+        let deadline = gate.trigram_deadline(first, last);
+        if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
+            worker = gate.wake.wait_timeout(worker, delay).unwrap_or_else(|e| e.into_inner()).0;
+            continue;
+        }
+        worker.pending = None;
+        drop(worker);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rebuild_trigram_index_singleflight(&index, &gate, false, trigger);
+            index.read().unwrap_or_else(|e| e.into_inner()).trigram_dirty
+        }));
+        if result.is_err() {
+            warn!("trigram rebuild panicked; retaining dirty index for query fallback");
+        }
+        worker = gate.worker.lock().unwrap_or_else(|e| e.into_inner());
+        // A query or startup build may have owned the gate at the deadline.
+        if worker.generation == generation && worker.pending.is_none() && matches!(result, Ok(true)) {
+            let now = Instant::now();
+            worker.pending = Some((now, now, trigger));
+        }
     }
 }
 
@@ -2139,9 +2233,7 @@ pub(crate) fn warm_trigram_index(
     index: &Arc<RwLock<ContentIndex>>,
     gate: &Arc<utils::TrigramRebuildGate>,
 ) -> (usize, usize) {
-    // Cheap read-locked dirty check. We don't hold the lock across the
-    // rebuild — `rebuild_trigram_index_singleflight` re-checks under the
-    // write lock for race correctness.
+    // The gate owner rechecks under the snapshot read lock.
     let needs_rebuild = match index.read() {
         Ok(idx) => idx.trigram_dirty,
         Err(poisoned) => poisoned.into_inner().trigram_dirty,
@@ -2163,153 +2255,56 @@ pub(crate) fn warm_trigram_index(
 }
 
 /// Eager-startup variant of [`warm_trigram_index`] that performs phase-1
-/// (snapshot tokens + clear dirty) **synchronously on the caller thread**,
+/// (snapshot tokens, retaining dirty) **synchronously on the caller thread**,
 /// then spawns a background thread for the offline build + swap + page-in.
 ///
 /// Why split: on a cache-load startup, `cmd_serve` spawns this warm-up
 /// alongside `schedule_rebuild_file_tokens`. The latter holds the
-/// `ContentIndex` write lock for ~3 s on a 76K-file workspace. If the
-/// warm-up's first `index.write()` lands AFTER the file_tokens write lock
-/// has latched, the warm-up serializes behind it (~+3 s on
-/// `trigramWarmupReady`). Performing phase-1 synchronously on the caller
-/// thread before the file_tokens spawn guarantees the trigram snapshot
-/// wins the race for the write lock; the long offline build then runs in
-/// parallel with the file_tokens rebuild.
+/// `ContentIndex` write lock for ~3 s on a 76K-file workspace. Snapshotting
+/// under a read lock before starting that writer lets the offline trigram
+/// build run in parallel with the file_tokens rebuild.
 ///
-/// The single-flight gate is held across the whole operation via a
-/// `TrigramBuildGuard` carried into the background thread, so concurrent
-/// `xray_edit`-driven rebuilds wait via the existing condvar path.
+/// The guard is created before spawning so spawn failure releases waiters too.
 pub(crate) fn start_warm_trigram_index(
     index: &Arc<RwLock<ContentIndex>>,
     gate: &Arc<utils::TrigramRebuildGate>,
 ) {
-    let warmup_start = Instant::now();
-
-    // Try to acquire the single-flight gate. If a rebuild is already in
-    // flight (e.g. an `xray_edit` fired between content-publish and here),
-    // fall back to page-in only — that other rebuild will populate the
-    // trigram for us.
-    {
-        let mut building = gate.building.lock().unwrap_or_else(|e| e.into_inner());
-        if *building {
-            drop(building);
-            spawn_warmup_page_in_only(Arc::clone(index), warmup_start);
-            return;
-        }
-        *building = true;
+    let mut worker = gate.worker.lock().unwrap_or_else(|e| e.into_inner());
+    if worker.closed { return; }
+    let mut building = gate.building.lock().unwrap_or_else(|e| e.into_inner());
+    if *building { return; }
+    *building = true;
+    drop(building);
+    let guard = TrigramBuildGuard { gate: Arc::clone(gate), completed: None };
+    let snapshot = trigram_snapshot(index);
+    if snapshot.is_some() {
+        gate.mark_dirty(utils::TrigramDirtyTrigger::Startup);
     }
-
-    // Phase 1 (sync, on caller thread): under write lock, check the dirty
-    // bit and snapshot tokens. Brief — a `Vec::clone` over HashMap keys
-    // (~3.8 M entries on Shared, ~50 ms) versus the multi-second
-    // file_tokens hold we are racing.
-    let initial_snapshot: Option<Vec<String>> = {
-        let mut idx = index.write().unwrap_or_else(|e| e.into_inner());
-        if idx.trigram_dirty {
-            let tokens: Vec<String> = idx.index.keys().cloned().collect();
-            idx.trigram_dirty = false;
-            Some(tokens)
+    let index = Arc::clone(index);
+    let start = Instant::now();
+    match std::thread::Builder::new().name("xray-trigram-warmup".into()).spawn(move || {
+        crate::index::log_phase("trigramWarmupStarted", &[]);
+        if let Some(snapshot) = snapshot {
+            build_and_publish_trigram(&index, guard, snapshot, utils::TrigramBuildTrigger::Startup);
         } else {
-            None
+            drop(guard);
         }
-    };
-
-    let Some(initial_tokens) = initial_snapshot else {
-        // Trigram already clean — release gate and run page-in only.
-        {
-            let mut building = gate.building.lock().unwrap_or_else(|e| e.into_inner());
-            *building = false;
-            gate.done.notify_all();
-        }
-        spawn_warmup_page_in_only(Arc::clone(index), warmup_start);
-        return;
-    };
-
-    gate.mark_dirty(utils::TrigramDirtyTrigger::Startup);
-
-    // Phase 2/3 (background): offline build + swap + re-loop on race + page-in.
-    let bg_index = Arc::clone(index);
-    let bg_gate = Arc::clone(gate);
-    let spawn_result = std::thread::Builder::new()
-        .name("xray-trigram-warmup".to_string())
-        .spawn(move || {
-            crate::index::log_phase("trigramWarmupStarted", &[]);
-            let mut guard = TrigramBuildGuard {
-                gate: Arc::clone(&bg_gate),
-                completed: None,
-            };
-            let build_start = Instant::now();
-
-            let mut tokens = initial_tokens;
-            loop {
-                let trigram = build_trigram_index_from_tokens(tokens, 0);
-
-                let mut idx = bg_index.write().unwrap_or_else(|e| e.into_inner());
-                idx.trigram = trigram;
-                let dirty_after_swap = idx.trigram_dirty;
-                if dirty_after_swap {
-                    tokens = idx.index.keys().cloned().collect();
-                    idx.trigram_dirty = false;
-                } else {
-                    tokens = Vec::new();
-                }
-                drop(idx);
-
-                if !dirty_after_swap {
-                    break;
-                }
-                info!("[grep-trace] trigram dirtied during warm-up rebuild; rebuilding again");
-            }
-            let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
-
-            // Page-in pass.
-            let idx = bg_index.read().unwrap_or_else(|e| e.into_inner());
-            let (trigrams, tkns) = idx.warm_up();
-            crate::index::log_phase("trigramWarmupReady", &[
-                ("trigramWarmupMs", crate::index::format_duration_ms(warmup_start.elapsed())),
-                ("trigrams", trigrams.to_string()),
-                ("tokens", tkns.to_string()),
-            ]);
-            crate::index::log_memory("serve: trigram warm-up done");
-            guard.complete(utils::TrigramBuildTrigger::Startup, build_ms);
-        });
-
-    // If the bg thread failed to spawn, the closure was dropped: the
-    // `TrigramBuildGuard` was never constructed, so the gate would stay
-    // latched forever, AND we already cleared `trigram_dirty` above. A
-    // later wide grep would then either skip the rebuild (dirty=false →
-    // stale trigram) or wait forever on the stuck gate. Restore both
-    // pieces of state so the next grep can re-trigger a rebuild via
-    // `rebuild_trigram_index_singleflight`.
-    if let Err(err) = spawn_result {
-        warn!(
-            "[grep-trace] failed to spawn trigram warm-up thread; restoring trigram_dirty and releasing gate: {}",
-            err
-        );
-        {
-            let mut idx = index.write().unwrap_or_else(|e| e.into_inner());
-            idx.trigram_dirty = true;
-        }
-        let mut building = gate.building.lock().unwrap_or_else(|e| e.into_inner());
-        *building = false;
-        gate.done.notify_all();
+        let (trigrams, tokens) = index.read().unwrap_or_else(|e| e.into_inner()).warm_up();
+        crate::index::log_phase("trigramWarmupReady", &[
+            ("trigramWarmupMs", crate::index::format_duration_ms(start.elapsed())),
+            ("trigrams", trigrams.to_string()),
+            ("tokens", tokens.to_string()),
+        ]);
+        crate::index::log_memory("serve: trigram warm-up done");
+    }) {
+        Ok(handle) => worker.warmup = Some(handle),
+        Err(error) => warn!(%error, "failed to spawn trigram warm-up; query fallback available"),
     }
 }
 
-fn spawn_warmup_page_in_only(index: Arc<RwLock<ContentIndex>>, warmup_start: Instant) {
-    let _ = std::thread::Builder::new()
-        .name("xray-trigram-warmup".to_string())
-        .spawn(move || {
-            crate::index::log_phase("trigramWarmupStarted", &[]);
-            let idx = index.read().unwrap_or_else(|e| e.into_inner());
-            let (trigrams, tokens) = idx.warm_up();
-            crate::index::log_phase("trigramWarmupReady", &[
-                ("trigramWarmupMs", crate::index::format_duration_ms(warmup_start.elapsed())),
-                ("trigrams", trigrams.to_string()),
-                ("tokens", tokens.to_string()),
-            ]);
-            crate::index::log_memory("serve: trigram warm-up done");
-        });
+fn trigram_snapshot(index: &RwLock<ContentIndex>) -> Option<(u64, Vec<String>)> {
+    let idx = index.read().unwrap_or_else(|e| e.into_inner());
+    idx.trigram_dirty.then(|| (idx.trigram_generation, idx.index.keys().cloned().collect()))
 }
 
 fn rebuild_trigram_index_singleflight(
@@ -2318,82 +2313,50 @@ fn rebuild_trigram_index_singleflight(
     wait_for_inflight: bool,
     trigger: utils::TrigramBuildTrigger,
 ) -> TrigramEnsureOutcome {
-    let wait_start = Instant::now();
-    let mut wait_ms = 0.0;
     let mut building = gate.building.lock().unwrap_or_else(|e| e.into_inner());
-    while *building {
-        if !wait_for_inflight {
-            debug!("[grep-trace] trigram rebuild already in progress; background duplicate skipped");
-            return TrigramEnsureOutcome::default();
-        }
-        info!("[grep-trace] waiting for in-flight trigram rebuild before wide trigram-dependent search");
-        let wait_iteration_start = Instant::now();
-        building = gate.done.wait(building).unwrap_or_else(|e| e.into_inner());
-        wait_ms += wait_iteration_start.elapsed().as_secs_f64() * 1000.0;
+    if *building {
+        if !wait_for_inflight { return TrigramEnsureOutcome::default(); }
+        let start = Instant::now();
+        // After one attempt the caller rechecks freshness under its search lock.
+        drop(gate.done.wait(building).unwrap_or_else(|e| e.into_inner()));
+        return TrigramEnsureOutcome { wait_ms: start.elapsed().as_secs_f64() * 1000.0, build_ms: 0.0 };
     }
     *building = true;
     drop(building);
+    let guard = TrigramBuildGuard { gate: Arc::clone(gate), completed: None };
+    let Some(snapshot) = trigram_snapshot(index) else { return TrigramEnsureOutcome::default(); };
+    let build_ms = build_and_publish_trigram(index, guard, snapshot, trigger);
+    TrigramEnsureOutcome { wait_ms: 0.0, build_ms }
+}
 
-    let mut guard = TrigramBuildGuard {
-        gate: Arc::clone(gate),
-        completed: None,
-    };
-    let mut total_build_ms = 0.0;
-
-    loop {
-        let trigram_check_start = Instant::now();
-        let mut idx = index.write().unwrap_or_else(|e| e.into_inner());
-        let dirty_check_ms = trigram_check_start.elapsed().as_secs_f64() * 1000.0;
-        if !idx.trigram_dirty {
-            debug!(
-                wait_ms = format_args!("{:.3}", wait_start.elapsed().as_secs_f64() * 1000.0),
-                dirty_check_ms = format_args!("{:.3}", dirty_check_ms),
-                "[substring-trace] trigram dirty check clean"
-            );
-            return TrigramEnsureOutcome { wait_ms, build_ms: 0.0 };
-        }
-
-        let tokens: Vec<String> = idx.index.keys().cloned().collect();
+fn build_and_publish_trigram(
+    index: &RwLock<ContentIndex>,
+    mut guard: TrigramBuildGuard,
+    (generation, tokens): (u64, Vec<String>),
+    trigger: utils::TrigramBuildTrigger,
+) -> f64 {
+    #[cfg(test)]
+    {
+        guard.gate.attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let hook = guard.gate.after_snapshot.lock().unwrap().take();
+        if let Some(hook) = hook { hook(); }
+    }
+    let start = Instant::now();
+    let trigram = build_trigram_index_from_tokens(tokens, 0);
+    let build_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut idx = index.write().unwrap_or_else(|e| e.into_inner());
+    let published = idx.trigram_dirty && idx.trigram_generation == generation;
+    if published {
+        let previous = std::mem::replace(&mut idx.trigram, trigram);
         idx.trigram_dirty = false;
         drop(idx);
-
-        let rebuild_start = Instant::now();
-        info!(
-            dirty_check_ms = format_args!("{:.3}", dirty_check_ms),
-            token_count = tokens.len(),
-            "[grep-trace] trigram dirty; rebuilding before trigram-dependent search"
-        );
-
-        let trigram = build_trigram_index_from_tokens(tokens, 0);
-        let token_count = trigram.tokens.len();
-        let trigram_count = trigram.trigram_map.len();
-        let build_ms = rebuild_start.elapsed().as_secs_f64() * 1000.0;
-        total_build_ms += build_ms;
-        let swap_start = Instant::now();
-
-        let mut idx = index.write().unwrap_or_else(|e| e.into_inner());
-        idx.trigram = trigram;
-        let dirty_after_swap = idx.trigram_dirty;
+        guard.complete(trigger, build_ms);
+        drop(previous);
+    } else {
         drop(idx);
-
-        let swap_ms = swap_start.elapsed().as_secs_f64() * 1000.0;
-        let total_ms = rebuild_start.elapsed().as_secs_f64() * 1000.0;
-        info!(
-            token_count,
-            trigram_count,
-            build_ms = format_args!("{:.3}", build_ms),
-            swap_ms = format_args!("{:.3}", swap_ms),
-            total_ms = format_args!("{:.3}", total_ms),
-            dirty_after_swap,
-            "[grep-trace] trigram rebuild finished"
-        );
-
-        if !dirty_after_swap {
-            guard.complete(trigger, total_build_ms);
-            return TrigramEnsureOutcome { wait_ms, build_ms: total_build_ms };
-        }
-        info!("[grep-trace] trigram dirtied during rebuild; rebuilding again before releasing gate");
     }
+    info!(?trigger, build_ms, published, "[grep-trace] trigram rebuild finished");
+    build_ms
 }
 
 struct TrigramBuildGuard {
@@ -3588,10 +3551,9 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
         info!(lock_wait_ms = format_args!("{:.1}", grep_params.lock_wait_ms),
             "[grep-trace] slow read-lock acquisition on content index");
     }
-    // The dirty bit is cleared before a replacement trigram is published.
-    // Also cover a new watcher publish between ensure and read-lock acquisition.
-    grep_params.trigram_stale = (trigram_skipped || consider_scoped_bypass)
-        && (index.trigram_dirty || ctx.trigram_build_gate.is_building());
+    // Mutations may race both the offline build and acquisition of this snapshot.
+    grep_params.trigram_stale = index.trigram_dirty
+        || ((trigram_skipped || consider_scoped_bypass) && ctx.trigram_build_gate.is_building());
     if grep_params.trigram_stale && !will_auto_switch_to_phrase {
         info!(
             scoped_files = file_scope.len(),
@@ -5279,15 +5241,11 @@ fn handle_line_regex_search(
     params: &GrepSearchParams,
     scope: &ResolvedFileScope,
 ) -> ToolCallResult {
-    // AC-4 differential-test toggle: production code always passes `true`,
-    // but the `cfg(test)` build honours a thread-local override so a
-    // differential test can drive the SAME entry point with the prefilter
-    // disabled and assert files+lines parity. The override is OFF by default
-    // in tests too, so existing tests keep the production-equivalent path.
-    #[cfg(test)]
-    let prefilter_enabled = !line_regex_prefilter_disabled_for_test();
-    #[cfg(not(test))]
+    // Differential tests can additionally disable the prefilter, never force
+    // it on for a stale snapshot.
     let prefilter_enabled = !params.trigram_stale;
+    #[cfg(test)]
+    let prefilter_enabled = prefilter_enabled && !line_regex_prefilter_disabled_for_test();
     handle_line_regex_search_inner(ctx, index, patterns, params, scope, prefilter_enabled)
 }
 
@@ -5311,11 +5269,6 @@ pub(crate) fn set_line_regex_prefilter_disabled_for_test(disabled: bool) {
     LINE_REGEX_PREFILTER_DISABLED_FOR_TEST.with(|c| c.set(disabled));
 }
 
-/// Inner implementation of [`handle_line_regex_search`]. The
-/// `prefilter_enabled` flag will be wired in step 3 of AC-4 to gate the
-/// literal-trigram prefilter (kept here in step 2 only to enable the
-/// `#[cfg(test)]` differential check added in step 5). For now both call
-/// sites pass `true` and the flag is intentionally unused.
 fn line_regex_scan_worker_threads(candidate_count: usize) -> usize {
     if candidate_count < LINE_REGEX_PARALLEL_SCAN_MIN_FILES {
         return 1;
