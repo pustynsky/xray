@@ -1414,7 +1414,11 @@ fn test_token_regex_clone_load_and_rebuild_lifecycle_fallbacks_then_scopes() {
     let loaded_index = source.index.read().unwrap().clone();
     assert!(!loaded_index.file_tokens_authoritative);
     assert!(loaded_index.file_tokens.is_empty());
-    let loaded = HandlerContextBuilder::new().with_content_index(loaded_index).build();
+    let index_base = tempfile::tempdir().unwrap();
+    let loaded = HandlerContextBuilder::new()
+        .with_content_index(loaded_index)
+        .with_index_base(index_base.path().to_path_buf())
+        .build();
     let args = json!({
         "terms": ["token.*"],
         "regex": true,
@@ -1622,7 +1626,9 @@ fn test_token_regex_tombstone_slot_is_safe_in_scoped_union() {
 
 #[test]
 fn test_token_regex_forced_global_vs_scoped_differential_matrix() {
-    let ctx = make_token_regex_differential_ctx();
+    let index_base = tempfile::tempdir().unwrap();
+    let mut ctx = make_token_regex_differential_ctx();
+    ctx.index_base = index_base.path().to_path_buf();
     let cases = vec![
         ("k1-selectivity-0", json!({
             "terms": ["nevermatches"], "regex": true, "file": ["B.rs"]

@@ -29,6 +29,21 @@ pub(crate) fn make_empty_ctx() -> HandlerContext {
     HandlerContext::default()
 }
 
+/// Create an empty context bound to a fresh temp workspace.
+///
+/// Use it when a handler builds or saves an index: the default context points
+/// at `"."`, so it would index this repository and write cache files into it.
+/// Keep the returned `TempDir` alive for as long as the context.
+pub(crate) fn make_isolated_ctx() -> (tempfile::TempDir, HandlerContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(tmp.path());
+    let ctx = HandlerContextBuilder::new()
+        .with_server_dir(root.to_string_lossy().to_string())
+        .with_index_base(root.join(".index"))
+        .build();
+    (tmp, ctx)
+}
+
 /// Helper: create a context with both content + definition indexes (C# classes/methods).
 /// Used by general handler tests and C#-specific tests.
 pub(crate) fn make_ctx_with_defs() -> HandlerContext {
