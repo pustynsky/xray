@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Keep the full name of the first changed file in `xray_branch_status`.** When
+  the first entry of `dirtyFiles` was changed but not staged (for example,
+  modified or deleted), its first letter was cut off: `HANGELOG.md` instead of
+  `CHANGELOG.md`.
+
 - **Update vulnerable dependencies.** Upgrade `serde_json` to 1.0.157 and `url` to
   2.5.9 to resolve RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 and
   RUSTSEC-2026-0592. Replace the yanked `pin-project-lite` 0.2.16 with 0.2.19.

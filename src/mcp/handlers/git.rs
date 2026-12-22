@@ -1446,7 +1446,9 @@ fn handle_branch_status(_ctx: &HandlerContext, args: &Value) -> ToolCallResult {
 
 // ─── Branch status helper functions ─────────────────────────────────
 
-/// Run a git command in the given repo directory and return trimmed stdout.
+/// Run a git command in the given repo directory and return its stdout without
+/// trailing whitespace. Leading whitespace is kept: `git status --porcelain`
+/// lines can start with a significant space.
 fn run_git_command(repo: &str, args: &[&str]) -> Result<String, String> {
     let output = crate::background_command("git")
         .args(args)
@@ -1464,7 +1466,7 @@ fn run_git_command(repo: &str, args: &[&str]) -> Result<String, String> {
         ));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_string())
 }
 
 /// Check if a branch name is main or master.
