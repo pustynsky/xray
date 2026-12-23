@@ -1924,6 +1924,8 @@ The `path` parameter (or its backward-compatible alias `file`) accepts:
 
 Get activity across files in a repository for a date range. Returns a list of changed files with their commit counts. Useful for answering "what changed this week?" Date filters are recommended to keep results manageable.
 
+A rename counts as a change to both the old and new paths, with or without the cache, regardless of Git's `diff.renames` setting. With `includeDeleted=true`, the old path appears if it is no longer tracked, even if the file was created before the date range.
+
 The optional `path` parameter filters activity to a specific file or directory:
 - **File path:** activity for a single file (e.g., `"path": "src/main.rs"`).
 - **Directory path:** activity across all files in a directory (e.g., `"path": "src/controllers"`).
@@ -2008,7 +2010,7 @@ Shows whether you're on the right branch before investigating production bugs. R
   "dirtyFileCount": 2,
   "lastFetchTime": "2025-06-15 10:30:00 +0000",
   "fetchAge": "3 hours ago",
-  "fetchWarning": null,
+  "fetchWarning": "Last fetch: 3 hours ago",
   "warning": "Index is built on 'users/dev/my-feature', not on master. Local branch is 47 commits behind remote master.",
   "summary": { "tool": "xray_branch_status", "elapsedMs": 45.2 }
 }
@@ -2017,6 +2019,11 @@ Shows whether you're on the right branch before investigating production bugs. R
 `dirtyFiles` contains exact file names. A renamed file is listed once, under its new path.
 
 ### Fetch age warning thresholds
+
+`lastFetchTime` and `fetchAge` use the modification time of `FETCH_HEAD` in the
+requested worktree. If that file is missing, both fields are `null` and
+`fetchWarning` suggests `git fetch origin`. The tool never fetches or uses
+another worktree's timestamp.
 
 | Time since last fetch | Warning |
 |---|---|

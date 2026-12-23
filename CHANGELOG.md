@@ -36,9 +36,18 @@
   and `xray_git_diff` now follow the file before applying dates, author, message
   and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).
 
+- **Count both paths of a rename in `xray_git_activity`.** Uncached queries now
+  include the old path just like cached queries, regardless of `diff.renames`.
+  This keeps renamed paths visible with `includeDeleted=true` when they are no
+  longer tracked ([#544](https://github.com/pustynsky/xray/issues/544)).
+
 - **Keep MCP configs local across Git worktrees.** Uninstalling Xray in
   one worktree no longer exposes another worktree's CLI or VS Code config
   to `git add` ([#552](https://github.com/pustynsky/xray/issues/552)).
+
+- **Report fetch age in linked Git worktrees.** `xray_branch_status` now reads
+  the requested worktree's `FETCH_HEAD` instead of incorrectly reporting it
+  missing ([#546](https://github.com/pustynsky/xray/issues/546)).
 
 - **Avoid false empty caller results at startup.** `xray_callers` now returns
   `INDEX_BUILDING` until both the definition and content indexes are ready.
@@ -55,6 +64,11 @@
 - **Clarify recovery after an `xray_edit` error.** MCP guidance now explains
   that a batch can leave some files changed and what to check before retrying.
   Write behavior is unchanged ([#594](https://github.com/pustynsky/xray/issues/594)).
+
+- **Keep requests after an oversized MCP message.** Xray no longer drops the
+  next request when the size check already read the newline, or ends the session
+  when a read splits a UTF-8 character in the discarded message
+  ([#479](https://github.com/pustynsky/xray/issues/479)).
 
 - **Keep callers behind a C# overload.** With a `symbolId` and `direction=up`,
   `xray_callers` could stop at an overload of the requested method, or at a method
