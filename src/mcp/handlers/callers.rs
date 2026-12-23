@@ -3389,6 +3389,45 @@ enum ExactTargetReferenceResolution {
     NotFound,
 }
 
+enum PartialReceiver<'a> {
+    Typed(CSharpStringId, &'a str),
+    Uncertain,
+}
+
+// Join the active declarations at query time: editing one part must not leave
+// a stale inferred type on calls in unchanged files.
+fn partial_receiver(
+    index: &DefinitionIndex,
+    caller: u32,
+    ordinal: usize,
+) -> Option<PartialReceiver<'_>> {
+    let semantics = &index.csharp_semantics;
+    let file = index.definitions.get(caller as usize)?.file_id;
+    let receivers = semantics.partial_receivers.get(&file)?;
+    let shape = semantics.call_shape(caller, ordinal)?;
+    let shadowed = receivers.get(&(shape.source_start, shape.source_end))?;
+    let owner = semantics.callable_for_definition(caller)?.qualified_parent;
+    let name = index.method_calls.get(&caller)?.get(ordinal)?.receiver_type.as_deref()?;
+    let mut fields = index.name_index.get(&name.to_lowercase())?.iter().filter_map(|id| {
+        let &(parent, ty) = semantics.partial_fields.get(id)?;
+        let field = index.definitions.get(*id as usize)?;
+        (parent == owner && field.name == name && field.file_id != file).then_some(ty)
+    });
+    let Some(ty) = fields.next()? else { return Some(PartialReceiver::Uncertain) };
+    if *shadowed || fields.next().is_some() {
+        return Some(PartialReceiver::Uncertain);
+    }
+    Some(PartialReceiver::Typed(ty, semantics.strings.get(ty)?))
+}
+
+fn with_field_type(call: &CallSite, ty: &str) -> CallSite {
+    CallSite {
+        receiver_type: Some(ty.to_string()),
+        receiver_is_generic: csharp_type_owner_name(ty).1,
+        ..call.clone()
+    }
+}
+
 fn resolve_exact_target_reference(
     def_idx: &DefinitionIndex,
     caller_di: u32,
@@ -3682,6 +3721,15 @@ fn verify_call_site_target_with_policy(
     // Resolve overloads only for a matching receiver, and on that same call even
     // when the line contains several invocations of the method.
     matching_calls.into_iter().any(|(ordinal, call)| {
+        let typed;
+        let call = match partial_receiver(def_idx, caller_di, ordinal) {
+            Some(PartialReceiver::Typed(_, ty)) => {
+                typed = with_field_type(call, ty);
+                &typed
+            }
+            Some(PartialReceiver::Uncertain) => return extension && accepts_call(ordinal, call),
+            None => call,
+        };
         (extension || receiver_matches(call)) && accepts_call(ordinal, call)
     })
 }
@@ -4627,7 +4675,7 @@ impl CallerTreeBuilder<'_> {
             });
             let is_rust = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("rs"));
             let is_csharp = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("cs"));
-            if !parent_file_matches && !is_typescript { continue; }
+            if !parent_file_matches && !is_typescript && !is_csharp { continue; }
 
             let find_file = || {
                 if !self.ctx.passes_file_filters(file_path) { return None; }
@@ -4639,6 +4687,9 @@ impl CallerTreeBuilder<'_> {
                 find_file()
             };
             let Some(def_fid) = def_fid else { continue };
+            let partial_file = is_csharp
+                && self.ctx.def_idx.csharp_semantics.partial_receivers.contains_key(&def_fid);
+            if !parent_file_matches && !is_typescript && !partial_file { continue; }
 
             for &line in &posting.lines {
                 if caller_map.len() >= collection_limit { break; }
@@ -4672,8 +4723,22 @@ impl CallerTreeBuilder<'_> {
                         caller_di, line, method_lower, parent_class, root_definition,
                     );
                 }
-                // Lexical class references gate exact edges, not missing-receiver evidence.
-                if !parent_file_matches { continue; }
+                // A partial field's type token can occur only in the declaring file.
+                let mut typed_partial = false;
+                if partial_file && let Some(calls) = self.ctx.def_idx.method_calls.get(&caller_di) {
+                    for (ordinal, _) in calls.iter().enumerate().filter(|(_, call)| {
+                        call.line == line && call.method_name.to_lowercase() == method_lower
+                    }) {
+                        match partial_receiver(self.ctx.def_idx, caller_di, ordinal) {
+                            Some(PartialReceiver::Typed(..)) => typed_partial = true,
+                            Some(PartialReceiver::Uncertain) if self.unverified_member_sites.insert((caller_di, ordinal)) => {
+                                *self.unresolved_call_reasons.entry(UNVERIFIED_PARTIAL_FIELD.to_string()).or_default() += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !parent_file_matches && !typed_partial { continue; }
                 let requires_call_site_validation = root_definition.is_some()
                     || parent_class.is_some()
                     || on_declaration
@@ -5499,6 +5564,12 @@ impl CalleeTreeBuilder<'_> {
             };
 
             for (call_ordinal, call) in call_sites.iter().enumerate() {
+                let partial = partial_receiver(def_idx, method_di, call_ordinal);
+                if matches!(partial, Some(PartialReceiver::Uncertain))
+                    && self.unverified_member_sites.insert((method_di, call_ordinal))
+                {
+                    *self.unresolved_call_reasons.entry(UNVERIFIED_PARTIAL_FIELD.to_string()).or_default() += 1;
+                }
                 if let Some(reason) = call.call_kind.unresolved_reason() {
                     *self
                         .unresolved_call_reasons
@@ -5637,7 +5708,9 @@ impl CalleeTreeBuilder<'_> {
                     if let Some(fname) = Path::new(callee_file).file_name().and_then(|f| f.to_str()) {
                         node["file"] = json!(fname);
                     }
-                    if let Some(ref recv) = call.receiver_type {
+                    if let Some(PartialReceiver::Typed(_, ty)) = partial {
+                        node["receiverType"] = json!(ty);
+                    } else if let Some(ref recv) = call.receiver_type {
                         node["receiverType"] = json!(recv);
                     }
                     if !sub_callees.is_empty() {
@@ -5890,6 +5963,15 @@ fn resolve_call_site_for_graph_with_evidence(
     policy: ResolutionPolicy,
     production_only: bool,
 ) -> (CSharpCallResolution, Vec<u32>) {
+    let typed;
+    let partial = partial_receiver(def_idx, caller_def_idx, call_ordinal);
+    let call = match partial {
+        Some(PartialReceiver::Typed(_, ty)) => {
+            typed = with_field_type(call, ty);
+            &typed
+        }
+        Some(PartialReceiver::Uncertain) | None => call,
+    };
     let outcome = resolve_call_site_with_evidence(
         call,
         def_idx,
@@ -5916,6 +5998,15 @@ fn resolve_call_site_for_graph_with_evidence(
     let Some(shape) = def_idx.csharp_semantics.call_shape(caller_def_idx, call_ordinal) else {
         return with_evidence(CSharpCallResolution::Resolved(legacy));
     };
+    let mut typed_shape;
+    let shape = if let Some(PartialReceiver::Typed(ty, _)) = partial {
+        typed_shape = shape.clone();
+        typed_shape.receiver = CSharpTypeEvidence::Exact(ty);
+        typed_shape.receiver_form = CSharpReceiverForm::Value;
+        &typed_shape
+    } else {
+        shape
+    };
     let mut structured: Vec<_> = def_idx.name_index
         .get(&call.method_name.to_lowercase())
         .into_iter()
@@ -5940,6 +6031,9 @@ fn resolve_call_site_for_graph_with_evidence(
         })
         .collect();
     if structured.is_empty() {
+        if matches!(partial, Some(PartialReceiver::Uncertain)) {
+            return with_evidence(CSharpCallResolution::Resolved(Vec::new()));
+        }
         return with_evidence(CSharpCallResolution::Resolved(legacy));
     }
 
@@ -6001,6 +6095,11 @@ fn resolve_call_site_for_graph_with_evidence(
         )
     {
         return with_evidence(resolution);
+    }
+    // Unknown-receiver extensions above do not need a field binding. Never infer
+    // an instance target from a conflicting declaration or possible local.
+    if matches!(partial, Some(PartialReceiver::Uncertain)) {
+        return with_evidence(CSharpCallResolution::Resolved(Vec::new()));
     }
     if (owner_matches.is_empty() || named_class_converts)
         && let Some(resolution) = csharp_resolve_converting_call(
@@ -7320,6 +7419,7 @@ pub(crate) fn resolve_call_site(
 }
 
 const UNVERIFIED_TYPESCRIPT_MEMBER_TARGET: &str = "unverified_typescript_member_target";
+const UNVERIFIED_PARTIAL_FIELD: &str = "unverified_csharp_partial_field";
 
 #[derive(Default)]
 struct CallSiteResolution {

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Find C# calls through fields declared in another partial class file.**
+  `xray_callers` now follows direct field calls across indexed parts of the same
+  top-level, non-generic class without a primary constructor. Conflicts and
+  possible shadowing prevent exhaustive claims. Older definition indexes rebuild
+  on upgrade (version 20).
 - **Handle a final 10 MiB MCP request without a newline.** The shared proxy
   now returns the reply and exits when the client closes stdin, matching
   standalone mode (#629). A client-supplied newline still counts toward the limit.

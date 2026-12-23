@@ -133,6 +133,7 @@ local) is not resolved either, for the same reason.
 | Property injection (`public IFoo Foo { get; set; }`) — `this.Foo.X()` / `Foo.X()` | ✅ | Same as above |
 | Method injection (`void Run(IFoo foo)`) — `foo.X()` | ✅ | Parameter type is `IFoo` |
 | Field with explicit interface type (`private readonly IFoo _foo;`) — `_foo.X()` | ✅ | Receiver resolved from field type |
+| `_foo.X()` with the field declared in another indexed C# `partial class` file | ✅ for direct identifiers | Requires a unique field on the same namespace-qualified, top-level, non-generic class without a primary constructor. Conflicting declarations and possible local shadowing are not confirmed edges. |
 | Decorator pattern (`class FooDecorator : IFoo`) | ✅ | The decorator implements `IFoo` so it shows up as one of the implementations |
 | Strategy / chain of handlers | ✅ | `xray_definitions baseType=IFoo baseTypeTransitive=true` enumerates every implementation |
 | Generic interfaces (`IRepository<Order>`, `IRepository<Customer>`) | ✅ | `baseType=IRepository` matches the outer interface name in both; with `baseTypeTransitive=true` it also walks descendants by outer base-type name. Generic arguments alone do not count as implementations |
