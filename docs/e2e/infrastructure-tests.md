@@ -320,8 +320,10 @@ protection uses a separate `content_building` flag with `compare_exchange`.
 
 **Expected:**
 
-- stderr: `saving indexes before shutdown`, `Content index saved on shutdown`
-- `.word-search` file has recent modification timestamp
+- The watched edit is searchable before EOF, but the fixture's seeded cache has not changed yet.
+- The server exits cleanly after EOF without a forced stop and updates the fixture's cache.
+- A new server without a watcher loads that cache from disk, finds the edited token in the
+  fixture, and no longer finds the original token.
 
 **Unit test:** `test_watch_index_survives_save_load_roundtrip`
 
@@ -402,8 +404,10 @@ protection uses a separate `content_building` flag with `compare_exchange`.
 
 **Expected:**
 
-- Old indexes (wrong `format_version`) rejected → auto-rebuild
-- Newly built indexes set `format_version` to current constant
+- The server explicitly rejects the fixture's version-0 content cache and rebuilds it
+  from source. An MCP query finds the new token and not the original token.
+- A second server loads the replacement cache without rebuilding and returns the
+  same query results, proving valid-cache reuse.
 
 **Unit tests:** multiple tests across `index_tests.rs`, `storage_tests.rs`, and `cache_tests.rs` (e.g. `test_load_index_rejects_format_version_mismatch`, `test_def_index_format_version_legacy_zero_returns_err`, `test_content_index_format_version_mismatch_returns_err`, `test_is_valid_for_checks_format_version`)
 
