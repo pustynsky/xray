@@ -1333,48 +1333,44 @@ fn test_score_grep_results_single_term() {
 
 #[test]
 fn test_score_grep_results_require_all_filters() {
-    let index = make_test_index(
-        vec!["src/both.cs", "src/only_one.cs"],
-        vec![
-            ("httpclient", vec![
-                Posting { file_id: 0, lines: vec![1] },
-                Posting { file_id: 1, lines: vec![1] },
-            ]),
-            ("ilogger", vec![
-                Posting { file_id: 0, lines: vec![2] },
-            ]),
-        ],
-        vec![10, 10],
-    );
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (name, text) in [
+        ("both.cs", "HttpClient ILogger"),
+        ("three.cs", "HttpClient ILogger Task"),
+        ("client.cs", "HttpClient"),
+        ("logger.cs", "ILogger"),
+        ("neither.cs", "Other"),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    let index = build_content_index(&ContentIndexArgs {
+        dir: root.to_string_lossy().to_string(),
+        no_ignore: true,
+        threads: 1,
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(index.files.len(), 5);
+    let base = crate::clean_path(&fs::canonicalize(root).unwrap().to_string_lossy());
+    let search = |terms: &[String], require_all| {
+        let options = grep_score_options(require_all, terms.len(), false);
+        let results = score_grep_results(&index, terms, &None, &[], &[], options);
+        let mut paths: Vec<_> = results.iter().map(|r| {
+            let name = Path::new(&r.file_path).strip_prefix(&base).unwrap().to_str().unwrap();
+            (name.to_owned(), r.terms_matched)
+        }).collect();
+        paths.sort();
+        paths
+    };
     let terms = vec!["httpclient".to_string(), "ilogger".to_string()];
-
-    // require_all = true, raw_term_count = 2 → only files with both terms
-    let results = score_grep_results(&index, &terms, &None, &[], &[], grep_score_options(true, 2, false));
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].file_path, "src/both.cs");
-    assert_eq!(results[0].terms_matched, 2);
-}
-
-#[test]
-fn test_score_grep_results_require_all_false() {
-    let index = make_test_index(
-        vec!["src/both.cs", "src/only_one.cs"],
-        vec![
-            ("httpclient", vec![
-                Posting { file_id: 0, lines: vec![1] },
-                Posting { file_id: 1, lines: vec![1] },
-            ]),
-            ("ilogger", vec![
-                Posting { file_id: 0, lines: vec![2] },
-            ]),
-        ],
-        vec![10, 10],
-    );
-    let terms = vec!["httpclient".to_string(), "ilogger".to_string()];
-
-    // require_all = false → both files returned (OR)
-    let results = score_grep_results(&index, &terms, &None, &[], &[], grep_score_options(false, 2, false));
-    assert_eq!(results.len(), 2);
+    assert_eq!(search(&terms, false), [
+        ("both.cs".into(), 2), ("client.cs".into(), 1),
+        ("logger.cs".into(), 1), ("three.cs".into(), 2),
+    ]);
+    assert_eq!(search(&terms, true), [("both.cs".into(), 2), ("three.cs".into(), 2)]);
+    let mut three = terms;
+    three.push("task".into());
+    assert_eq!(search(&three, true), [("three.cs".into(), 3)]);
 }
 
 #[test]
@@ -1399,20 +1395,29 @@ fn test_score_grep_results_with_ext_filter() {
 #[test]
 fn test_score_grep_results_with_exclude() {
     let index = make_test_index(
-        vec!["src/Service.cs", "src/ServiceMock.cs"],
+        vec!["src/Service.cs", "src/ServiceMock.cs", "tests/ServiceTests.cs", "tests/e2e/Service.cs"],
         vec![
             ("httpclient", vec![
                 Posting { file_id: 0, lines: vec![1] },
                 Posting { file_id: 1, lines: vec![1] },
+                Posting { file_id: 2, lines: vec![1] },
+                Posting { file_id: 3, lines: vec![1] },
             ]),
         ],
-        vec![10, 10],
+        vec![10; 4],
     );
-    let exclude = vec!["mock".to_string()];
     let terms = vec!["httpclient".to_string()];
-    let results = score_grep_results(&index, &terms, &None, &[], &exclude, grep_score_options(false, 1, false));
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].file_path, "src/Service.cs");
+    let search = |dirs: &[String], patterns: &[String]| {
+        let results = score_grep_results(&index, &terms, &None, dirs, patterns, grep_score_options(false, 1, false));
+        let mut paths: Vec<_> = results.into_iter().map(|r| r.file_path).collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(search(&[], &[]), [
+        "src/Service.cs", "src/ServiceMock.cs", "tests/ServiceTests.cs", "tests/e2e/Service.cs",
+    ]);
+    assert_eq!(search(&["Tests".into()], &[]), ["src/Service.cs", "src/ServiceMock.cs"]);
+    assert_eq!(search(&[], &["mock".into(), "servicetests".into()]), ["src/Service.cs", "tests/e2e/Service.cs"]);
 }
 
 #[test]
@@ -1494,14 +1499,14 @@ fn test_score_grep_results_boosts_normalized_exact_file_stem() {
 
 #[test]
 fn test_score_grep_results_tf_idf_ranking() {
-    // File A: small file with 2 occurrences of term (high TF)
+    // Same occurrence count, different file lengths.
     // File B: large file with 1 occurrence of term (low TF)
     // File C: doesn't have the term (so IDF = ln(3/2) > 0, not ln(1) = 0)
     let index = make_test_index(
         vec!["small.cs", "large.cs", "unrelated.cs"],
         vec![
             ("targetterm", vec![
-                Posting { file_id: 0, lines: vec![1, 2] },
+                Posting { file_id: 0, lines: vec![1] },
                 Posting { file_id: 1, lines: vec![50] },
             ]),
             ("othertoken", vec![
@@ -1516,6 +1521,28 @@ fn test_score_grep_results_tf_idf_ranking() {
     // Small file should rank first (higher TF-IDF)
     assert_eq!(results[0].file_path, "small.cs");
     assert!(results[0].tf_idf > results[1].tf_idf);
+    assert!(results[1].tf_idf > 0.0);
+}
+
+#[test]
+fn test_score_grep_results_rare_term_first() {
+    let index = make_test_index(
+        vec!["a.cs", "b.cs", "c.cs"],
+        vec![
+            ("common", vec![
+                Posting { file_id: 0, lines: vec![1] },
+                Posting { file_id: 1, lines: vec![1] },
+            ]),
+            ("rare", vec![Posting { file_id: 2, lines: vec![1] }]),
+        ],
+        vec![10; 3],
+    );
+    let terms = ["common".into(), "rare".into()];
+    let results = score_grep_results(&index, &terms, &None, &[], &[], grep_score_options(false, 2, false));
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].file_path, "c.cs");
+    assert!(results[0].tf_idf > results[1].tf_idf);
+    assert!(results[0].tf_idf > results[2].tf_idf);
 }
 
 #[test]

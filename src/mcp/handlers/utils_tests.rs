@@ -191,11 +191,14 @@ fn test_context_lines_at_file_boundaries() {
 
 #[test]
 fn test_context_merges_overlapping_ranges() {
-    let content = (0..20).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
-    let match_lines = vec![5u32, 7u32]; // lines 5 and 7 with context 2 overlap
-    let result = build_line_content_from_matches(&content, &match_lines, 2);
-    let groups = result.as_array().unwrap();
-    assert_eq!(groups.len(), 1); // should merge into single group
+    let content = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10";
+    assert_eq!(build_line_content_from_matches(content, &[5, 7], 2), json!([
+        {"startLine": 3, "lines": ["3", "4", "5", "6", "7", "8", "9"], "matchIndices": [2, 4]}
+    ]));
+    assert_eq!(build_line_content_from_matches(content, &[1, 10], 2), json!([
+        {"startLine": 1, "lines": ["1", "2", "3"], "matchIndices": [0]},
+        {"startLine": 8, "lines": ["8", "9", "10"], "matchIndices": [2]}
+    ]));
 }
 
 // ─── Response truncation tests ──────────────────────────────────
