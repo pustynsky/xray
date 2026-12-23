@@ -1850,7 +1850,7 @@ Default cached history is intentionally direct-path, not rename-followed history
 
 ### xray_git_history
 
-Get commit history for a specific existing or deleted file. The default sub-millisecond cache indexes commits by literal path, so it may omit history before a rename or copy. Use `noCache=true` for `git log --follow`; author/message filters and `maxResults` are then applied to the resolved lineage. `firstCommit=true` is always CLI-only and followed.
+Get commit history for a specific existing or deleted file. The default sub-millisecond cache indexes commits by literal path, so it may omit history before a rename or copy. Use `noCache=true` for `git log --follow`. Both followed history and `xray_git_diff` apply filters after tracing the file, even when a rename falls outside the requested dates. Dates select inclusive UTC days by commit time, while `date` in each result shows the author date. Author and full-message filters match case-insensitive literal substrings. Filtered queries count all matches before applying `maxResults`, so they can take longer on long histories. `firstCommit=true` is always CLI-only and followed.
 
 ```json
 // Request

@@ -875,24 +875,80 @@ function Set-CopilotLauncher {
     return $(if ($changed) { 'Configured' } else { 'Up to date' })
 }
 
-function Remove-CopilotLauncherExclude {
-    param([string]$RepoRoot, [string]$ExcludePath)
+function Remove-UnusedWorktreeExclude {
+    param([string]$RepoRoot, [string]$ExcludePath, [Parameter(Mandatory)] [string]$RelativePath)
 
     if (-not (Test-Path -LiteralPath $ExcludePath)) { return }
     $excludeText = [IO.File]::ReadAllText($ExcludePath)
-    if (@($excludeText -split "`r?`n") -cnotcontains '/copilot-xray.cmd') { return }
+    $rule = "/$RelativePath"
+    $lines = @($excludeText -split "`r?`n")
+    if ($lines -cnotcontains $rule) { return }
 
-    $worktrees = Invoke-SetupGit -RepoRoot $RepoRoot -Arguments @('worktree', 'list', '--porcelain', '-z')
-    foreach ($record in (($worktrees.Lines -join "`n") -split "`0")) {
-        if ($record.StartsWith('worktree ')) {
-            $worktreeRoot = $record.Substring(9)
-            if (Test-Path -LiteralPath (Join-Path $worktreeRoot 'copilot-xray.cmd')) {
-                Write-Verbose "Kept the shared launcher exclude rule for worktree: $worktreeRoot"
-                return
-            }
+    $worktrees = Invoke-SetupGit -RepoRoot $RepoRoot -Arguments @('worktree', 'list', '--porcelain', '-z') -AllowedExitCodes @(0, 129)
+    if ($worktrees.ExitCode -eq 129) {
+        Write-Warning "Kept $rule because Git rejected worktree list --porcelain -z (exit 129). Check your Git version."
+        return
+    }
+    $listing = $worktrees.Lines -join "`n"
+    if (-not $listing.EndsWith("`0`0", [StringComparison]::Ordinal)) {
+        Write-Warning "Kept $rule because Git returned an incomplete worktree list."
+        return
+    }
+    $current = [IO.Path]::GetFullPath($RepoRoot)
+    $checkedCurrent = $false
+    $mainEntry = $true
+    $mainHere = $false
+    $proof = $null
+    $inUse = $false
+    foreach ($entry in ($listing.Substring(0, $listing.Length - 2) -split "`0`0")) {
+        $fields = $entry -split "`0"
+        $record = $fields[0]
+        if (-not $record.StartsWith('worktree ', [StringComparison]::Ordinal) -or $record.Length -le 9 -or
+            $entry.Contains("`0worktree ")) {
+            Write-Warning "Kept $rule because Git returned an unexpected worktree record."
+            return
+        }
+        $isMain = $mainEntry
+        $mainEntry = $false
+        if ($isMain -and $fields -ccontains 'bare') { continue }
+        $worktreeRoot = [IO.Path]::GetFullPath($record.Substring(9))
+        $gitPath = Join-Path $worktreeRoot '.git'
+        $expectedType = if ($isMain) { 'Container' } else { 'Leaf' }
+        if (-not (Test-Path -LiteralPath $gitPath -PathType $expectedType -ErrorAction Stop)) {
+            Write-Warning "Kept $rule because the worktree checkout could not be verified: $worktreeRoot"
+            return
+        }
+        $here = $current -ceq $worktreeRoot
+        if ($here) { $checkedCurrent = $true }
+        if ($isMain) {
+            # With --separate-git-dir, Git may report the parent of a .git directory
+            # instead of the checkout. Only the main checkout can confirm its path.
+            $mainHere = $here
+            $stream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($worktreeRoot))
+            try { $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            $proof = "# Xray main checkout $digest $rule"
+        }
+        if (Test-Path -LiteralPath (Join-Path $worktreeRoot $RelativePath) -ErrorAction Stop) {
+            if ($here -or $isMain) { return }
+            $inUse = $true
         }
     }
-    [void](Remove-TextLineNoBom -Path $ExcludePath -Line '/copilot-xray.cmd')
+    if (-not $checkedCurrent) {
+        Write-Warning "Kept $rule because Git did not list the current checkout. Remove it manually from info/exclude only after verifying no checkout needs it."
+        return
+    }
+    if ($inUse) {
+        if ($mainHere) { [void](Add-TextLineNoBom -Path $ExcludePath -Line $proof) }
+        return
+    }
+    if ($proof -and -not $mainHere -and $lines -cnotcontains $proof) {
+        Write-Warning "Kept $rule because the main checkout is unconfirmed. Retry uninstall there only if Git lists it and you want to uninstall there too."
+        return
+    }
+    $separator = if ($excludeText.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $kept = @($lines | Where-Object { $_ -cne $rule -and $_ -cne $proof })
+    [void](Write-SetupText -Path $ExcludePath -Text ($kept -join $separator) -OriginalText $excludeText)
 }
 
 function Remove-CopilotLauncher {
@@ -905,7 +961,7 @@ function Remove-CopilotLauncher {
     }
     if (-not (Test-Path -LiteralPath $path)) {
         if ($IsGitRepo -and -not $DryRun) {
-            Remove-CopilotLauncherExclude -RepoRoot $RepoRoot -ExcludePath $ExcludePath
+            Remove-UnusedWorktreeExclude -RepoRoot $RepoRoot -ExcludePath $ExcludePath -RelativePath $relative
         }
         return 'Not present'
     }
@@ -920,7 +976,7 @@ function Remove-CopilotLauncher {
     }
     Remove-Item -LiteralPath $path -Force -ErrorAction Stop
     if ($IsGitRepo) {
-        Remove-CopilotLauncherExclude -RepoRoot $RepoRoot -ExcludePath $ExcludePath
+        Remove-UnusedWorktreeExclude -RepoRoot $RepoRoot -ExcludePath $ExcludePath -RelativePath $relative
     }
     return 'Removed'
 }
@@ -1937,7 +1993,7 @@ if ($Uninstall) {
                 else { Remove-Item -LiteralPath "$($target.Path).bak" -Force }
             }
             if ($isGitRepo -and -not $DryRun -and -not (Test-Path -LiteralPath $target.Path)) {
-                [void](Remove-TextLineNoBom -Path $excludePath -Line "/$($target.Relative)")
+                Remove-UnusedWorktreeExclude -RepoRoot $RepoPath -ExcludePath $excludePath -RelativePath $target.Relative
             }
         }
         catch { Write-Warning $_.Exception.Message; $failed = $true }

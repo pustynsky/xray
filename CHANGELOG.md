@@ -6,6 +6,14 @@
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).
 
+- **Find earlier commits across renames.** `xray_git_history` with `noCache=true`
+  and `xray_git_diff` now follow the file before applying dates, author, message
+  and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).
+
+- **Keep MCP configs local across Git worktrees.** Uninstalling Xray in
+  one worktree no longer exposes another worktree's CLI or VS Code config
+  to `git add` ([#552](https://github.com/pustynsky/xray/issues/552)).
+
 - **Avoid false empty caller results at startup.** `xray_callers` now returns
   `INDEX_BUILDING` until both the definition and content indexes are ready.
   Check `xray_info` and retry the same request once both are ready (#609).
