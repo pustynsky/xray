@@ -1897,6 +1897,8 @@ Get commit history with full diff/patch for a specific file. Same as `xray_git_h
 
 Get top authors for a file, directory, or entire repository ranked by number of commits. Shows who changed the code the most, with commit count and date range of their changes.
 
+`from` and `to` include whole UTC days. For one day, set both to the same date. Both `xray_git_authors` and `xray_git_activity` reject impossible dates such as April 31. The Git CLI filters by committer time but displays author dates with their original offsets. The cache filters and displays author time in UTC, so results can differ when the two timestamps differ.
+
 The `path` parameter (or its backward-compatible alias `file`) accepts:
 - **File path:** authors for a single file (e.g., `"path": "src/main.rs"`).
 - **Directory path:** authors across all files in a directory (e.g., `"path": "src/controllers"`).
@@ -1926,6 +1928,8 @@ The `path` parameter (or its backward-compatible alias `file`) accepts:
 ### xray_git_activity
 
 Get activity across files in a repository for a date range. Returns a list of changed files with their commit counts. Useful for answering "what changed this week?" Date filters are recommended to keep results manageable.
+
+`date` overrides `from` and `to`. As with `xray_git_authors`, the range starts at 00:00:00 UTC on the first day and ends at 23:59:59 UTC on the last day. For example, `to="2024-01-31"` excludes midnight on February 1.
 
 A rename counts as a change to both the old and new paths, with or without the cache, regardless of Git's `diff.renames` setting. With `includeDeleted=true`, the old path appears if it is no longer tracked, even if the file was created before the date range.
 

@@ -19,6 +19,12 @@
   no longer confirms a call based on one exact argument when another argument
   could select an overload that requires a conversion (#585).
 
+- **Exclude the next midnight from Git date ranges.** `xray_git_activity`
+  and `xray_git_authors` now stop at 23:59:59 UTC on the last requested
+  day when using the Git CLI. A commit at midnight the next day no longer
+  inflates activity counts or changes author rankings. Both tools reject
+  impossible dates rather than letting Git roll them into the next month (#617).
+
 - **Show patches under historical filenames.** `xray_git_diff` now returns
   earlier edits across renames and copies recognized by Git, even when filters
   hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).
