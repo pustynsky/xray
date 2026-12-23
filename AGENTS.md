@@ -12,7 +12,8 @@
   review, not after every edit. These examples do not expand agent permissions.
 - Keep edits separate from builds and tests. Inspect the completed diff before
   validation; if a tool call is interrupted, check the worktree before retrying.
-  Repeat a check only after relevant source, configuration, or test changes.
+  Repeat checks after relevant changes or new evidence, or when prior results are
+  incomplete or not reusable.
 - Reuse a release binary for functional comparisons on the same revision and
   build configuration. Rebuild when either changes or when measuring a new
   release-specific behavior or performance.
