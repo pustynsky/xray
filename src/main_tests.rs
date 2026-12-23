@@ -2,6 +2,8 @@
     use std::collections::HashMap;
     use std::fs;
     use std::io::Write;
+    #[cfg(windows)]
+    use std::path::Path;
     use regex::Regex;
 
     // ─── clean_path tests ────────────────────────────────
@@ -148,6 +150,29 @@
         assert!(names.contains(&"file2.rs"), "Should contain file2.rs");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_symlink_fixture_reports_unavailable_privilege() {
+        let result = Err(std::io::Error::from_raw_os_error(1314));
+        assert!(!crate::test_symlinks::created(result, Path::new("target"), Path::new("link"), false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "Cannot create Windows test symlink")]
+    fn windows_symlink_fixture_requires_privilege_in_strict_mode() {
+        let result = Err(std::io::Error::from_raw_os_error(1314));
+        crate::test_symlinks::created(result, Path::new("target"), Path::new("link"), true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[should_panic(expected = "Cannot create Windows test symlink")]
+    fn windows_symlink_fixture_rejects_unexpected_permission_error() {
+        let result = Err(std::io::Error::from_raw_os_error(5));
+        crate::test_symlinks::created(result, Path::new("target"), Path::new("link"), false);
+    }
+
     #[test]
     fn test_build_file_index_follows_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -161,7 +186,9 @@
 
         // Create a symlink: root/ext -> target
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&target, root.join("ext")).unwrap();
+        if !crate::try_test_dir_symlink(&target, root.join("ext")) {
+            return;
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, root.join("ext")).unwrap();
 
@@ -190,7 +217,9 @@
 
         // Create a symlink: root/ext -> target
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&target, root.join("ext")).unwrap();
+        if !crate::try_test_dir_symlink(&target, root.join("ext")) {
+            return;
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, root.join("ext")).unwrap();
 
@@ -605,7 +634,9 @@
         fs::write(external.join("file.md"), "# external doc").unwrap();
 
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&external, root.join("personal")).unwrap();
+        if !crate::try_test_dir_symlink(&external, root.join("personal")) {
+            return;
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&external, root.join("personal")).unwrap();
 

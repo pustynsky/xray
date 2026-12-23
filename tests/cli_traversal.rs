@@ -5,13 +5,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "../src/test_symlinks.rs"]
+mod test_symlinks;
+
 struct CacheLinks(Vec<PathBuf>);
 
 impl CacheLinks {
-    fn add(&mut self, target: &Path, path: PathBuf) {
-        assert!(fs::symlink_metadata(&path).is_err(), "cache path must be unused");
-        std::os::windows::fs::symlink_file(target, &path).unwrap();
+    #[track_caller]
+    fn add(&mut self, target: &Path, path: PathBuf) -> bool {
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("Cannot inspect cache path {}: {error}", path.display()),
+            Ok(_) => panic!("Cache path must be unused: {}", path.display()),
+        }
+        let required = test_symlinks::required() || !self.0.is_empty();
+        if !test_symlinks::created(std::os::windows::fs::symlink_file(target, &path), target, &path, required) {
+            return false;
+        }
         self.0.push(path);
+        true
     }
 }
 
@@ -51,7 +63,6 @@ fn run_grep(root: &Path, pattern: &str, mode: &str, ext: Option<&str>, flags: &[
 }
 
 #[test]
-#[ignore = "requires Windows file-symlink privilege; run explicitly for real CLI smoke"]
 fn grep_normalized_extensions_cli_modes() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("systemtemp");
     fs::create_dir_all(&base).unwrap();
@@ -90,8 +101,10 @@ fn grep_normalized_extensions_cli_modes() {
     fs::write(&content_target, &original_bytes).unwrap();
     fs::write(&meta_target, original_meta).unwrap();
     let mut links = CacheLinks(Vec::new());
-    links.add(&content_target, content_path.clone());
-    links.add(&meta_target, PathBuf::from(format!("{}.meta", content_path.display())));
+    if !links.add(&content_target, content_path.clone()) {
+        return;
+    }
+    assert!(links.add(&meta_target, PathBuf::from(format!("{}.meta", content_path.display()))));
     let cache_paths = || {
         let mut paths: Vec<_> = fs::read_dir(&cache_dir).unwrap().map(|entry| entry.unwrap().path())
             .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(&format!("{prefix}_")))
@@ -175,7 +188,6 @@ fn grep_normalized_extensions_cli_modes() {
 }
 
 #[test]
-#[ignore = "requires Windows file-symlink privilege; run explicitly for real CLI smoke"]
 fn existing_cache_refusal_and_valid_empty_cli_output() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("systemtemp");
     fs::create_dir_all(&base).unwrap();
@@ -214,10 +226,12 @@ fn existing_cache_refusal_and_valid_empty_cli_output() {
     // Only unique lookup links live in the normal CLI cache directory. All
     // fixture/cache payload bytes remain under target/systemtemp.
     let mut links = CacheLinks(Vec::new());
-    links.add(&file_target, file_path.clone());
-    links.add(&content_target, content_path.clone());
-    links.add(&file_meta_target, PathBuf::from(format!("{}.meta", file_path.display())));
-    links.add(&content_meta_target, PathBuf::from(format!("{}.meta", content_path.display())));
+    if !links.add(&file_target, file_path.clone()) {
+        return;
+    }
+    assert!(links.add(&content_target, content_path.clone()));
+    assert!(links.add(&file_meta_target, PathBuf::from(format!("{}.meta", file_path.display()))));
+    assert!(links.add(&content_meta_target, PathBuf::from(format!("{}.meta", content_path.display()))));
 
     for legacy in [true, false] {
         if legacy {

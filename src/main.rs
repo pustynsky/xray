@@ -101,6 +101,18 @@ fn main() {
 
 // ─── Tests ───────────────────────────────────────────────────────────
 
+#[cfg(all(test, windows))]
+mod test_symlinks;
+
+#[cfg(all(test, windows))]
+#[track_caller]
+fn try_test_dir_symlink(target: &std::path::Path, link: impl AsRef<std::path::Path>) -> bool {
+    let link = link.as_ref();
+    test_symlinks::created(
+        std::os::windows::fs::symlink_dir(target, link), target, link, test_symlinks::required(),
+    )
+}
+
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;

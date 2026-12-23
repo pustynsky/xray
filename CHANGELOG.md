@@ -53,6 +53,10 @@
   substring or regex no longer stand in for a missing condition. A single token
   can still match several conditions (#468).
 
+- **Windows symlink regression tests:** Local runs report missing symlink
+  capability without hiding other fixture errors. Windows CI requires both
+  real CLI traversal scenarios to pass.
+
 - **Find earlier commits across renames.** `xray_git_history` with `noCache=true`
   and `xray_git_diff` now follow the file before applying dates, author, message
   and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).
