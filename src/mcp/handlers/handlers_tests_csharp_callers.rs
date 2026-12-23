@@ -1661,9 +1661,13 @@ fn test_csharp_by_value_overload_does_not_hide_interface_implementation() {
 /// `Caller` in `Binder` calls `Target`. Returns resolved lines, lines reported as
 /// ambiguous, and whether the answer claims to be exhaustive.
 fn csharp_caller_targets(source: &str) -> (Vec<u64>, Vec<u64>, bool) {
+    csharp_caller_targets_in(&[("Binding.cs", source)])
+}
+
+fn csharp_caller_targets_in(files: &[(&str, &str)]) -> (Vec<u64>, Vec<u64>, bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::canonicalize_test_root(temp.path());
-    let context = d20_callers_context(&root, "Binding.cs", source);
+    let context = d20_callers_context_files(&root, files);
     let result = dispatch_tool(
         &context,
         "xray_callers",
@@ -1739,6 +1743,8 @@ fn test_csharp_extension_call_on_value_resolves_to_extension_method() {
         // Every argument converts to `object`.
         ("Target(this string value, params object[] items)", "string text", "text.Target(text, 1)"),
         ("Target(this string value, object other)", "string text", "text.Target(text)"),
+        ("Target(this string value, long count)", "string text", "text.Target(1)"),
+        ("Target(this string value, Base other)", "string text, Item item", "text.Target(item)"),
         // The receiver type is unknown, so only the name and the arguments decide.
         ("Target(this string value)", "string text", "text!.Target()"),
         ("Target(this string value)", "Item item", "item.Name.Target()"),
@@ -1804,8 +1810,8 @@ fn test_csharp_extension_call_with_unproven_receiver_is_ambiguous() {
         ("Target<T>(this IEnumerable<T> source) where T : IItem", "List<Item> items", "items.Target()"),
         ("Target(this IEnumerable<object> source)", "List<Item> items", "items.Target()"),
         ("Target(this IList values)", "List<Item> values", "values.Target()"),
-        // Argument conversions other than to `object` are not proven.
-        ("Target(this string value, long count)", "string text", "text.Target(1)"),
+        // The index does not show these argument conversions.
+        ("Target(this string value, Money count)", "string text", "text.Target(1)"),
         ("Target(this string value, Item other)", "string text, Other other", "text.Target(other)"),
         ("Target<T>(this string value, T other)", "string text", "text.Target(text)"),
         // `Name` may be an inherited property or a type.
@@ -1928,7 +1934,7 @@ fn test_csharp_instance_method_wins_over_extension_method() {
         ("Target(this Item value, string text)", "class Item { public void Target(int value) {} }", "item.Target(\"a\")", &[2], &[]),
         // An exact instance method is not doubted because of a converted argument.
         ("Target(this Item value, object other)", "class Item { public void Target(int value) {} }", "item.Target(1)", &[4], &[]),
-        // `1` converts to `long`, which this resolver does not prove.
+        // C# selects the instance method, but both are reported.
         ("Target(this Item value, int count)", "class Item { public void Target(long count) {} }", "item.Target(1)", &[], &[2, 4]),
     ];
     for (method, types, call, resolved, ambiguous) in cases {
@@ -1982,6 +1988,197 @@ fn test_csharp_attribute_argument_does_not_make_parameter_optional() {
     }
     let source = "class Binder {\n    void Target([Range(Min = 1)] int value) {}\n    void Target() {}\n    public void Caller() { Target(); }\n}\n";
     assert_eq!(csharp_caller_targets(source), (vec![3], vec![], true));
+}
+
+/// `types` is line 1. `Binder` starts on line 2 with `members`, one per line.
+fn csharp_conversion_source(types: &str, members: &[&str], parameters: &str, call: &str) -> String {
+    format!(
+        "{types}\nclass Binder {{\n{}\n    public void Caller({parameters}) {{ {call}; }}\n}}\n",
+        members.join("\n"),
+    )
+}
+
+#[test]
+fn test_csharp_call_with_converted_argument_is_not_lost() {
+    let types = "interface IItem {} class Base {} class Item : Base, IItem {}";
+    let cases = [
+        ("Target(object value)", "", "Target(\"a\")"),
+        ("Target(object value)", "", "Target(1)"),
+        ("Target(object value)", "", "this.Target(1)"),
+        ("Target(object value)", "Item item", "Target(item)"),
+        ("Target(object value)", "", "Target(value: 1)"),
+        ("Target(params object[] values)", "", "Target(1, \"a\")"),
+        ("Target(string text, object value)", "", "Target(\"a\", 1)"),
+        ("Target(long value)", "", "Target(1)"),
+        ("Target(double value)", "", "Target(1)"),
+        ("Target(byte value)", "", "Target(1)"),
+        ("Target(long? value)", "", "Target(1)"),
+        ("Target(int? value)", "", "Target(1)"),
+        ("Target(in long value)", "", "Target(1)"),
+        ("Target(Base value)", "Item item", "Target(item)"),
+        ("Target(IItem value)", "Item item", "Target(item)"),
+        ("Target(IEnumerable<string> value)", "List<string> items", "Target(items)"),
+        ("Target(ILogger value)", "ExternalLogger logger", "Target(logger)"),
+        ("Target<T>(T value)", "", "Target(1)"),
+        ("Target(XName value)", "", "Target(\"a\")"),
+    ];
+    let mut failures = Vec::new();
+    for (method, parameters, call) in cases {
+        let member = format!("    void {method} {{}}");
+        let actual = csharp_caller_targets(&csharp_conversion_source(types, &[&member], parameters, call));
+        if actual != (vec![3], vec![], true) {
+            failures.push(format!("`{method}`, `{parameters}`, `{call}`: {actual:?}"));
+        }
+    }
+
+    // The same method in another class: a parameter, a class name, a constructor.
+    for (types, parameters, call) in [
+        ("class Log { public void Target(object value) {} }", "Log log", "log.Target(\"a\")"),
+        ("static class Log { public static void Target(object value) {} }", "", "Log.Target(\"a\")"),
+        ("class Log<T> { public static void Target(object value) {} }", "", "Log<int>.Target(\"a\")"),
+        ("static class Log { public static void Target(long value) {} } class Other { public void Target(int value) {} }", "", "Log.Target(1)"),
+        ("class Log<T> { public static void Target(long value) {} } class Other { public void Target(int value) {} }", "", "Log<int>.Target(1)"),
+        ("class Target { public Target(object value) {} }", "", "new Target(\"a\")"),
+        ("class Target { public Target(long value) {} }", "", "new Target(1)"),
+    ] {
+        let actual = csharp_caller_targets(&csharp_conversion_source(types, &[], parameters, call));
+        if actual != (vec![1], vec![], true) {
+            failures.push(format!("`{types}`, `{parameters}`, `{call}`: {actual:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn test_csharp_call_with_impossible_argument_is_not_reported() {
+    let cases = [
+        ("Target(int value)", "", "Target(\"a\")"),
+        ("Target(string value)", "", "Target(1)"),
+        ("Target(bool value)", "", "Target(1)"),
+        ("Target(int value)", "bool flag", "Target(flag)"),
+        ("Target(int value)", "double value", "Target(value)"),
+        ("Target(char value)", "", "Target(1)"),
+        ("Target(object value)", "", "Target(1, 2)"),
+        ("Target(ref long value)", "int count", "Target(ref count)"),
+        ("Target(out object value)", "string text", "Target(out text)"),
+    ];
+    for (method, parameters, call) in cases {
+        let member = format!("    void {method} {{}}");
+        let actual = csharp_caller_targets(&csharp_conversion_source("", &[&member], parameters, call));
+        assert_eq!((actual.0, actual.1), (vec![], vec![]), "`{method}`, `{parameters}`, `{call}`");
+    }
+    // Neither the receiver type nor its bases declare the method.
+    for (types, parameters, call) in [
+        ("class Log { public void Target(object value) {} } class Item {}", "Item item", "item.Target(\"a\")"),
+        ("class Log { public void Target(object value) {} }", "", "Console.Target(\"a\")"),
+        ("class Log { public static void Target(object value) {} }", "", "string.Target(\"a\")"),
+        ("class Log { public static void Target(object value) {} }", "", "List<int>.Target(\"a\")"),
+        ("class Log { public void Target(object value) {} } class Item { public Log Name; }", "", "Name.Target(\"a\")"),
+        ("class Log { public void Target(object value) {} }", "", "Target(\"a\")"),
+        ("class Log { public Log(object value) {} }", "", "new Target(\"a\")"),
+    ] {
+        let actual = csharp_caller_targets(&csharp_conversion_source(types, &[], parameters, call));
+        assert_eq!((actual.0, actual.1), (vec![], vec![]), "`{types}`, `{call}`");
+    }
+}
+
+#[test]
+fn test_csharp_converted_argument_overload_selection() {
+    type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a str, &'a [u64], &'a [u64]);
+    let cases: [Case; 23] = [
+        // The exact argument type wins over a conversion.
+        ("", &["void Target(object value) {}", "void Target(string value) {}"], "", "Target(\"a\")", &[4], &[]),
+        ("", &["void Target(long value) {}", "void Target(int value) {}"], "", "Target(1)", &[4], &[]),
+        // C# selects one of these, the index does not show which.
+        ("", &["void Target(object value) {}", "void Target(long value) {}"], "", "Target(1)", &[], &[3, 4]),
+        // An overload that cannot take the argument does not compete.
+        ("", &["void Target(object value) {}", "void Target(int value) {}"], "", "Target(\"a\")", &[3], &[]),
+        // An inherited method is reported as unproven, as with exact argument types.
+        ("class Base { public void Target(object value) {} }\nclass Item : Base {}", &[], "Item item", "item.Target(1)", &[], &[1]),
+        // The receiver's own method wins over an inherited one, unless it is an override.
+        ("class Base { public void Target(int value) {} } class Item : Base {\n public void Target(object value) {} }", &[], "Item item", "item.Target(1)", &[2], &[]),
+        ("class Base { public virtual void Target(object value) {} public void Target(int value) {} } class Item : Base {\n public override void Target(object value) {} }", &[], "Item item", "item.Target(1)", &[], &[1, 2]),
+        // Implementations of the selected interface method are reported as well.
+        ("interface ILog { void Target(object value); }\nclass Log : ILog { public void Target(object value) {} }", &[], "ILog log", "log.Target(1)", &[1, 2], &[]),
+        // `using static Log` makes the method available by its simple name.
+        ("static class Log { public static void Target(object value) {} }", &[], "", "Target(1)", &[], &[1]),
+        ("class Base { public static void Target(object value) {} }\nclass Cache<T> : Base {}", &[], "", "Cache<int>.Target(1)", &[], &[1]),
+        // Only the name points to the method.
+        ("class Log { public void Target(object value) {} }", &["object Find() { return null; }"], "", "Find().Target(1)", &[], &[1]),
+        // The receiver has the name of the class.
+        ("class Log { public void Target(object value) {} }", &[], "External app", "app.Log.Target(1)", &[1], &[]),
+        ("class Log { public External inner; public void Target(object value) {} }", &[], "Log log", "log.inner.Target(1)", &[], &[1]),
+        // The type of `Log` is not indexed: a class does not have instance methods.
+        ("class Log { public void Target(object value) {} }\nclass Other { public void Target(int value) {} }", &[], "", "Log.Target(1)", &[], &[1, 2]),
+        // `Log` and `Log<T>` are different classes.
+        ("static class Log { public static void Target(object value) {} }\nclass Log<T> { public static void Target(object value) {} }", &[], "", "Log.Target(1)", &[1], &[]),
+        ("static class Log { public static void Target(object value) {} }\nclass Log<T> { public static void Target(object value) {} }", &[], "", "Log<int>.Target(1)", &[2], &[]),
+        // The call reaches a protected override in a derived class.
+        ("", &["protected virtual void Target(object value) {}", "class Item : Binder { protected override void Target(object value) {} }"], "", "Target(1)", &[3, 4], &[]),
+        // The receiver's own method is not accessible, so the inherited one is called.
+        ("interface ILog { void Target(object value); }\nclass Base { public void Target(int value) {} }\nclass Item : Base, ILog { void ILog.Target(object value) {} }", &[], "Item item", "item.Target(1)", &[], &[2]),
+        ("class Base { public void Target(int value) {} }\nclass Item : Base { private void Target(object value) {} }", &[], "Item item", "item.Target(1)", &[], &[1]),
+        ("class Base { public void Target(int value) {} }\nclass Item : Base { void Target(object value) {} }", &[], "Item item", "item.Target(1)", &[], &[1]),
+        ("class Base { public void Target(int value) {} }\nclass Item : Base { protected void Target(object value) {} }", &[], "Item item", "item.Target(1)", &[], &[1]),
+        // An explicit implementation is called through its interface.
+        ("interface ILog { void Target(object value); }\nclass Item : ILog { void ILog.Target(object value) {} }", &[], "ILog log", "log.Target(1)", &[1, 2], &[]),
+        // A property with the name of its type leads to the same method.
+        ("class Log { public void Target(object value) {} }", &["protected Log Log { get; }"], "", "Log.Target(1)", &[1], &[]),
+    ];
+    let mut failures = Vec::new();
+    for (types, members, parameters, call, resolved, ambiguous) in cases {
+        let actual = csharp_caller_targets(&csharp_conversion_source(types, members, parameters, call));
+        if actual != (resolved.to_vec(), ambiguous.to_vec(), ambiguous.is_empty()) {
+            failures.push(format!("`{types}`, {members:?}, `{call}`: {actual:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // `Name` is an inherited property, its type is not known.
+    let source = "class Log { public void Target(object value) {} }\nclass Base { protected Log Name { get; } }\nclass Binder : Base {\n    public void Caller() { Name.Target(1); }\n}\n";
+    assert_eq!(csharp_caller_targets(source), (vec![], vec![1], false));
+    // `Log` is a member of the calling class or an unrelated class.
+    let log_types = "class AppLogger { public void Target(string value) {} }\nstatic class Log { public static void Target(object value) {} }\n";
+    for (binder, expected) in [
+        ("class Base { protected AppLogger Log { get; } }\nclass Binder : Base {", (vec![], vec![1, 2], false)),
+        ("class Base { protected Log Log { get; } }\nclass Binder : Base {", (vec![2], vec![], true)),
+        ("class Other { protected AppLogger Log { get; } }\nclass Binder {", (vec![2], vec![], true)),
+        ("record Binder(AppLogger Log) {", (vec![], vec![1, 2], false)),
+        ("class Binder<T>(int Count, [Optional] AppLogger Log = null) : Base(Count) {", (vec![], vec![1, 2], false)),
+        ("record Base(AppLogger Log);\nrecord Binder : Base {", (vec![], vec![1, 2], false)),
+        ("record Base(AppLogger Log);\nrecord Binder(AppLogger Inner) : Base(Inner) {", (vec![], vec![1, 2], false)),
+        ("record Base(int Id) { protected AppLogger Log { get; } }\nrecord Binder(int Id) : Base(Id) {", (vec![], vec![1, 2], false)),
+        ("record Binder([Description(\"a) b\")] AppLogger Log) {", (vec![], vec![1, 2], false)),
+        ("record Binder(Log Log) {", (vec![2], vec![], true)),
+        ("class Base(AppLogger Log) {}\nclass Binder : Base {", (vec![2], vec![], true)),
+        ("record Binder(AppLogger Logger, int Log2) {", (vec![2], vec![], true)),
+    ] {
+        let source = format!("{log_types}{binder}\n    public void Caller() {{ Log.Target(\"a\"); }}\n}}\n");
+        assert_eq!(csharp_caller_targets(&source), expected, "{source}");
+    }
+    let source = "class AppLogger {}\nstatic class Ext { public static void Target(this AppLogger log, string value) {} }\nstatic class Log { public static void Target(object value) {} }\nclass Base { protected AppLogger Log { get; } }\nclass Binder : Base { public void Caller() { Log.Target(\"a\"); } }\n";
+    assert_eq!(csharp_caller_targets(source), (vec![], vec![2, 3], false));
+    let other_part = format!("{log_types}partial class Binder {{ AppLogger Log {{ get; }} }}\n");
+    let calling_part = "partial class Binder {\n    public void Caller() { Log.Target(\"a\"); }\n}\n";
+    assert_eq!(
+        csharp_caller_targets_in(&[("Other.cs", &other_part), ("Binding.cs", calling_part)]),
+        (vec![], vec![1, 2], false),
+    );
+    // A nested or derived type can call a method that is not public.
+    for source in [
+        "class Item {\n    private void Target(object value) {}\n    class Binder {\n        public void Caller(Item item) { item.Target(1); }\n    }\n}\n",
+        "class Item {\n    protected static void Target(object value) {}\n}\nclass Binder : Item {\n    public void Caller() { Item.Target(1); }\n}\n",
+    ] {
+        assert_eq!(csharp_caller_targets(source), (vec![2], vec![], true), "{source}");
+    }
+    // `Base(Id)` in a base list names the type `Base`.
+    for kind in ["record", "class"] {
+        let source = format!("{kind} Base(int Id) {{ protected void Target(object value) {{}} }}\n{kind} Binder(int Id) : Base(Id) {{\n    public void Caller() {{ Target(1); }}\n}}\n");
+        assert_eq!(csharp_caller_targets(&source), (vec![], vec![1], false), "{source}");
+    }
+    // An enclosing type can declare the method.
+    let source = "class Outer {\n    void Target(object value) {}\n    class Binder {\n        public void Caller(Outer outer) { Target(1); }\n    }\n}\n";
+    assert_eq!(csharp_caller_targets(source), (vec![], vec![2], false));
 }
 
 #[test]

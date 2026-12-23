@@ -582,6 +582,8 @@ pub struct CSharpCallSiteShape {
     pub source_end: u32,
     pub receiver: CSharpTypeEvidence,
     pub receiver_form: CSharpReceiverForm,
+    /// `a.Name.Target()`, where the recorded receiver type is just `Name`.
+    pub receiver_ends_with_name: bool,
     pub base_receiver: bool,
     pub self_receiver: bool,
     pub method_generic_arity: Option<u16>,
@@ -926,6 +928,7 @@ impl CSharpSemanticIndex {
             source_end: shape.source_end,
             receiver: self.intern_evidence(shape.receiver),
             receiver_form: shape.receiver_form,
+            receiver_ends_with_name: shape.receiver_ends_with_name,
             base_receiver: shape.base_receiver,
             self_receiver: shape.self_receiver,
             method_generic_arity: shape.method_generic_arity,
@@ -1041,6 +1044,8 @@ pub struct CSharpLocalCallSiteShape {
     pub source_end: u32,
     pub receiver: CSharpLocalTypeEvidence,
     pub receiver_form: CSharpReceiverForm,
+    /// `a.Name.Target()`, where the recorded receiver type is just `Name`.
+    pub receiver_ends_with_name: bool,
     pub base_receiver: bool,
     pub self_receiver: bool,
     pub method_generic_arity: Option<u16>,
