@@ -13,6 +13,7 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('xray-bulk-test-' + [Guid]::Ne
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $script:passes = 0
 $script:failures = 0
+$script:runningFixtureState = 'not started'
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -175,6 +176,69 @@ function Get-FixtureSnapshot {
     return (@(Get-ChildItem -LiteralPath $Fixture.Directory -File -Force -Recurse | Sort-Object FullName | ForEach-Object {
         $_.FullName + ':' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
     }) -join "`n")
+}
+
+function Invoke-BulkTestDirectoryCleanup {
+    [CmdletBinding()]
+    param([string]$Path)
+
+    $Path = [IO.Path]::GetFullPath($Path)
+    if ($Path -ne $testRoot -and -not $Path.StartsWith($testRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove '$Path' outside the bulk test root '$testRoot'."
+    }
+
+    $maxAttempts = 11
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $Path -Recurse -Force -Verbose:$false -ErrorAction Stop
+            return
+        }
+        catch [IO.IOException] {
+            $failure = $_.Exception.GetBaseException()
+            # Only retry Windows sharing and lock violations.
+            if ($failure.HResult -notin 0x80070020, 0x80070021) { throw }
+            if ($attempt -eq $maxAttempts) {
+                throw [IO.IOException]::new("Could not remove bulk test directory '$Path' after $attempt attempts: $($failure.Message)", $failure)
+            }
+            Write-Verbose "Retrying bulk test directory cleanup for '$Path' after attempt $attempt."
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+function Test-BulkTestDirectoryCleanup {
+    $initialDirectory = [IO.Directory]::GetCurrentDirectory()
+    foreach ($lockMode in 'normal', 'transient', 'persistent') {
+        Test-Case "fixture cleanup ($lockMode)" {
+            $cleanupRoot = Join-Path $testRoot ('cleanup-' + $lockMode)
+            $lockedDirectory = New-Item -ItemType Directory -Path (Join-Path $cleanupRoot 'repos with spaces\running') -Force
+            $retryMessages = [Collections.Generic.List[string]]::new()
+            $cleanupError = $null
+            $elapsed = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                # Windows holds a real directory handle for the process working directory.
+                if ($lockMode -ne 'normal') { [IO.Directory]::SetCurrentDirectory($lockedDirectory.FullName) }
+                Invoke-BulkTestDirectoryCleanup -Path $cleanupRoot -Verbose 4>&1 | ForEach-Object {
+                    $retryMessages.Add($_.Message)
+                    if ($lockMode -eq 'transient') { [IO.Directory]::SetCurrentDirectory($initialDirectory) }
+                }
+            }
+            catch [IO.IOException] { $cleanupError = $_.Exception }
+            finally { [IO.Directory]::SetCurrentDirectory($initialDirectory) }
+
+            if ($lockMode -eq 'persistent') {
+                Assert-True ($null -ne $cleanupError -and $cleanupError.Message.Contains($cleanupRoot) -and
+                    $cleanupError.Message.Contains("after $($retryMessages.Count + 1) attempts") -and $cleanupError.InnerException -is [IO.IOException]) `
+                    "Persistent lock did not report the fixture path, attempts and original failure: $cleanupError"
+                Assert-True ($retryMessages.Count -gt 0 -and $elapsed.Elapsed.TotalSeconds -lt 10) 'Persistent lock did not get a bounded retry.'
+                Assert-True (Test-Path -LiteralPath $lockedDirectory.FullName -PathType Container) 'Persistent lock did not leave the locked directory in place.'
+            }
+            else {
+                Assert-True ($null -eq $cleanupError -and -not (Test-Path -LiteralPath $cleanupRoot)) "Fixture cleanup failed: $cleanupError"
+                Assert-True ($retryMessages.Count -eq [int]($lockMode -eq 'transient')) 'Unexpected retry count.'
+            }
+        }
+    }
 }
 
 try {
@@ -734,7 +798,11 @@ exit 0
         $start.RedirectStandardError = $true
         $start.EnvironmentVariables['LOCALAPPDATA'] = $f.LocalAppData
         $process = [Diagnostics.Process]::Start($start)
+        $fixturePid = $process.Id
+        $script:runningFixtureState = "PID $fixturePid exit not confirmed"
         try {
+            $process.BeginOutputReadLine()
+            $process.BeginErrorReadLine()
             Start-Sleep -Milliseconds 300
             Assert-True (-not $process.HasExited) 'Fixture MCP process did not remain running.'
             $result = Invoke-BulkFixture $f @{ SkipDownload = $false }
@@ -744,15 +812,27 @@ exit 0
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $f.Home 'mcp-config.json'))) 'Refused binary update registered MCP.'
         }
         finally {
-            $process.StandardInput.Close()
-            if (-not $process.WaitForExit(10000)) { $process.Kill(); $process.WaitForExit() }
-            $process.Dispose()
+            try {
+                $process.StandardInput.Close()
+                if (-not $process.WaitForExit(10000)) {
+                    $process.Kill()
+                    if (-not $process.WaitForExit(5000)) { throw "Owned MCP fixture PID $fixturePid did not exit after termination." }
+                    Write-Warning "Owned MCP fixture PID $fixturePid did not exit on stdin close and was terminated."
+                }
+                $script:runningFixtureState = "PID $fixturePid exited (code $($process.ExitCode))"
+            }
+            finally { $process.Dispose() }
         }
     }
+    Test-BulkTestDirectoryCleanup
 }
 finally {
-    Remove-Item -LiteralPath $testRoot -Recurse -Force
+    try { Invoke-BulkTestDirectoryCleanup -Path $testRoot }
+    catch {
+        Write-Warning "Owned running fixture process: $script:runningFixtureState."
+        throw
+    }
+    finally { Write-Host "Assertions: $script:passes passed; cases failed: $script:failures" }
 }
 
-Write-Host "Assertions: $script:passes passed; cases failed: $script:failures"
 if ($script:failures -gt 0) { exit 1 }
