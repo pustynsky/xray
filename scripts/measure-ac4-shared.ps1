@@ -74,9 +74,8 @@ $calls = @(
     },
     @{
         Label   = "OrgApp_OR_App_typeid"
-        # Matches the slowest call from the story: OR alternation that
-        # extract_required_literals can shrink to a usable trigram set
-        # only via the second branch's literal `App` prefix.
+        # Matches the slowest call from the story: an OR alternation where
+        # each branch requires words on both sides of `.*`.
         Term    = 'OrgApp.*TypeId|App.*TypeId\s*=\s*\d'
         Id      = 102
     }

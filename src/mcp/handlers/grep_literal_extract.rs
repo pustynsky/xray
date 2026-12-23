@@ -1,142 +1,415 @@
-//! Required-literal extraction for `xray_grep` `lineRegex` mode (AC-4).
+//! Required-fragment extraction for `xray_grep` `lineRegex` mode (AC-4).
 //!
-//! Wraps `regex_syntax::hir::literal::Extractor` so that callers can answer
-//! one question: *"is there a finite set of substrings such that every match
-//! of this regex is guaranteed to contain at least one of them?"* When the
-//! answer is yes, the trigram index can prefilter candidate files before the
-//! per-line regex scan runs (see `compute_literal_prefilter` in `grep.rs`).
+//! Answers one question: *"which words must a file contain for this regex to
+//! be able to match in it?"* The answer is a [`FragmentQuery`], an AND/OR tree
+//! of word fragments that `compute_literal_prefilter` in `grep.rs` evaluates
+//! against the trigram index before any file is read.
 //!
-//! The extractor is conservative on purpose: any uncertainty (`Seq` is
-//! infinite, marked inexact, contains a literal shorter than the trigram
-//! width, or `regex-syntax` cannot parse the pattern at all) collapses to
-//! "fall back to full scan". A false positive here would silently drop
-//! matches from search results — `usable: false` is always the safe default.
+//! The whole regex is analysed, not only its beginning: `//\s*(TODO|FIXME)`
+//! needs `todo` OR `fixme`, and `foo[a-z]+bar` needs `foo` AND `bar`. The
+//! approach follows Russ Cox, "Regular Expression Matching with a Trigram
+//! Index": each node reports either every string it can match, or the strings
+//! it can start and end with plus what must appear in between.
 //!
-//! Literals are lowercased to match the trigram index, whose tokens are
-//! lowercased at index time. This loses no information for the prefilter
-//! step because the per-line regex is still the final arbiter on each
-//! candidate file.
+//! Every simplification may only make the query weaker. A query that is too
+//! strong would silently drop matches, so anything uncertain (large character
+//! classes, `x*`, size limits, a pattern that does not parse) becomes
+//! [`FragmentQuery::Any`], and the caller scans every file. The per-line regex
+//! still decides on each candidate file.
+//!
+//! Strings are kept in the form the index stores: word characters are
+//! lowercased, and each run of other characters is one separator, because the
+//! tokenizer splits there and no indexed token spans it.
 
-use regex_syntax::hir::literal::Extractor;
-use regex_syntax::hir::{Hir, HirKind};
+use std::collections::BTreeSet;
+
+use regex_syntax::hir::{Class, Hir, HirKind, Repetition};
 use regex_syntax::ParserBuilder;
 
-/// Minimum literal length that yields a usable trigram. Literals shorter
-/// than this cannot be looked up in the trigram index, so a single short
-/// literal in the extracted Seq disqualifies the whole pattern (we cannot
-/// safely prune candidate files when one branch is unprefilterable).
+/// Minimum fragment length, in characters, that yields a trigram. Shorter
+/// fragments cannot be looked up, so they add no constraint.
 pub(super) const MIN_LITERAL_LEN: usize = 3;
 
-/// Result of attempting to extract required substring literals from a regex.
-///
-/// Returned by [`extract_required_literals`]. The caller pairs the
-/// `usable` flag with `literals` to decide whether to apply the trigram
-/// prefilter for this pattern or fall back to full-scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ExtractedLiterals {
-    /// Lowercased required-substring literals. When `usable` is true, every
-    /// match of the source regex is guaranteed to contain at least one of
-    /// these as a substring (per `Seq` semantics from `regex-syntax`).
-    pub literals: Vec<String>,
-    /// True only when the extractor produced a finite, non-empty literal
-    /// set AND every literal is at least [`MIN_LITERAL_LEN`] characters long
-    /// (Unicode scalar values, NOT bytes — the trigram pipeline slides over
-    /// chars for non-ASCII input, so a 2-byte ASCII fragment and a 2-char
-    /// Cyrillic fragment must be treated identically).
-    /// False signals "no safe prefilter possible — caller must fall back
-    /// to the current full-scan path".
-    pub usable: bool,
+/// Largest set of alternative strings tracked for one part of the pattern.
+const MAX_STRINGS: usize = 64;
+/// Largest string, in bytes, built by joining neighbouring parts.
+const MAX_STRING_BYTES: usize = 256;
+/// Character classes with more members than this are treated as "anything".
+const MAX_CLASS_CHARS: usize = 64;
+/// Copies of a repeated part (`x{n}`) that are spelled out.
+const MAX_REPEAT_COPIES: u32 = 8;
+/// Queries with more distinct fragments than this are not worth looking up.
+const MAX_FRAGMENTS: usize = 256;
+
+/// Stands for one or more characters that split tokens.
+const SEPARATOR: &str = " ";
+
+/// Condition on the word fragments of a file. Every file with a regex match
+/// satisfies it. The reverse does not hold.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FragmentQuery {
+    /// No constraint: any file may match.
+    Any,
+    /// Some token of the file contains this lowercased fragment.
+    Fragment(String),
+    /// All conditions hold.
+    And(Vec<FragmentQuery>),
+    /// At least one condition holds.
+    Or(Vec<FragmentQuery>),
 }
 
-impl ExtractedLiterals {
-    fn unusable() -> Self {
-        Self { literals: Vec::new(), usable: false }
-    }
-}
-
-/// Attempt to extract a set of required substring literals from `pattern`.
-///
-/// Returns:
-/// - `None` when `regex-syntax` cannot parse the pattern at all (rare —
-///   the wider `regex` crate occasionally accepts inputs `regex-syntax`
-///   rejects, e.g. some exotic Unicode classes). Callers treat `None`
-///   identically to `Some(unusable)` and fall back to full scan.
-/// - `Some(ExtractedLiterals { usable: false, .. })` when the regex has
-///   no provable required substring (`.* `, `\w+`, lookarounds, etc.) or
-///   when at least one extracted literal is shorter than
-///   [`MIN_LITERAL_LEN`] characters (would not produce a trigram).
-/// - `Some(ExtractedLiterals { usable: true, literals })` with each
-///   literal lowercased to match the trigram index's lowercased tokens.
-///
-/// **Correctness invariant:** if `usable` is true, then for every input
-/// string `s` matched by the source regex, `s.to_lowercase().contains(L)`
-/// holds for at least one literal `L` in `literals`. Violating this would
-/// cause silent false negatives in `xray_grep` results.
-pub(super) fn extract_required_literals(pattern: &str) -> Option<ExtractedLiterals> {
-    // `ParserBuilder::default()` mirrors `regex` crate defaults (Unicode
-    // on, case-insensitive only when the pattern carries `(?i)`). We do
-    // NOT pre-set `case_insensitive(true)` — that would change semantics
-    // for patterns the user expects to be case-sensitive.
-    let hir = ParserBuilder::new().build().parse(pattern).ok()?;
-
-    let seq = Extractor::new().extract(&hir);
-
-    // `is_finite() == false` means the extractor gave up enumerating
-    // (e.g. `.*`). `is_empty()` means there is no required literal at
-    // all. Note: we deliberately do NOT reject on `is_inexact()`.
-    // `Seq::is_exact()` means the literals are the *complete* set of
-    // possible matches (true only for trivial patterns like `(foo|bar)`).
-    // For prefilter purposes the relevant property is the weaker
-    // "every match contains at least one literal as substring" — which
-    // a finite, non-empty `Kind::Prefix` Seq guarantees by construction.
-    if !seq.is_finite() || seq.is_empty() {
-        return Some(ExtractedLiterals::unusable());
-    }
-
-    let Some(literals) = seq.literals() else {
-        return Some(ExtractedLiterals::unusable());
-    };
-
-    let mut out = Vec::with_capacity(literals.len());
-    for lit in literals {
-        // `Literal::as_bytes()` may contain non-UTF-8 bytes if the source
-        // regex was compiled in `bytes` mode. xray's `lineRegex` always
-        // operates on Unicode text, so a non-UTF-8 literal is anomalous —
-        // treat it the same as an unprefilterable pattern (safe default).
-        let s = match std::str::from_utf8(lit.as_bytes()) {
-            Ok(s) => s,
-            Err(_) => return Some(ExtractedLiterals::unusable()),
-        };
-        if s.chars().count() < MIN_LITERAL_LEN {
-            // Length is measured in characters (Unicode scalar values), not
-            // bytes — `generate_trigrams` slides over chars for non-ASCII
-            // input, so a 2-char Cyrillic literal like "ЯБ" produces zero
-            // trigrams even though it is 4 bytes. Using `.len()` here would
-            // silently mark such a literal usable and produce false negatives.
-            //
-            // Even one too-short literal disqualifies the whole pattern:
-            // we cannot prefilter on the long literals alone because the
-            // short branch could match files containing none of them.
-            return Some(ExtractedLiterals::unusable());
+impl FragmentQuery {
+    pub(super) fn and(parts: impl IntoIterator<Item = FragmentQuery>) -> Self {
+        let mut unique = BTreeSet::new();
+        for part in parts {
+            match part {
+                Self::Any => {}
+                Self::And(inner) => unique.extend(inner),
+                other => {
+                    unique.insert(other);
+                }
+            }
         }
-        // Lowercase to match the trigram index's lowercased tokens. The
-        // trigram step is over-approximate anyway (it returns candidate
-        // tokens, not exact matches), so case-folding here is safe — the
-        // per-line regex on each candidate file is the final arbiter.
-        out.push(s.to_lowercase());
+        let mut parts: Vec<_> = unique.into_iter().collect();
+        // `apptype` already implies `app`.
+        drop_redundant(&mut parts, |text, other| other.contains(text));
+        match parts.len() {
+            0 => Self::Any,
+            1 => parts.remove(0),
+            _ => Self::And(parts),
+        }
     }
 
-    // Deduplicate identical literals (Extractor can produce duplicates
-    // for patterns like `(foo|foo|bar)`). Sort first so dedup is cheap
-    // and the literal order is deterministic for snapshot tests.
-    out.sort();
-    out.dedup();
-
-    if out.is_empty() {
-        return Some(ExtractedLiterals::unusable());
+    /// `Any` when there are no parts: a pattern that never matches is left to
+    /// the full scan rather than special-cased.
+    pub(super) fn or(parts: impl IntoIterator<Item = FragmentQuery>) -> Self {
+        let mut unique = BTreeSet::new();
+        for part in parts {
+            match part {
+                Self::Any => return Self::Any,
+                Self::Or(inner) => unique.extend(inner),
+                other => {
+                    unique.insert(other);
+                }
+            }
+        }
+        let mut parts: Vec<_> = unique.into_iter().collect();
+        // Every file with `foobar` is already found through `bar`.
+        drop_redundant(&mut parts, |text, other| text.contains(other));
+        match parts.len() {
+            0 => Self::Any,
+            1 => parts.remove(0),
+            _ => Self::Or(parts),
+        }
     }
 
-    Some(ExtractedLiterals { literals: out, usable: true })
+    /// Condition implied by a part that matches exactly one of `strings`.
+    fn one_of(strings: &BTreeSet<String>) -> Self {
+        Self::or(strings.iter().map(|text| {
+            Self::and(text.split(SEPARATOR)
+                .filter(|word| word.chars().count() >= MIN_LITERAL_LEN)
+                .map(|word| Self::Fragment(word.to_string())))
+        }))
+    }
+
+    /// Adds every fragment in the query to `out`.
+    pub(super) fn collect_fragments(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Any => {}
+            Self::Fragment(text) => {
+                out.insert(text.clone());
+            }
+            Self::And(parts) | Self::Or(parts) => {
+                for part in parts {
+                    part.collect_fragments(out);
+                }
+            }
+        }
+    }
+}
+
+/// Removes each fragment for which `is_redundant(fragment, other)` holds for
+/// some other fragment in the list. Quadratic, so long lists stay as they are.
+fn drop_redundant(parts: &mut Vec<FragmentQuery>, is_redundant: fn(&str, &str) -> bool) {
+    if parts.len() > MAX_STRINGS {
+        return;
+    }
+    let fragments: Vec<String> = parts.iter().filter_map(|part| match part {
+        FragmentQuery::Fragment(text) => Some(text.clone()),
+        _ => None,
+    }).collect();
+    parts.retain(|part| match part {
+        FragmentQuery::Fragment(text) => !fragments.iter()
+            .any(|other| other != text && is_redundant(text, other)),
+        _ => true,
+    });
+}
+
+/// Returns the condition a file must satisfy to contain a match of `pattern`,
+/// or [`FragmentQuery::Any`] when no useful condition can be proven.
+pub(super) fn required_fragments(pattern: &str) -> FragmentQuery {
+    // Defaults mirror the `regex` crate. `multi_line` and `crlf`, which the
+    // caller also sets, only change anchors and `.`; neither adds a constraint.
+    let Ok(hir) = ParserBuilder::new().build().parse(pattern) else {
+        return FragmentQuery::Any;
+    };
+    let query = analyze(&hir).into_query();
+    let mut fragments = BTreeSet::new();
+    query.collect_fragments(&mut fragments);
+    if fragments.len() > MAX_FRAGMENTS {
+        return FragmentQuery::Any;
+    }
+    query
+}
+
+/// What is known about the text matched by one regex node.
+enum Matched {
+    /// The complete set of strings the node can match.
+    Exact(BTreeSet<String>),
+    /// The node's text starts with one of `prefixes`, ends with one of
+    /// `suffixes` (they may overlap), and implies `required`.
+    Open {
+        prefixes: BTreeSet<String>,
+        suffixes: BTreeSet<String>,
+        required: FragmentQuery,
+    },
+}
+
+impl Matched {
+    fn anything() -> Self {
+        Self::Open {
+            prefixes: only(""),
+            suffixes: only(""),
+            required: FragmentQuery::Any,
+        }
+    }
+
+    fn into_query(self) -> FragmentQuery {
+        match self {
+            Self::Exact(strings) => FragmentQuery::one_of(&strings),
+            Self::Open { required, .. } => required,
+        }
+    }
+}
+
+fn only(text: &str) -> BTreeSet<String> {
+    BTreeSet::from([text.to_string()])
+}
+
+fn analyze(hir: &Hir) -> Matched {
+    match hir.kind() {
+        // Assertions consume no text. Ignoring them only weakens the query.
+        HirKind::Empty | HirKind::Look(_) => Matched::Exact(only("")),
+        HirKind::Literal(literal) => match std::str::from_utf8(&literal.0) {
+            Ok(text) => {
+                let mut sequence = Sequence::new();
+                for c in text.chars() {
+                    sequence.push_exact(BTreeSet::from_iter(indexed_forms(c)));
+                }
+                sequence.finish()
+            }
+            Err(_) => Matched::anything(),
+        },
+        HirKind::Class(class) => analyze_class(class),
+        HirKind::Capture(capture) => analyze(&capture.sub),
+        HirKind::Concat(parts) => {
+            let mut sequence = Sequence::new();
+            for part in parts {
+                sequence.push(analyze(part));
+            }
+            sequence.finish()
+        }
+        HirKind::Alternation(branches) => {
+            analyze_alternation(branches.iter().map(analyze).collect())
+        }
+        HirKind::Repetition(repetition) => analyze_repetition(repetition),
+    }
+}
+
+/// Text that `c` can become in an indexed token.
+fn indexed_forms(c: char) -> Vec<String> {
+    if !c.is_alphanumeric() && c != '_' {
+        vec![SEPARATOR.to_string()]
+    } else if c == '\u{03A3}' {
+        // Lowercasing a whole token turns a final capital sigma into the
+        // word-final form, and one character cannot tell which applies.
+        vec!["\u{03C3}".to_string(), "\u{03C2}".to_string()]
+    } else {
+        vec![c.to_lowercase().collect()]
+    }
+}
+
+fn analyze_class(class: &Class) -> Matched {
+    let ranges: Vec<(char, char)> = match class {
+        Class::Unicode(class) => class.iter().map(|r| (r.start(), r.end())).collect(),
+        Class::Bytes(class) if class.is_ascii() => {
+            class.iter().map(|r| (char::from(r.start()), char::from(r.end()))).collect()
+        }
+        Class::Bytes(_) => return Matched::anything(),
+    };
+    let mut strings = BTreeSet::new();
+    let members = ranges.into_iter().flat_map(|(start, end)| start..=end);
+    for (seen, c) in members.enumerate() {
+        if seen == MAX_CLASS_CHARS {
+            return Matched::anything();
+        }
+        strings.extend(indexed_forms(c));
+    }
+    // `[a-z]` as 26 strings only uses up the budget for useful neighbours.
+    if strings.is_empty() || strings.len() > MAX_STRINGS / 4 {
+        return Matched::anything();
+    }
+    Matched::Exact(strings)
+}
+
+fn analyze_alternation(branches: Vec<Matched>) -> Matched {
+    let mut exact = true;
+    let mut all_prefixes = BTreeSet::new();
+    let mut all_suffixes = BTreeSet::new();
+    let mut conditions = Vec::with_capacity(branches.len());
+    for branch in branches {
+        match &branch {
+            Matched::Exact(strings) => {
+                all_prefixes.extend(strings.iter().cloned());
+                all_suffixes.extend(strings.iter().cloned());
+            }
+            Matched::Open { prefixes, suffixes, .. } => {
+                exact = false;
+                all_prefixes.extend(prefixes.iter().cloned());
+                all_suffixes.extend(suffixes.iter().cloned());
+            }
+        }
+        conditions.push(branch.into_query());
+    }
+    if exact && all_prefixes.len() <= MAX_STRINGS {
+        return Matched::Exact(all_prefixes);
+    }
+    let bounded = |strings: BTreeSet<String>| {
+        if strings.len() <= MAX_STRINGS { strings } else { only("") }
+    };
+    Matched::Open {
+        prefixes: bounded(all_prefixes),
+        suffixes: bounded(all_suffixes),
+        required: FragmentQuery::or(conditions),
+    }
+}
+
+fn analyze_repetition(repetition: &Repetition) -> Matched {
+    let sub = analyze(&repetition.sub);
+    let mut strings = match sub {
+        Matched::Exact(strings) => strings,
+        Matched::Open { .. } if repetition.min == 0 => return Matched::anything(),
+        // The first copy sets the prefix and the last one the suffix.
+        open => return open,
+    };
+    // Any number of separators is still one separator.
+    let separators_only = strings.iter().all(|text| text.is_empty() || text == SEPARATOR);
+    if repetition.min == 0 {
+        if !separators_only && repetition.max != Some(1) {
+            return Matched::anything();
+        }
+        strings.insert(String::new());
+        return if strings.len() <= MAX_STRINGS {
+            Matched::Exact(strings)
+        } else {
+            Matched::anything()
+        };
+    }
+    if separators_only {
+        return Matched::Exact(strings);
+    }
+    let mut copies = 1;
+    let mut joined = strings.clone();
+    while copies < repetition.min.min(MAX_REPEAT_COPIES) {
+        let Some(longer) = join(&joined, &strings) else { break };
+        joined = longer;
+        copies += 1;
+    }
+    if repetition.max == Some(copies) {
+        return Matched::Exact(joined);
+    }
+    Matched::Open {
+        required: FragmentQuery::one_of(&joined),
+        prefixes: joined.clone(),
+        suffixes: joined,
+    }
+}
+
+/// All concatenations of a string from `left` and one from `right`, or `None`
+/// when the result would exceed the size limits.
+fn join(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+    let mut joined = BTreeSet::new();
+    for start in left {
+        for end in right {
+            if !start.is_empty() && !end.is_empty() && start.len() + end.len() > MAX_STRING_BYTES {
+                return None;
+            }
+            let end = if start.ends_with(SEPARATOR) {
+                end.strip_prefix(SEPARATOR).unwrap_or(end)
+            } else {
+                end
+            };
+            joined.insert(format!("{start}{end}"));
+            if joined.len() > MAX_STRINGS {
+                return None;
+            }
+        }
+    }
+    Some(joined)
+}
+
+/// Joins the parts of a concatenation from left to right. `tail` holds the
+/// strings the text so far can end with, back to the last point where the
+/// known text was interrupted.
+struct Sequence {
+    prefixes: Option<BTreeSet<String>>,
+    tail: BTreeSet<String>,
+    required: Vec<FragmentQuery>,
+}
+
+impl Sequence {
+    fn new() -> Self {
+        Self { prefixes: None, tail: only(""), required: Vec::new() }
+    }
+
+    fn push(&mut self, part: Matched) {
+        match part {
+            Matched::Exact(strings) => self.push_exact(strings),
+            Matched::Open { prefixes, suffixes, required } => {
+                if let Some(joined) = join(&self.tail, &prefixes) {
+                    self.tail = joined;
+                }
+                self.interrupt(suffixes);
+                self.required.push(required);
+            }
+        }
+    }
+
+    fn push_exact(&mut self, strings: BTreeSet<String>) {
+        match join(&self.tail, &strings) {
+            Some(joined) => self.tail = joined,
+            None => self.interrupt(strings),
+        }
+    }
+
+    /// Records what `tail` implies and continues from `next`.
+    fn interrupt(&mut self, next: BTreeSet<String>) {
+        let finished = std::mem::replace(&mut self.tail, next);
+        self.required.push(FragmentQuery::one_of(&finished));
+        self.prefixes.get_or_insert(finished);
+    }
+
+    fn finish(mut self) -> Matched {
+        let Some(prefixes) = self.prefixes else {
+            return Matched::Exact(self.tail);
+        };
+        self.required.push(FragmentQuery::one_of(&self.tail));
+        Matched::Open {
+            prefixes,
+            suffixes: self.tail,
+            required: FragmentQuery::and(self.required),
+        }
+    }
 }
 
 /// Returns `true` when `pattern` contains a top-level `|` alternation

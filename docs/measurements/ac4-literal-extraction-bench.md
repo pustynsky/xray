@@ -72,9 +72,9 @@ pwsh scripts/measure-ac4-shared.ps1 -Repo C:\path\to\Shared `
 ## Microbench (per-call primitive cost)
 
 `benches/search_benchmarks.rs::bench_line_regex_literal_extraction`
-measures the dominant new per-call cost in isolation: the
-`regex-syntax::ParserBuilder` parse + `hir::literal::Extractor` walk on
-the user's pattern. Five patterns probe the cost spectrum:
+measures the dominant new per-call cost in isolation: parsing the user's
+pattern and working out its required words. The patterns probe the cost
+spectrum; the main ones are:
 
 | Pattern                      | Expected outcome                                              |
 |------------------------------|---------------------------------------------------------------|

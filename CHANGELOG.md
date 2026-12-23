@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Speed up `xray_grep` `lineRegex` searches that contain a word anywhere.**
+  Xray now skips files that lack the words a pattern requires, even when the
+  pattern starts with something else. For example, `//\s*(TODO|FIXME)` reads
+  only files with `todo` or `fixme`; previously it read every file in scope.
+  Results are unchanged and no reindex is needed. Patterns with `Σ` no longer
+  miss words that end in `ς`. Every alternative of a `|` needs a word of at
+  least 3 characters. Very common words are ignored in small scopes, where
+  looking them up would take longer than reading the files.
 - **Handle a final 10 MiB MCP request without a newline.** The shared proxy
   now returns the reply and exits when the client closes stdin, matching
   standalone mode (#629). A client-supplied newline still counts toward the limit.
