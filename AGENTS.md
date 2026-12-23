@@ -7,7 +7,9 @@
   run misses binary tests. Broaden to `cargo test --bin xray` for shared behavior
   and select integration tests separately with `cargo test --test <target>`.
 - Use the [validation matrix](.github/skills/xray-review-playbook/validation-matrix.md)
-  for required checks by surface. These examples do not expand agent permissions.
+  for required checks by surface. During iteration, run the smallest tests that
+  can catch the regression. Run all required checks on the candidate patch before
+  review, not after every edit. These examples do not expand agent permissions.
 - Match local style by hand. Never run or recommend `cargo fmt` or `rustfmt`,
   including check modes: the repository hook rejects them to avoid unrelated churn.
 - For user-facing changes, update `CHANGELOG.md` and run

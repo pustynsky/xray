@@ -5,6 +5,16 @@ which checks are required; they are not instructions to run every suite each tim
 Do not install missing tools. Record unavailable checks and the affected coverage.
 Once required checks pass, repeat only after relevant changes or new evidence.
 
+## When to run checks
+
+- **While iterating:** run the regression and affected controls together. Broaden
+  early if a failure is unexplained or the impact cannot be isolated. For example,
+  compare caller results with the debug CLI; use a release build for performance
+  measurements, release-specific behavior or an explicit release requirement.
+- **Before review:** run every applicable gate below on the candidate patch.
+  After a correction, rerun affected checks and apply the evidence rules below
+  before reusing results. Local checks never replace required CI on the latest head.
+
 ## Rust
 
 | Changed surface | Required evidence |
