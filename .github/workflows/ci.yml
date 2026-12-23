@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '17 4 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -80,14 +82,24 @@ jobs:
           exit $LASTEXITCODE
 
   clippy:
-    name: Clippy (${{ matrix.os }})
+    name: Clippy (ubuntu-latest)
+    needs: classify
+    if: needs.classify.outputs.mode != 'docs'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  clippy-windows:
+    name: Clippy (windows-latest)
     needs: classify
     if: needs.classify.outputs.mode == 'full'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -121,7 +133,7 @@ jobs:
   test-windows:
     name: Test (windows-latest)
     needs: classify
-    if: needs.classify.outputs.mode == 'full'
+    if: needs.classify.outputs.mode != 'docs'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -147,7 +159,7 @@ jobs:
   test-ubuntu:
     name: Test (ubuntu-latest)
     needs: classify
-    if: needs.classify.outputs.mode == 'full'
+    if: needs.classify.outputs.mode != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -297,7 +309,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [classify, setup, clippy, build-windows, test-windows, test-ubuntu, setup-integration, feature-matrix, audit, deny]
+    needs: [classify, setup, clippy, clippy-windows, build-windows, test-windows, test-ubuntu, setup-integration, feature-matrix, audit, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -310,10 +322,10 @@ jobs:
           . .\scripts\ci-policy.ps1
           $results = $env:CI_NEEDS_JSON | ConvertFrom-Json -ErrorAction Stop
           Assert-CiResults -Needs $results
-          $message = if ($results.classify.outputs.mode -eq 'docs') {
-            'CI gate passed: policy tests passed; heavy checks were not required for these documentation changes.'
-          } else {
-            'CI gate passed: all required full checks succeeded.'
+          $message = switch ($results.classify.outputs.mode) {
+            'docs' { 'CI gate passed: policy tests passed; no code checks were required for these documentation changes.' }
+            'core' { 'CI gate passed: tests on Windows and Linux and Linux Clippy succeeded.' }
+            'full' { 'CI gate passed: all full checks succeeded.' }
           }
           Write-Host $message
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message -Encoding utf8
