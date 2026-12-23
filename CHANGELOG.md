@@ -70,6 +70,10 @@
   This keeps renamed paths visible with `includeDeleted=true` when they are no
   longer tracked ([#544](https://github.com/pustynsky/xray/issues/544)).
 
+- **Keep Git diagnostics out of setup results.** Git tracing no longer changes
+  setup paths or tracked-file checks. Failures in those checks still report
+  Git's exit code and diagnostic ([#553](https://github.com/pustynsky/xray/issues/553)).
+
 - **Keep MCP configs local across Git worktrees.** Uninstalling Xray in
   one worktree no longer exposes another worktree's CLI or VS Code config
   to `git add` ([#552](https://github.com/pustynsky/xray/issues/552)).

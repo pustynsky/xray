@@ -1482,6 +1482,81 @@ try {
     }
 
     if (-not $UserMcpOnly) {
+    Test-Case 'Git tracing does not change setup probe results' {
+        $f = New-Fixture
+        $linked = Join-Path (Split-Path -Parent $f.Repo) 'linked worktree'
+        [void](Invoke-SetupGit $f.Repo @('worktree', 'add', '--quiet', '--detach', $linked))
+        Write-FixtureFile (Join-Path $linked '.github\mcp.json') '{"mcpServers":{}}'
+        $oldTrace = $env:GIT_TRACE
+        try {
+            $env:GIT_TRACE = '0'
+            $exclude = Get-ResolvedGitPath $f.Repo 'info/exclude'
+            $listingArgs = @('worktree', 'list', '--porcelain', '-z')
+            $listing = (Invoke-SetupGit $linked $listingArgs).Lines -join "`n"
+            foreach ($trace in @('0', '1')) {
+                $env:GIT_TRACE = $trace
+                $actualListing = (Invoke-SetupGit $linked $listingArgs).Lines -join "`n"
+                Assert-True ($actualListing -ceq $listing -and $actualListing.EndsWith("`0`0")) "Worktree records intact with GIT_TRACE=$trace"
+                Assert-True ((Get-ResolvedGitPath $linked 'info/exclude') -ceq $exclude) "Shared exclude path with GIT_TRACE=$trace"
+                Assert-True (Test-IsTrackedFile $linked 'source.ts') "Tracked source with GIT_TRACE=$trace"
+                Assert-True (-not (Test-IsTrackedFile $linked '.github/mcp.json')) "Existing untracked config with GIT_TRACE=$trace"
+                Assert-True (-not (Test-IsTrackedFile $linked '.vscode/mcp.json')) "Absent untracked config with GIT_TRACE=$trace"
+            }
+        }
+        finally { $env:GIT_TRACE = $oldTrace }
+    }
+
+    Test-Case 'Git tracing does not change public workspace setup or tracked protection' {
+        $f = New-Fixture
+        $linked = Join-Path (Split-Path -Parent $f.Repo) 'linked worktree'
+        [void](Invoke-SetupGit $f.Repo @('worktree', 'add', '--quiet', '--detach', $linked))
+        $f.Repo = $linked
+        $cli = Join-Path $linked '.github\mcp.json'
+        $vscode = Join-Path $linked '.vscode\mcp.json'
+        $oldTrace = $env:GIT_TRACE
+        try {
+            $env:GIT_TRACE = '0'
+            Assert-Success (Invoke-FixtureSetup $f)
+            $before = @((Get-FileHash -LiteralPath $cli, $vscode).Hash) -join ','
+            $env:GIT_TRACE = '1'
+            Assert-Success (Invoke-FixtureSetup $f -Inline)
+            Assert-True ((@((Get-FileHash -LiteralPath $cli, $vscode).Hash) -join ',') -ceq $before) 'Tracing did not change client config bytes'
+            Assert-True (Test-GitIgnoresPath $linked '.github/mcp.json') 'CLI config still ignored'
+            Assert-True (Test-GitIgnoresPath $linked '.vscode/mcp.json') 'VS Code config still ignored'
+
+            Write-FixtureFile "$vscode.bak" 'tracked backup'
+            [void](Invoke-SetupGit $linked @('add', '-f', '--', '.github/mcp.json', '.vscode/mcp.json.bak'))
+            $index = Get-ResolvedGitPath $linked 'index'
+            $protected = @((Get-FileHash -LiteralPath $cli, $vscode, "$vscode.bak", $index).Hash) -join ','
+            $result = Invoke-FixtureSetup $f @{ Extensions = 'rs' }
+            Assert-True ($result.ExitCode -ne 0 -and $result.Output -match '\.github/mcp\.json is tracked' -and
+                $result.Output -match '\.vscode/mcp\.json\.bak is tracked') "Setup did not refuse tracked config and backup: $($result.Output)"
+            Assert-True ((@((Get-FileHash -LiteralPath $cli, $vscode, "$vscode.bak", $index).Hash) -join ',') -ceq $protected) 'Config, tracked backup and index bytes preserved'
+        }
+        finally { $env:GIT_TRACE = $oldTrace }
+    }
+
+    Test-Case 'Git tracing preserves public setup failure diagnostics and recovery' {
+        $f = New-Fixture
+        $index = Get-ResolvedGitPath $f.Repo 'index'
+        $original = [IO.File]::ReadAllBytes($index)
+        $cli = Join-Path $f.Repo '.github\mcp.json'
+        $vscode = Join-Path $f.Repo '.vscode\mcp.json'
+        $oldTrace = $env:GIT_TRACE
+        try {
+            [IO.File]::WriteAllText($index, 'corrupt fixture index')
+            $env:GIT_TRACE = '1'
+            $result = Invoke-FixtureSetup $f
+            Assert-True ($result.ExitCode -ne 0 -and $result.Output -match 'git ls-files[^\r\n]*failed \(exit 128\)' -and
+                $result.Output -match 'fatal:[^\r\n]*index') "Setup lost the Git failure code or index diagnostic: $($result.Output)"
+            Assert-True (-not (Test-Path -LiteralPath $cli) -and -not (Test-Path -LiteralPath $vscode)) 'Setup did not write configs after Git failed'
+            [IO.File]::WriteAllBytes($index, $original)
+            Assert-Success (Invoke-FixtureSetup $f)
+            Assert-True ((Test-Path -LiteralPath $cli) -and (Test-Path -LiteralPath $vscode)) 'Setup recovers after repairing the index with tracing still enabled'
+        }
+        finally { $env:GIT_TRACE = $oldTrace }
+    }
+
     Test-Case 'PowerShell filesystem drives resolve for workspace setup' {
         foreach ($inline in @($false, $true)) {
             foreach ($gitRepo in @($false, $true)) {
