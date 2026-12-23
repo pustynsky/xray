@@ -886,7 +886,9 @@ fn test_xray_edit_keeps_small_trigram_updates_ready() {
         path_to_id: Some(path_to_id),
         ..Default::default()
     };
+    let index_dir = tempfile::tempdir().unwrap();
     let ctx = HandlerContextBuilder::new()
+        .with_index_base(index_dir.path().to_path_buf())
         .with_content_index(content_index)
         .with_server_dir(root.to_string_lossy().to_string())
         .build();
