@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Handle a final 10 MiB MCP request without a newline.** The shared proxy
+  now returns the reply and exits when the client closes stdin, matching
+  standalone mode (#629). A client-supplied newline still counts toward the limit.
 - **Ignore comments in C# generic method lists.** `Run<int /* c */>(1)` now
   selects `Run<T>` rather than `Run<T, U>`. Comments in method type parameters
   no longer change the `symbolId` (#611). Definition indexes rebuild on upgrade

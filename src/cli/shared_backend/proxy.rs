@@ -29,7 +29,7 @@ fn read_client_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
         return Ok(Some(String::new()));
     }
     let mut line = String::from_utf8(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if !line.ends_with('\n') { line.push('\n'); }
+    if size < MAX_REQUEST_BYTES && !line.ends_with('\n') { line.push('\n'); }
     Ok(Some(line))
 }
 
@@ -50,7 +50,7 @@ fn input_thread(events: mpsc::SyncSender<Event>, ready: mpsc::Receiver<()>, buff
             if events.send(Event::OversizedInput).is_err() || ready.recv().is_err() { return; }
             continue;
         }
-        let ended = !matches!(&result, Ok(Some(_)));
+        let ended = !matches!(&result, Ok(Some(line)) if line.ends_with('\n'));
         if events.send(Event::Input(result)).is_err() || ended || ready.recv().is_err() {
             return;
         }
@@ -155,15 +155,12 @@ pub(super) fn run(mut stream: Stream, args: &ServeArgs, workspace: &Workspace, c
                 ready.send(()).map_err(io::Error::other)?;
                 continue;
             }
-            Event::Input(result) => match result? {
-                None => {
-                    closing = true;
-                    match (&*stream).write_all(&0u32.to_le_bytes()) {
-                        Ok(()) => continue,
-                        Err(error) => error,
-                    }
-                }
-                Some(line) => {
+            Event::Input(result) => {
+                let line = result?;
+                // At the byte limit a synthetic LF would overflow the backend's
+                // read. Send the EOF frame before waiting for the final reply.
+                closing = line.as_ref().is_none_or(|line| !line.ends_with('\n'));
+                let sent = if let Some(line) = line {
                     if let Ok(value) = serde_json::from_str::<Value>(&line) {
                         if value.get("method").and_then(Value::as_str) == Some("notifications/initialized") {
                             initialized = true;
@@ -177,20 +174,21 @@ pub(super) fn run(mut stream: Stream, args: &ServeArgs, workspace: &Workspace, c
                                 });
                             }
                     }
-                    match send_line(&stream, &line) {
-                        Ok(()) => {
-                            // One outstanding call per session preserves the server's
-                            // serial semantics and bounds buffered input during recovery.
-                            if pending.is_none() { ready.send(()).map_err(io::Error::other)?; }
-                            continue;
-                        }
-                        Err(error) => {
-                            if pending.is_none() { ready.send(()).map_err(io::Error::other)?; }
-                            error
-                        }
-                    }
+                    send_line(&stream, &line)
+                } else {
+                    Ok(())
+                };
+                let sent = sent.and_then(|()| {
+                    if closing { (&*stream).write_all(&0u32.to_le_bytes()) } else { Ok(()) }
+                });
+                // One outstanding call per session preserves the server's
+                // serial semantics and bounds buffered input during recovery.
+                if !closing && pending.is_none() { ready.send(()).map_err(io::Error::other)?; }
+                match sent {
+                    Ok(()) => continue,
+                    Err(error) => error,
                 }
-            },
+            }
             Event::Output(source, result) => {
                 if source != generation { continue; }
                 match result {
@@ -206,18 +204,18 @@ pub(super) fn run(mut stream: Stream, args: &ServeArgs, workspace: &Workspace, c
                                 if value.get("error").is_none() && request.initialization.is_some() {
                                     initialize = request.initialization;
                                 }
-                                ready.send(()).map_err(io::Error::other)?;
+                                if !closing { ready.send(()).map_err(io::Error::other)?; }
                             }
                         continue;
                     }
-                    Ok(None) if closing => return Ok(()),
+                    Ok(None) if closing && pending.is_none() => return Ok(()),
                     Ok(None) => io::Error::new(io::ErrorKind::ConnectionAborted, "workspace backend closed its connection"),
                     Err(error) => error,
                 }
             }
         };
         eprintln!("Xray: backend connection lost: {lost}. In-flight tool requests will not be replayed.");
-        if fail_pending(&mut pending, &mut writer)? { ready.send(()).map_err(io::Error::other)?; }
+        if fail_pending(&mut pending, &mut writer)? && !closing { ready.send(()).map_err(io::Error::other)?; }
         if closing { return Ok(()); }
         // The ownership lock prevents concurrent survivors from loading their own
         // indexes. Rehydrate only protocol state, never a tools/call request.

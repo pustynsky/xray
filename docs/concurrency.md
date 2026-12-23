@@ -553,6 +553,8 @@ If the server is processing a long query (e.g., `xray_callers` with depth=10), i
 
 ### Request Size Limits
 
-The server and shared proxy accept up to 10 MiB per request, including the newline. They read at most one extra byte to detect overflow before decoding UTF-8. If that byte is the newline, the next read starts a new request. Otherwise they discard bytes through the newline or EOF in chunks of at most 8 KiB, so a split UTF-8 character cannot interrupt recovery. If another 64 MiB passes without a newline, the session ends rather than reading indefinitely.
+The server and shared proxy accept up to 10 MiB per request, including a newline if the client sends one. At EOF, a final request can use all 10 MiB without a newline. The proxy then forwards the original bytes and signals EOF to the backend before waiting for the reply.
+
+Both readers use at most one extra byte to detect overflow before decoding UTF-8. If that byte is the newline, the next read starts a new request. Otherwise they discard bytes through the newline or EOF in chunks of at most 8 KiB, so a split UTF-8 character cannot interrupt recovery. If another 64 MiB passes without a newline, the session ends rather than reading indefinitely.
 
 The standalone server logs and skips the oversized request. The shared proxy reports `-32600` with a null ID. Neither requires reconnecting after a successful discard.

@@ -13,6 +13,7 @@ use std::{
 };
 
 const WAIT: Duration = Duration::from_secs(60);
+const REQUEST_CAP: usize = 10 * 1024 * 1024;
 
 #[cfg(windows)]
 #[test]
@@ -258,6 +259,17 @@ impl Client {
         let input = self.input.as_mut().unwrap();
         writeln!(input, "{value}").unwrap();
         input.flush().unwrap();
+    }
+
+    fn send_at_eof(&mut self, bytes: Vec<u8>) {
+        let mut stdin = self.input.take().unwrap();
+        let (sent, written) = mpsc::channel();
+        thread::spawn(move || {
+            let result = stdin.write_all(&bytes);
+            drop(stdin);
+            let _ = sent.send(result);
+        });
+        written.recv_timeout(WAIT).expect("stdin write timed out").unwrap();
     }
 
     fn response(&mut self, id: u64) -> Value {
@@ -1016,6 +1028,54 @@ fn shared_backend_edit_and_reindex_are_visible_to_every_client() {
 }
 
 #[test]
+fn stdio_request_limit_at_eof() {
+    let ping = br#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#;
+    let expected = [json!({"jsonrpc":"2.0","id":77,"result":{}})];
+    for shared in [true, false] {
+        let workspace = Workspace::new("eof_limit_marker");
+        let run = |bytes: Vec<u8>| {
+            let mut cmd = command(workspace.path(), "rs");
+            if !shared { cmd.arg("--standalone"); }
+            let mut client = Client::attach_uninitialized(cmd.spawn().unwrap());
+            client.send_at_eof(bytes);
+            client.close();
+            assert_eq!(client.backend_pids.try_recv().is_ok(), shared, "{}", client.stderr.lock().unwrap());
+            client.replies.try_iter().collect::<Vec<_>>()
+        };
+
+        for (size, lf) in [(REQUEST_CAP - 1, false), (REQUEST_CAP, false), (REQUEST_CAP, true)] {
+            let mut bytes = ping.to_vec();
+            bytes.resize(size, b' ');
+            if lf { bytes[size - 1] = b'\n'; }
+            assert_eq!(run(bytes), expected, "shared={shared}, size={size}, lf={lf}");
+        }
+        let mut compact = br#"{"jsonrpc":"2.0","id":77,"method":"ping","params":{"padding":""#.to_vec();
+        compact.resize(REQUEST_CAP - 3, b'x');
+        compact.extend_from_slice(b"\"}}");
+        assert_eq!(run(compact), expected, "shared={shared}, no outer whitespace");
+
+        for following in [false, true] {
+            let mut oversized = ping.to_vec();
+            oversized.resize(REQUEST_CAP + 1, b' ');
+            if following {
+                oversized[REQUEST_CAP] = b'\n';
+                oversized.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"ping\"}\n");
+            }
+            let replies = run(oversized);
+            assert_eq!(replies.len(), usize::from(shared) + usize::from(following));
+            if shared {
+                assert_eq!(replies[0].get("id"), Some(&Value::Null));
+                assert_eq!(replies[0]["error"]["code"], -32600);
+            }
+            if following {
+                assert_eq!(replies.last().unwrap(), &json!({"jsonrpc":"2.0","id":88,"result":{}}));
+            }
+        }
+        workspace.wait_for_shutdown();
+    }
+}
+
+#[test]
 fn shared_backend_drains_responses_after_stdin_eof() {
     let workspace = Workspace::new("drain_shared_marker");
     let mut client = Client::start(workspace.path());
@@ -1229,20 +1289,25 @@ fn kill_backend(pid: u32) {
 
 #[test]
 fn shared_backend_lost_edit_response_is_reported_and_never_replayed() {
-    lost_edit_response("");
+    lost_edit_response("", false);
+}
+
+#[test]
+fn shared_backend_lost_edit_response_at_eof_is_reported_without_reconnecting() {
+    lost_edit_response("", true);
 }
 
 #[test]
 fn shared_backend_discards_partial_json_before_recovery_error() {
-    lost_edit_response("{\"jsonrpc\":\"2.0\",\"id\":72,\"res");
+    lost_edit_response("{\"jsonrpc\":\"2.0\",\"id\":72,\"res", false);
 }
 
 #[test]
 fn shared_backend_discards_response_without_newline_before_recovery_error() {
-    lost_edit_response("{\"jsonrpc\":\"2.0\",\"id\":72,\"result\":{}}");
+    lost_edit_response("{\"jsonrpc\":\"2.0\",\"id\":72,\"result\":{}}", false);
 }
 
-fn lost_edit_response(fragment: &'static str) {
+fn lost_edit_response(fragment: &'static str, at_eof: bool) {
     use interprocess::local_socket::{prelude::*, ListenerOptions};
     use std::io::Read;
     let workspace = Workspace::new("apply_counter");
@@ -1267,14 +1332,17 @@ fn lost_edit_response(fragment: &'static str) {
     let write_target = target.clone();
     let server = thread::spawn(move || {
         let mut stream = listener.accept().unwrap();
-        fn frame(stream: &mut impl Read) -> Value {
+        fn chunk(stream: &mut impl Read) -> Vec<u8> {
             let mut size = [0; 4];
             stream.read_exact(&mut size).unwrap();
             let size = u32::from_le_bytes(size) as usize;
-            assert!(size <= 65536 && size > 0);
+            assert!(size <= 65536);
             let mut data = vec![0; size];
             stream.read_exact(&mut data).unwrap();
-            serde_json::from_slice(&data).unwrap()
+            data
+        }
+        fn frame(stream: &mut impl Read) -> Value {
+            serde_json::from_slice(&chunk(stream)).unwrap()
         }
         let hello = frame(&mut stream);
         let welcome = serde_json::to_vec(&json!({"protocol": hello["protocol"], "pid": std::process::id(), "error": null, "retry": false})).unwrap();
@@ -1283,11 +1351,22 @@ fn lost_edit_response(fragment: &'static str) {
         let initialize = frame(&mut stream);
         assert_eq!(initialize["method"], "initialize");
         writeln!(stream, "{}", json!({"jsonrpc":"2.0","id":initialize["id"],"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"test-owner","version":"1"}}})).unwrap();
-        let edit = loop {
-            let request = frame(&mut stream);
-            if request["method"] == "tools/call" { break request; }
-            assert_eq!(request["method"], "notifications/initialized");
+        assert_eq!(frame(&mut stream)["method"], "notifications/initialized");
+        let edit = if at_eof {
+            let mut bytes = Vec::new();
+            loop {
+                let part = chunk(&mut stream);
+                if part.is_empty() { break; }
+                assert!(bytes.len() + part.len() <= REQUEST_CAP);
+                bytes.extend_from_slice(&part);
+            }
+            assert_eq!(bytes.len(), REQUEST_CAP);
+            assert!(!bytes.ends_with(b"\n"));
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            frame(&mut stream)
         };
+        assert_eq!(edit["method"], "tools/call");
         assert_eq!(edit["params"]["name"], "xray_edit");
         // Model the dangerous boundary: the edit committed but its response was lost.
         fs::write(write_target, edited).unwrap();
@@ -1298,19 +1377,32 @@ fn lost_edit_response(fragment: &'static str) {
         drop(owner);
     });
     let mut client = Client::start(workspace.path());
-    client.send(json!({"jsonrpc":"2.0","id":72,"method":"tools/call","params":{
+    let edit = json!({"jsonrpc":"2.0","id":72,"method":"tools/call","params":{
         "name":"xray_edit","arguments":{"path":"sample.rs","edits":[{"search":"apply_counter","replace":"apply_counter_apply_counter"}]}
-    }}));
+    }});
+    if at_eof {
+        let mut bytes = serde_json::to_vec(&edit).unwrap();
+        bytes.resize(REQUEST_CAP, b' ');
+        client.send_at_eof(bytes);
+    } else {
+        client.send(edit);
+    }
     let response = client.replies.recv_timeout(WAIT).unwrap();
     assert_eq!(response["id"], 72);
     assert_eq!(response["error"]["code"], -32000);
     assert!(response["error"]["message"].as_str().unwrap().contains("NOT replayed"));
     assert!(response.get("result").is_none());
-    server.join().unwrap();
-    client.wait_for_recovery();
-    client.wait_for_marker("apply_counter_apply_counter");
-    assert_eq!(fs::read_to_string(target).unwrap(), edited, "edit was replayed after its response was lost");
+    if !at_eof {
+        client.wait_for_recovery();
+        client.wait_for_marker("apply_counter_apply_counter");
+    }
     client.close();
+    server.join().unwrap();
+    if at_eof {
+        assert!(client.replies.try_recv().is_err(), "duplicate edit response");
+        assert!(client.backend_pids.try_recv().is_err(), "unexpected reconnection after EOF");
+    }
+    assert_eq!(fs::read_to_string(target).unwrap(), edited, "edit was replayed after its response was lost");
     workspace.wait_for_shutdown();
 }
 
