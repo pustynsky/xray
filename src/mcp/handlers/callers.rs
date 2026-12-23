@@ -5913,7 +5913,7 @@ fn resolve_call_site_for_graph_with_evidence(
     let Some(shape) = def_idx.csharp_semantics.call_shape(caller_def_idx, call_ordinal) else {
         return with_evidence(CSharpCallResolution::Resolved(legacy));
     };
-    let structured: Vec<_> = def_idx.name_index
+    let mut structured: Vec<_> = def_idx.name_index
         .get(&call.method_name.to_lowercase())
         .into_iter()
         .flatten()
@@ -5940,6 +5940,29 @@ fn resolve_call_site_for_graph_with_evidence(
         return with_evidence(CSharpCallResolution::Resolved(legacy));
     }
 
+    let mut types = None;
+    let mut static_owner_matches = |candidate, callable: &CSharpCallableRecord| {
+        if !csharp_definition_has_modifier(def_idx, candidate, "static") {
+            return false;
+        }
+        if csharp_receiver_names_owner(def_idx, call, shape, candidate, callable) {
+            return true;
+        }
+        let Some(receiver) = call.receiver_type.as_deref() else { return false };
+        let types = types.get_or_insert_with(|| CSharpReceiverTypes::new(
+            def_idx, receiver, shape.receiver_form == CSharpReceiverForm::NotAValue,
+        ));
+        def_idx.csharp_semantics.strings.get(callable.qualified_parent)
+            .is_some_and(|parent| types.inheritance(parent) == CSharpInheritance::Yes)
+    };
+    // Only a predefined or explicitly generic type rules out a value or alias.
+    // Filter before both overload paths so fallback cannot restore a rejected owner.
+    if shape.receiver == CSharpTypeEvidence::Unknown && !shape.base_receiver
+        && shape.receiver_form == CSharpReceiverForm::NotAValue
+    {
+        structured.retain(|&(id, method)| static_owner_matches(id, method));
+    }
+
     let applicable: Vec<_> = structured.iter().copied()
         .filter(|(_, callable)| {
             csharp_static_form_is_possible(def_idx, call, callable, shape)
@@ -5959,7 +5982,7 @@ fn resolve_call_site_for_graph_with_evidence(
         })
         .map(|(candidate, _)| *candidate)
         .collect();
-    let owner_matches = csharp_prefer_by_value_overload(def_idx, owner_matches);
+    let mut owner_matches = csharp_prefer_by_value_overload(def_idx, owner_matches);
     let named_class_converts = csharp_named_class_needs_conversion(
         def_idx, call, caller_def_idx, shape, &structured, &applicable,
     );
@@ -5987,6 +6010,39 @@ fn resolve_call_site_for_graph_with_evidence(
         } else {
             CSharpCallResolution::Ambiguous(candidates)
         });
+    }
+    if shape.receiver == CSharpTypeEvidence::Unknown
+        && (shape.receiver_form == CSharpReceiverForm::Name || shape.receiver_ends_with_name)
+    {
+        // A member can shadow a type. A different name can also be a using alias,
+        // which the index does not bind. Neither justifies a confirmed edge.
+        if !csharp_candidates_share_shape(def_idx, &owner_matches) {
+            return with_evidence(CSharpCallResolution::Ambiguous(owner_matches));
+        }
+        let meaning = call.receiver_type.as_deref()
+            .filter(|_| shape.receiver_form == CSharpReceiverForm::Name)
+            .map(|name| csharp_name_meaning(def_idx, caller_def_idx, name));
+        // The qualified parent omits generic arguments, so check each declaration.
+        let mut supported = Vec::new();
+        for &candidate in &owner_matches {
+            let Some(method) = def_idx.csharp_semantics.callable_for_definition(candidate) else { continue };
+            let matches = if csharp_definition_has_modifier(def_idx, candidate, "static") {
+                meaning != Some(CSharpNameMeaning::MemberOfOtherType)
+                    && static_owner_matches(candidate, method)
+            } else if shape.receiver_ends_with_name {
+                csharp_chain_supports_owner(def_idx, call, candidate, method)
+            } else {
+                meaning == Some(CSharpNameMeaning::MemberOfSameName)
+                    && csharp_receiver_names_owner(def_idx, call, shape, candidate, method)
+            };
+            if matches {
+                supported.push(candidate);
+            }
+        }
+        if supported.is_empty() {
+            return with_evidence(CSharpCallResolution::Ambiguous(owner_matches));
+        }
+        owner_matches = supported;
     }
     if owner_matches.len() == 1 {
         return with_evidence(CSharpCallResolution::Resolved(csharp_with_implementations(
@@ -6295,6 +6351,47 @@ enum CSharpNameMeaning {
     NoKnownMember,
 }
 
+fn csharp_named_members<'a>(
+    def_idx: &'a DefinitionIndex,
+    name: &'a str,
+) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+    def_idx.name_index.get(&name.to_lowercase())
+        .into_iter()
+        .flatten()
+        .filter_map(|&index| def_idx.definitions.get(index as usize))
+        .filter(move |member| {
+            member.name == name
+                && matches!(member.kind, DefinitionKind::Property | DefinitionKind::Field)
+        })
+        .filter_map(move |member| {
+            let ty = member.signature.as_deref().and_then(|signature| signature.strip_suffix(name))
+                .map(|ty| ty.trim_end().trim_end_matches('?'));
+            Some((member.parent.as_deref()?, ty))
+        })
+}
+
+// Preserve a call such as Holder.Instance.Run() only when
+// the indexed declarations of Instance agree with the method owner.
+fn csharp_chain_supports_owner(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    candidate: u32,
+    method: &CSharpCallableRecord,
+) -> bool {
+    let Some(name) = call.receiver_type.as_deref() else { return false };
+    let Some(parent) = def_idx.csharp_semantics.strings.get(method.qualified_parent) else { return false };
+    let mut members = csharp_named_members(def_idx, name).peekable();
+    if members.peek().is_none() {
+        return false;
+    }
+    let generic = csharp_candidate_owner_is_generic(def_idx, candidate);
+    members.all(|(_, ty)| ty.is_some_and(|ty| {
+        let (owner, is_generic) = csharp_type_owner_name(ty);
+        generic.is_none_or(|expected| expected == is_generic)
+            && csharp_owner_name_matches(&owner, parent)
+    }))
+}
+
 /// What `name` can mean in the calling type besides a class: a property, field or
 /// primary constructor parameter that the type inherits, declares in another part,
 /// or takes from an enclosing type.
@@ -6306,19 +6403,8 @@ fn csharp_name_meaning(
     let has_same_name = |member_type: &str| {
         csharp_owner_name_matches(name, member_type.trim_end().trim_end_matches('?'))
     };
-    let members: Vec<(&str, bool)> = def_idx.name_index.get(&name.to_lowercase())
-        .into_iter()
-        .flatten()
-        .filter_map(|&index| def_idx.definitions.get(index as usize))
-        .filter(|member| {
-            member.name == name
-                && matches!(member.kind, DefinitionKind::Property | DefinitionKind::Field)
-        })
-        .filter_map(|member| {
-            let member_type = member.signature.as_deref()
-                .and_then(|signature| signature.strip_suffix(name));
-            Some((member.parent.as_deref()?, member_type.is_some_and(has_same_name)))
-        })
+    let members: Vec<(&str, bool)> = csharp_named_members(def_idx, name)
+        .map(|(parent, ty)| (parent, ty.is_some_and(has_same_name)))
         .collect();
 
     let mut meaning = CSharpNameMeaning::NoKnownMember;
@@ -6368,6 +6454,7 @@ fn csharp_receiver_names_declaring_type(
     callable: &CSharpCallableRecord,
 ) -> bool {
     call.receiver_type.as_deref().is_some_and(|receiver| {
+        let receiver = receiver.split('<').next().unwrap_or(receiver).trim_end().trim_start_matches('@');
         def_idx.csharp_semantics.strings.get(callable.qualified_parent)
             .is_some_and(|parent| parent.rsplit('.').next() == Some(receiver))
     })
@@ -6382,7 +6469,8 @@ fn csharp_receiver_names_owner(
     candidate: u32,
     callable: &CSharpCallableRecord,
 ) -> bool {
-    let is_generic = shape.receiver_form == CSharpReceiverForm::NotAValue;
+    let is_generic = shape.receiver_form == CSharpReceiverForm::NotAValue
+        || call.receiver_type.as_deref().is_some_and(|name| name.contains('<'));
     csharp_receiver_names_declaring_type(def_idx, call, callable)
         && csharp_candidate_owner_is_generic(def_idx, candidate)
             .is_none_or(|owner_is_generic| owner_is_generic == is_generic)

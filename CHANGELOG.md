@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Check C# static method owners even for exact argument matches.** `xray_callers`
+  no longer reports an unrelated static method just because its parameters match.
+  A possible instance call through an unproven name stays ambiguous (#584).
+
 - **Avoid false empty caller results at startup.** `xray_callers` now returns
   `INDEX_BUILDING` until both the definition and content indexes are ready.
   Check `xray_info` and retry the same request once both are ready (#609).
