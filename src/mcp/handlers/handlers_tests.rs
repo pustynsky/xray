@@ -482,16 +482,17 @@ fn test_dispatch_grep_while_content_index_building() {
 #[test]
 fn test_dispatch_index_building_does_not_wait_for_locked_indexes() {
     for metrics in [false, true] {
-        for (tool, phase) in [
-            ("xray_definitions", "definition"),
-            ("xray_callers", "definition"),
-            ("xray_grep", "content"),
-            ("xray_info", ""),
+        for (tool, def_ready, phase) in [
+            ("xray_definitions", false, "definition"),
+            ("xray_callers", false, "definition"),
+            ("xray_callers", true, "content"),
+            ("xray_grep", false, "content"),
+            ("xray_info", false, ""),
         ] {
             let ctx = HandlerContext {
                 metrics,
                 content_ready: Arc::new(AtomicBool::new(false)),
-                def_ready: Arc::new(AtomicBool::new(false)),
+                def_ready: Arc::new(AtomicBool::new(def_ready)),
                 def_index: Some(Arc::new(RwLock::new(Default::default()))),
                 ..make_empty_ctx()
             };
@@ -535,6 +536,18 @@ fn test_dispatch_index_building_does_not_wait_for_locked_indexes() {
             }
         }
     }
+}
+
+#[test]
+fn test_dispatch_callers_without_definitions_while_content_building() {
+    let ctx = HandlerContext {
+        content_ready: Arc::new(AtomicBool::new(false)),
+        def_index: None,
+        ..make_empty_ctx()
+    };
+    let result = dispatch_tool(&ctx, "xray_callers", &json!({"method": ["Run"]}));
+    assert!(result.is_error);
+    assert!(result.content[0].text.contains("--definitions"), "{}", result.content[0].text);
 }
 
 #[test]
