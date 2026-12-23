@@ -1440,6 +1440,13 @@ fn finalize_response(
         if effective_max == 0 { limit } else { effective_max.min(limit) }
     }).unwrap_or(effective_max);
 
+    let grep_preview_source = if tool_name == "xray_grep" && effective_max > 0 {
+        result.content.first()
+            .filter(|content| content.text.contains("\"lineContent\":"))
+            .map(|content| content.text.clone())
+    } else {
+        None
+    };
     let result = if ctx.metrics {
         if tool_name == "xray_help" {
             utils::truncate_response_if_needed(result, effective_max)
@@ -1450,12 +1457,15 @@ fn finalize_response(
         utils::truncate_response_if_needed(result, effective_max)
     };
 
-    let result = utils::render_guidance_prefix_for_policy_with_budget(
+    let mut result = utils::render_guidance_prefix_for_policy_with_budget(
         result,
         tool_name,
         include_policy_reminder,
         effective_max,
     );
+    if let Some(source) = grep_preview_source {
+        utils::restore_grep_response_previews(&mut result, &source, effective_max);
+    }
     if transport_limit.is_some_and(|limit| result.content.iter().map(|content| content.text.len()).sum::<usize>() > limit) {
         body_delivery::budget_error()
     } else {

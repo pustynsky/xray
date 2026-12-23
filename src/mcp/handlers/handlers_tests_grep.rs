@@ -2042,6 +2042,104 @@ fn test_xray_grep_cursor_pages_stable_token_ranking_and_rejects_count_only() {
 }
 
 #[test]
+fn test_xray_grep_byte_fit_restores_matching_previews() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp_dir.path());
+    let oversized = format!("targettoken {}\n", "\u{754c}\"\\\t".repeat(4_000));
+    let short = "targettoken \u{754c}\"\\\t end";
+    let source = format!("{}{}{short}\n", "context\n".repeat(50), oversized.repeat(10));
+    std::fs::write(root.join("a.rs"), source).unwrap();
+    std::fs::write(root.join("b.rs"), oversized).unwrap();
+    for i in 0..40 {
+        std::fs::write(root.join(format!("c{i:02}.rs")), format!("{short}\n")).unwrap();
+    }
+
+    let content_index = crate::build_content_index(&crate::ContentIndexArgs {
+        dir: root.to_string_lossy().to_string(),
+        ext: "rs".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let budget = 16_384;
+    let ctx = HandlerContextBuilder::new()
+        .with_content_index(content_index)
+        .with_server_dir(root.to_string_lossy().to_string())
+        .with_index_base(root.join(".index"))
+        .with_max_response_bytes(budget)
+        .build();
+    let run = |args: Value| {
+        let result = dispatch_tool(&ctx, "xray_grep", &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let text = &result.content[0].text;
+        assert!(text.len() <= budget, "{} bytes", text.len());
+        serde_json::from_str::<Value>(text).unwrap()
+    };
+
+    let mut args = json!({
+        "terms": ["targettoken "], "phrase": true, "showLines": true, "maxResults": 42,
+    });
+    let output = run(args.clone());
+    assert_eq!(output["summary"]["responseTruncated"], true);
+    let files = output["files"].as_array().unwrap();
+    assert_eq!(files.len(), 42);
+    let ranked_names: Vec<_> = files.iter().map(|file| {
+        file["path"].as_str().unwrap().rsplit('/').next().unwrap()
+    }).collect();
+    assert_eq!(ranked_names[..3], ["a.rs", "b.rs", "c00.rs"]);
+    assert_eq!(files[0]["lineContent"], json!([{
+        "startLine": 61, "lines": [short], "matchIndices": [0],
+    }]), "the first file should retain its fitting match despite the oversized first line: {}, {}, {}",
+        files[0], output["resultStatus"], output["summary"]);
+    assert_eq!(files[0]["lineContentLinesOmitted"], 10);
+    assert!(files[0].get("lineContentOmitted").is_none());
+    assert!(files[1].get("lineContent").is_none());
+    assert_eq!(files[1]["lineContentOmitted"], true);
+    assert_eq!(files[2]["lineContent"][0]["lines"][0], short);
+    let status = &output["resultStatus"];
+    assert_eq!(status["status"], "partial");
+    assert_eq!(status["shown"], json!({"files": 42, "occurrences": 52}));
+    assert_eq!(status["total"], status["shown"]);
+    assert_eq!(status["omitted"], json!({"files": 0, "occurrences": 0}));
+    assert!(status["page"].get("continuationToken").is_none());
+
+    args["countOnly"] = json!(true);
+    assert_eq!(run(args.clone())["resultStatus"]["total"], status["total"]);
+
+    args.as_object_mut().unwrap().remove("countOnly");
+    args["maxResults"] = json!(2);
+    let first = run(args.clone());
+    let first_page = &first["resultStatus"]["page"];
+    assert_eq!(first_page["nextOffset"], first_page["returned"]);
+    assert_eq!(first["resultStatus"]["total"], status["total"]);
+    args["continuationToken"] = first_page["continuationToken"].clone();
+    let second = run(args.clone());
+    let returned = first_page["returned"].as_u64().unwrap() as usize;
+    assert_eq!(second["resultStatus"]["page"]["offset"], returned);
+    assert_eq!(second["files"][0]["path"], files[returned]["path"]);
+
+    args.as_object_mut().unwrap().remove("continuationToken");
+    args["maxResults"] = json!(42);
+    args["file"] = json!(["a.rs"]);
+    args["contextLines"] = json!(50);
+    let with_context = run(args.clone());
+    assert_eq!(with_context["files"][0]["lineContent"], files[0]["lineContent"]);
+    assert_eq!(with_context["files"][0]["lineContentLinesOmitted"], 60);
+    args.as_object_mut().unwrap().remove("contextLines");
+
+    args["file"] = json!(["b.rs"]);
+    let no_preview = run(args.clone());
+    assert_eq!(no_preview["files"][0]["lineContentOmitted"], true);
+    assert!(no_preview["files"][0].get("lineContent").is_none());
+    assert_eq!(no_preview["resultStatus"]["total"], json!({"files": 1, "occurrences": 1}));
+
+    args["file"] = json!(["c00.rs"]);
+    let ordinary = run(args);
+    assert_eq!(ordinary["resultStatus"]["status"], "complete");
+    assert_eq!(ordinary["files"][0]["lineContent"][0]["lines"][0], short);
+    assert!(ordinary["files"][0].get("lineContentOmitted").is_none());
+}
+
+#[test]
 fn test_xray_grep_byte_fit_preserves_line_content_before_reducing_page() {
     let temp_dir = tempfile::tempdir().unwrap();
     let root = crate::canonicalize_test_root(temp_dir.path());

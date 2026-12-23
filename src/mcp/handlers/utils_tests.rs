@@ -2496,6 +2496,46 @@ fn test_recoverable_page_oversized_first_item_returns_bounded_error() {
 }
 
 #[test]
+fn test_recoverable_grep_preview_uses_serialized_byte_boundary() {
+    let short = "target \u{754c}\"\\\t";
+    let input = json!({
+        "files": [{
+            "path": "target.rs",
+            "occurrences": 2,
+            "lines": [1, 2],
+            "lineContent": [{
+                "startLine": 1,
+                "lines": ["x".repeat(10_000), short],
+                "matchIndices": [0, 1],
+            }],
+        }],
+        "summary": {"totalFiles": 1, "totalOccurrences": 2},
+        "resultStatus": {"page": {"unit": "files", "offset": 0, "total": 1, "returned": 1}},
+    });
+
+    let run = |budget| {
+        let fitted = truncate_large_response(input.clone(), budget);
+        let mut result = ToolCallResult::success(format!("Guidance\n\n{}", json_to_string(&fitted)));
+        restore_grep_response_previews(&mut result, &json_to_string(&input), budget);
+        let text = &result.content[0].text;
+        assert!(text.len() <= budget);
+        (serde_json::from_str::<Value>(text.rsplit_once("\n\n").unwrap().1).unwrap(), text.len())
+    };
+    let (fitted, exact) = run(4_000);
+    assert_eq!(fitted["files"][0]["lineContent"][0]["lines"][0], short);
+    for budget in [exact - 1, exact, exact + 1] {
+        let (output, _) = run(budget);
+        let file = &output["files"][0];
+        if budget < exact {
+            assert_eq!(file["lineContentOmitted"], true);
+            assert!(file.get("lineContent").is_none());
+        } else {
+            assert_eq!(output, fitted);
+        }
+    }
+}
+
+#[test]
 fn test_recoverable_grep_page_strips_oversized_details_and_advances_cursor() {
     let first_path = "a".repeat(200);
     let second_path = "b".repeat(800);

@@ -243,7 +243,10 @@ Progressive truncation to fit the per-call response budget (default
 3. Remove file entries from the tail until under budget
 4. Remove `lines` arrays entirely from file entries
 5. Strip large body fields while preserving signatures and metadata
-6. Remove `lineContent` previews only if capped previews still exceed budget
+6. If capped previews cannot fit the first file, fit the page without previews.
+   For omitted or context-only previews, restore matching lines that fit,
+   highest-ranked files first. Mark remaining preview loss without changing
+   file or occurrence totals.
 7. **Generic fallback** — truncate any top-level array (e.g. `definitions`,
    `containingDefinitions`, `callTree`) so non-grep response shapes are also
    covered

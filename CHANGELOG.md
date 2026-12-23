@@ -32,6 +32,11 @@
   earlier edits across renames and copies recognized by Git, even when filters
   hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).
 
+- **Preserve matching `xray_grep` previews when responses are truncated.** An
+  oversized line no longer blanks every preview. The response keeps matching
+  lines that fit, reports preview loss, and preserves result totals and
+  pagination ([#604](https://github.com/pustynsky/xray/issues/604)).
+
 - **Remove unused Roo Code assets.** Removed repository rules, the old Roo
   transcript analyzer, and the manual setup example. The installer's
   `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
