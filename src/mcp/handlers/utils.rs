@@ -852,6 +852,15 @@ pub(crate) fn intersect_trigram_postings(
     Some(candidates)
 }
 
+/// Check additions even if a trigram is absent from the base.
+pub(crate) fn find_matching_tokens_for_term<'a>(term: &str, trigram_idx: &'a crate::TrigramIndex) -> Vec<&'a str> {
+    if term.chars().count() < 3 {
+        return trigram_idx.matching_tokens(term, 0..trigram_idx.tokens.len() as u32);
+    }
+    let candidates = intersect_trigram_postings(term, trigram_idx).unwrap_or_default();
+    trigram_idx.matching_tokens(term, candidates)
+}
+
 // ─── Line content helpers ───────────────────────────────────────────
 
 /// Build compact grouped lineContent for xray_grep from raw file content.

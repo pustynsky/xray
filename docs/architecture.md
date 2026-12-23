@@ -240,6 +240,7 @@ pub struct TrigramIndex {
     pub tokens: Vec<String>,
     /// Trigram → sorted vec of token indices (into `tokens` vec).
     pub trigram_map: HashMap<String, Vec<u32>>,
+    pub delta: TrigramDelta, // in memory only
 }
 ```
 
@@ -303,10 +304,17 @@ Build time is ~200ms for 754K tokens. Negligible next to the main index build (~
 
 That's ~23% overhead on top of the 242 MB content index.
 
-#### Watcher integration (background rebuild)
+#### Watcher integration (incremental updates and background rebuild)
 
-Applied watcher batches, startup reconciliation, periodic rescans and `xray_edit`
-invalidate the trigram under the content write lock. They share one pending
+Watcher batches, startup reconciliation, periodic rescans and `xray_edit` check
+only touched keys after all removals and insertions under the content write lock.
+Moving a token or changing its occurrence count leaves a ready index ready.
+The sorted base keeps stable IDs. Queries skip removed IDs and check additions
+before scoring, even when a query trigram is missing from the base.
+
+More than 1,024 accumulated additions and removals or more than 64 KiB of added
+text triggers a full rebuild. An inconsistent or already dirty index also uses
+the rebuild path. These updates share one pending
 request: run 1 s after the later of the last content update and the latest
 matching filesystem notification, or 30 s from the first pending update,
 whichever comes first. This bounds scheduling delay, not build time. `xray_info` reports
@@ -646,7 +654,7 @@ A single consolidated reference for all indexing scenarios. For detailed interna
 
 | Trigger | What Happens | Indexes Affected | Time |
 |---------|-------------|-----------------|------|
-| Substring search after file watcher update | Coalesced background rebuild; on-demand fallback before readiness. | TrigramIndex (part of ContentIndex) | No rebuild in a query after successful publication. |
+| Substring search after file watcher update | Apply small deltas immediately; coalesce larger rebuilds with on-demand fallback. | TrigramIndex (part of ContentIndex) | No rebuild in a query after successful publication. |
 | `xray fast` with stale FileIndex | Auto-rebuild if `--auto-reindex true` (default) | FileIndex | ~2–4s |
 | `xray grep` with stale ContentIndex | Auto-rebuild if `--auto-reindex true` (default) | ContentIndex | ~7–16s |
 

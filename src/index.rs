@@ -2543,7 +2543,7 @@ pub fn build_trigram_index_from_tokens(mut tokens: Vec<String>, max_threads: usi
         for list in trigram_map.values_mut() {
             list.dedup();
         }
-        return TrigramIndex { tokens, trigram_map };
+        return TrigramIndex { tokens, trigram_map, ..Default::default() };
     }
 
     // Parallel: split tokens into chunks, build local trigram maps, merge.
@@ -2585,7 +2585,7 @@ pub fn build_trigram_index_from_tokens(mut tokens: Vec<String>, max_threads: usi
         list.dedup();
     }
 
-    TrigramIndex { tokens, trigram_map }
+    TrigramIndex { tokens, trigram_map, ..Default::default() }
 }
 
 #[cfg(test)]

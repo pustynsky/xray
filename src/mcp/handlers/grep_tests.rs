@@ -680,6 +680,24 @@ fn test_score_normal_token_search_no_match() {
 // ─── find_matching_tokens_for_term tests ────────────────────────
 
 #[test]
+fn test_find_matching_tokens_merges_sparse_delta_in_order() {
+    let mut idx = crate::TrigramIndex {
+        tokens: ["aabc1", "abaz", "abc3", "abc5", "abc7"].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    idx.trigram_map.insert("abc".to_string(), vec![0, 2, 3, 4]);
+    for token in ["abc3", "abaz"] {
+        idx.update_membership(token, false);
+    }
+    for token in ["aabc0", "abc2", "abc4", "abc6", "abc8", "other"] {
+        idx.update_membership(token, true);
+    }
+    let expected = ["aabc0", "aabc1", "abc2", "abc4", "abc5", "abc6", "abc7", "abc8"];
+    assert_eq!(find_matching_tokens_for_term("abc", &idx), expected);
+    assert_eq!(find_matching_tokens_for_term("ab", &idx), expected);
+}
+
+#[test]
 fn test_find_matching_tokens_short_term() {
     use crate::TrigramIndex;
     let mut trigram_idx = TrigramIndex::default();
@@ -697,7 +715,7 @@ fn test_find_matching_tokens_unicode_short_term() {
 
     let results = find_matching_tokens_for_term("中", &trigram_idx);
 
-    assert_eq!(results, vec![0, 1]);
+    assert_eq!(results, vec!["中", "中文"]);
 }
 
 #[test]

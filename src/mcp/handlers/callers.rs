@@ -19,7 +19,7 @@ use crate::definitions::{
 use super::HandlerContext;
 use super::csharp_receiver_types::{CSharpExtensionFit, CSharpInheritance, CSharpReceiverTypes};
 use super::advisory_hints::{interface_vias_caveat, interfaces_declaring_method, low_count_caveat};
-use super::utils::{self, add_collection_accounting, build_result_status, count_tree_nodes, inject_body_into_obj, inject_branch_warning, inject_index_degraded, intersect_trigram_postings, json_to_string, name_similarity, read_enum_string_with_default, read_string};
+use super::utils::{self, add_collection_accounting, build_result_status, count_tree_nodes, inject_body_into_obj, inject_branch_warning, inject_index_degraded, find_matching_tokens_for_term, json_to_string, name_similarity, read_enum_string_with_default, read_string};
 
 /// Closed enum of accepted `direction` values for `xray_callers`.
 ///
@@ -3340,22 +3340,10 @@ fn collect_substring_file_ids(
     file_ids: &mut HashSet<u32>,
 ) {
     let trigram_idx = &content_index.trigram;
-    if trigram_idx.tokens.is_empty() {
-        return; // trigram index not built yet
-    }
-
-    let Some(candidate_indices) = intersect_trigram_postings(term, trigram_idx) else {
-        return;
-    };
-
-    // Verify candidates actually contain the term, then collect their file_ids
-    for &ti in &candidate_indices {
-        if let Some(tok) = trigram_idx.tokens.get(ti as usize) {
-            // Only match tokens strictly LONGER than the term (substring, not exact)
-            if tok.len() > term.len() && tok.contains(term)
-                && let Some(postings) = content_index.index.get(tok) {
-                    file_ids.extend(postings.iter().map(|p| p.file_id));
-                }
+    if term.chars().count() < 3 { return; }
+    for tok in find_matching_tokens_for_term(term, trigram_idx) {
+        if tok.len() > term.len() && let Some(postings) = content_index.index.get(tok) {
+            file_ids.extend(postings.iter().map(|p| p.file_id));
         }
     }
 }
