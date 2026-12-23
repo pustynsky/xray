@@ -99,6 +99,49 @@ impl Drop for Fixture {
     }
 }
 
+fn grep_all_fixture() -> Fixture {
+    Fixture::new(&[
+        ("http_only.txt", &["httpclient", "httphandler"]),
+        ("both.txt", &["httpclient", "ilogger"]),
+    ])
+}
+
+#[test]
+fn grep_all_requires_each_substring() {
+    let fixture = grep_all_fixture();
+    fixture.assert_paths("http,logger", &["--all"], &["both.txt"]);
+    fixture.assert_paths("logger,http", &["--all"], &["both.txt"]);
+    fixture.assert_paths("http,missing", &["--all"], &[]);
+}
+
+#[test]
+fn grep_all_requires_each_regex() {
+    let fixture = grep_all_fixture();
+    fixture.assert_paths("http.*,ilogger", &["--all", "--regex"], &["both.txt"]);
+    fixture.assert_paths("missing,http.*", &["--all", "--regex"], &[]);
+}
+
+#[test]
+fn grep_all_preserves_overlap_or_and_exact() {
+    let fixture = grep_all_fixture();
+    let both = &["both.txt", "http_only.txt"];
+    fixture.assert_paths("^httpclient$,.*client$", &["--all", "--regex"], both);
+    fixture.assert_paths("http,logger", &[], both);
+    fixture.assert_paths("http.*,ilogger", &["--regex"], both);
+    fixture.assert_paths("httpclient,ilogger", &["--all", "--exact"], &["both.txt"]);
+}
+
+#[test]
+fn grep_all_reports_original_conditions() {
+    let fixture = grep_all_fixture();
+    let output = fixture.grep("http.*,.*client", &["--all", "--regex"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.matches("2/2 terms").count(), 2, "{stdout}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("matching 2 terms"), "{stderr}");
+}
+
 #[test]
 fn regex_queue_470_cli_source_and_controls() {
     let fixture = Fixture::new(&[("letters.txt", &["httpclient"]), ("digits.txt", &["12345"])]);

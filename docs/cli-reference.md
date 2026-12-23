@@ -160,9 +160,12 @@ xray grep "HttpClient" -d C:\Projects -e cs
 
 - Separate terms with commas: `"term1,term2,term3"`
 - **OR mode** (default): file matches if it contains **any** of the terms
-- **AND mode** (`--all`): file matches only if it contains **all** terms
+- **AND mode** (`--all`): each file must match every comma-separated term or regex pattern.
+  For example, `xray grep "http,logger" --all` matches `HttpClient ILogger` but not
+  `HttpClient HttpHandler`. One token can satisfy multiple conditions: `HttpClient`
+  matches both patterns in `xray grep "http.*,.*client" --regex --all`.
 - TF-IDF scores are summed across matching terms — files matching more terms rank higher
-- Output shows `X/N terms` indicating how many of the search terms were found in each file
+- `X/N terms` counts the original conditions with `--all` and expanded tokens in OR mode.
 
 ### Substring search (default in both CLI and MCP)
 
