@@ -934,6 +934,9 @@ pub struct ContentIndex {
     /// Process-local identity for a dirty token snapshot. Never persisted.
     #[serde(skip)]
     pub trigram_generation: u64,
+    /// Runtime revision advanced under the content lock on edits and replacement.
+    #[serde(skip)]
+    pub publication_generation: u64,
     /// Path → file_id lookup (populated with --watch)
     #[serde(default)]
     pub path_to_id: Option<HashMap<PathBuf, u32>>,
@@ -994,6 +997,7 @@ impl Clone for ContentIndex {
             trigram: self.trigram.clone(),
             trigram_dirty: self.trigram_dirty,
             trigram_generation: Self::next_trigram_generation(),
+            publication_generation: 0,
             path_to_id: self.path_to_id.clone(),
             read_errors: self.read_errors,
             lossy_file_count: self.lossy_file_count,
@@ -1123,6 +1127,7 @@ impl ContentIndex {
             trigram: head.trigram,
             trigram_dirty: head.trigram_dirty,
             trigram_generation: Self::next_trigram_generation(),
+            publication_generation: 0,
             path_to_id: head.path_to_id,
             read_errors: head.read_errors,
             lossy_file_count: head.lossy_file_count,
@@ -1282,6 +1287,7 @@ impl Default for ContentIndex {
             trigram: TrigramIndex::default(),
             trigram_dirty: false,
             trigram_generation: Self::next_trigram_generation(),
+            publication_generation: 0,
             path_to_id: None,
             read_errors: 0,
             lossy_file_count: 0,

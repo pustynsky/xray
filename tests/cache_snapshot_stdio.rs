@@ -89,12 +89,17 @@ struct Server {
 }
 
 impl Server {
-    fn start(root: &Path) -> Self {
+    fn start(root: &Path, watch: bool) -> Self {
         let stderr = fs::File::create(root.join("stderr.log")).unwrap();
-        let mut child = command().args(["serve", "--standalone", "--dir"]).arg(root)
+        let mut server_command = command();
+        server_command.args(["serve", "--standalone", "--dir"]).arg(root)
             .args(["--ext", "rs", "--definitions", "--debug-log"])
             .env("XRAY_GUIDANCE_PREFIX", "0").current_dir(root)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).spawn().unwrap();
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
+        if watch {
+            server_command.args(["--watch", "--no-periodic-rescan"]);
+        }
+        let mut child = server_command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
         let (sender, replies) = mpsc::channel();
@@ -180,7 +185,7 @@ fn cache_467_public_cli_and_restarted_mcp_reuse_sharded_caches() {
         assert!(text.contains(expected), "{text}");
         assert!(!text.contains(excluded), "{text}");
     }
-    let mut server = Server::start(&fixture.root);
+    let mut server = Server::start(&fixture.root, false);
     server.wait_ready();
     for (token, expected) in [("cache467alpha", "alpha.rs"), ("cache467beta", "beta.rs")] {
         let grep = server.call("xray_grep", json!({"terms": [token], "substring": false}));
@@ -193,6 +198,7 @@ fn cache_467_public_cli_and_restarted_mcp_reuse_sharded_caches() {
         assert_eq!(entries[0]["name"], token);
         assert!(entries[0]["file"].as_str().unwrap().ends_with(expected), "{defs}");
     }
+
     let empty = server.call("xray_grep", json!({"terms": ["cache467absent"], "substring": false}));
     assert!(empty["files"].as_array().unwrap().is_empty(), "{empty}");
     let empty = server.call("xray_definitions", json!({"name": ["cache467absent"], "exactNameOnly": true}));
@@ -207,4 +213,44 @@ fn cache_467_public_cli_and_restarted_mcp_reuse_sharded_caches() {
         assert!(!log.lines().any(|line| line.contains("| indexSave |")
             && line.contains(&format!("indexLabel={label}"))), "unexpected rebuild: {log}");
     }
+}
+
+#[test]
+fn cli_built_caches_reconcile_in_watched_serve_and_survive_restart() {
+    let fixture = Fixture::new();
+    let content = fs::read(&fixture.content).unwrap();
+    let definitions = fs::read(&fixture.definitions).unwrap();
+    let path = fixture.root.join("beta.rs");
+    fs::write(&path, "pub fn freshnesscaller() { crate::cache467alpha(); }\n").unwrap();
+    fs::OpenOptions::new().write(true).open(&path).unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3)).unwrap();
+
+    let assert_public = |server: &mut Server| {
+        for (name, count) in [("freshnesscaller", 1), ("cache467beta", 0)] {
+            let grep = server.call("xray_grep", json!({
+                "terms": [name], "substring": false, "countOnly": true,
+            }));
+            assert_eq!(grep["summary"]["totalOccurrences"], count, "{grep}");
+            let definitions = server.call("xray_definitions", json!({"name": [name], "exactNameOnly": true}));
+            assert_eq!(definitions["definitions"].as_array().unwrap().len(), count, "{definitions}");
+        }
+        let callers = server.call("xray_callers", json!({"method": ["cache467alpha"], "depth": 1}));
+        let tree = callers["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{callers}");
+        assert_eq!(tree[0]["method"], "freshnesscaller", "{callers}");
+    };
+
+    let mut watched = Server::start(&fixture.root, true);
+    watched.wait_ready();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while fs::read(&fixture.content).unwrap() == content || fs::read(&fixture.definitions).unwrap() == definitions {
+        assert!(Instant::now() < deadline, "startup did not checkpoint both CLI-built caches");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_public(&mut watched);
+    drop(watched);
+
+    let mut restarted = Server::start(&fixture.root, false);
+    restarted.wait_ready();
+    assert_public(&mut restarted);
 }

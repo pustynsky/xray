@@ -127,6 +127,11 @@
   New fields `totalCandidates` and `candidatesTruncated` show whether the list is
   complete.
 
+- **Preserve concurrent edits during full index rebuilds.** A watched server can
+  reconcile edits made after the builder read a file. A superseded content
+  rebuild cannot overwrite a newer index or its cache
+  ([#550](https://github.com/pustynsky/xray/issues/550)).
+
 - **Avoid full substring-index rebuilds after small saves.** Watcher updates and
   `xray_edit` keep the index ready when only occurrences change. Small vocabulary
   changes are searchable immediately, including by `lineRegex`. Substring searches

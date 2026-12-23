@@ -1009,8 +1009,9 @@ fn workspace_profiles_three_workspaces_five_sessions_each() {
 #[test]
 fn shared_backend_edit_and_reindex_are_visible_to_every_client() {
     let workspace = Workspace::new("before_shared_edit");
-    let mut a = Client::start(workspace.path());
-    let mut b = Client::start(workspace.path());
+    // Isolate synchronous publication from a queued watcher batch for the edit.
+    let mut a = Client::start_command(command_with_watch(workspace.path(), "rs", false));
+    let mut b = Client::start_command(command_with_watch(workspace.path(), "rs", false));
     a.wait_for_marker("before_shared_edit");
     let edit = a.call("xray_edit", json!({"path": "sample.rs", "edits": [{"search": "before_shared_edit", "replace": "after_shared_edit"}]}));
     assert_ne!(edit["isError"], true, "{edit}");
