@@ -2366,6 +2366,56 @@ fn csharp_extension_source(methods: &[&str], types: &str, parameters: &str, call
 }
 
 #[test]
+fn test_csharp_extension_parameter_trivia_in_class_filtered_callers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Binding.cs", r#"
+static class Ext {
+    public static void Attributed([System.Diagnostics.CodeAnalysis.NotNull] this string value) {}
+    public static void Multiline(
+        this string value) {}
+    public static void Plain(this string value) {}
+    public static void StaticOnly(Receiver value) {}
+}
+class Receiver {
+    public void StaticOnly() {}
+}
+class Binder {
+    public void Caller(string text, Receiver receiver) {
+        text.Attributed();
+        text.Multiline();
+        text.Plain();
+        receiver.StaticOnly();
+    }
+    public void StaticCaller(Receiver receiver) => Ext.StaticOnly(receiver);
+}
+"#);
+    let call_tree = |method, class, direction| {
+        let result = dispatch_tool(&context, "xray_callers",
+            &json!({ "method": [method], "class": class, "direction": direction, "depth": 1 }));
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        output["callTree"].as_array().unwrap().clone()
+    };
+    let down = call_tree("Caller", "Binder", "down");
+    for method in ["Attributed", "Multiline", "Plain"] {
+        assert!(down.iter().any(|node| node["method"] == method
+            && node["class"] == "Ext" && node["nodeKind"] == "callee"), "{method}: {down:?}");
+    }
+    let static_only = call_tree("StaticOnly", "Ext", "up");
+    assert_eq!(static_only.len(), 1, "{static_only:?}");
+    assert_eq!(static_only[0]["method"], "StaticCaller", "{static_only:?}");
+    let mut missing = Vec::new();
+    for method in ["Plain", "Attributed", "Multiline"] {
+        let up = call_tree(method, "Ext", "up");
+        if up.len() != 1 || up[0]["method"] != "Caller" || up[0]["class"] != "Binder" {
+            missing.push(format!("{method}: {up:?}"));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+#[test]
 fn test_csharp_extension_call_on_value_resolves_to_extension_method() {
     let types = "interface IItem {} class Base {} class Mid : Base {} class Item : Mid, IItem {} class Bag<T> {} class Items : List<Item> {}";
     let cases = [

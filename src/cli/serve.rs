@@ -2806,6 +2806,85 @@ mod serve_respect_git_exclude_tests {
         assert!(index.definitions.iter().any(|d| d.name == "dot_startup_marker"));
     }
 
+    #[test]
+    #[cfg(feature = "lang-csharp")]
+    fn serve_recovers_v18_csharp_extension_map() {
+        use serde_json::{Value, json};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let root = crate::canonicalize_test_root(&source).to_string_lossy().into_owned();
+        let path = source.join("Extensions.cs");
+        std::fs::write(&path, r#"
+static class Ext {
+    public static void Target(
+        [System.Diagnostics.CodeAnalysis.NotNull] this string value) {}
+}
+class Binder {
+    public void Caller(string text) => text.Target();
+}
+"#).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let base = fixture.path().join("indexes");
+        let extensions = vec!["cs".to_string()];
+        let mut stale = definitions::build_definition_index(&definitions::DefIndexArgs {
+            dir: root.clone(), ext: "cs".to_string(), threads: 1, respect_git_exclude: false,
+        });
+        stale.format_version = 18;
+        stale.extension_methods.clear();
+        definitions::save_definition_index(&stale, &base).unwrap();
+        let error = definitions::load_definition_index(&root, "cs", &base).unwrap_err();
+        assert!(error.to_string().contains("format version mismatch"), "{error}");
+        assert!(definitions::find_definition_index_for_dir(&root, &base, &extensions).is_none());
+
+        let workspace = Arc::new(RwLock::new(mcp::handlers::WorkspaceBinding::pinned(root.clone())));
+        let content = Arc::new(RwLock::new(crate::build_content_index(&ContentIndexArgs {
+            dir: root.clone(), ext: "cs".to_string(), threads: 1, ..Default::default()
+        }).unwrap()));
+        let assert_caller = |index| {
+            let ctx = mcp::handlers::HandlerContext {
+                index: Arc::clone(&content),
+                def_index: Some(index),
+                workspace: Arc::clone(&workspace),
+                server_ext: "cs".into(),
+                ..Default::default()
+            };
+            let result = mcp::handlers::dispatch_tool(&ctx, "xray_callers",
+                &json!({ "method": ["Target"], "class": "Ext", "direction": "up", "depth": 1 }));
+            assert!(!result.is_error, "{}", result.content[0].text);
+            let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+            let tree = output["callTree"].as_array().unwrap();
+            assert_eq!(tree.len(), 1, "{output}");
+            assert_eq!(tree[0]["method"], "Caller", "{output}");
+            assert_eq!(tree[0]["class"], "Binder", "{output}");
+        };
+        let start = || {
+            let ready = Arc::new(AtomicBool::new(false));
+            let terminal = Arc::new(AtomicBool::new(false));
+            let building = Arc::new(AtomicBool::new(false));
+            let (index, _, _, _) = load_or_build_definition_index(
+                &root, &extensions, &base, "cs", false, true,
+                &ready, &terminal, &building, false, 1, &workspace,
+            );
+            (index.unwrap(), ready, terminal, building)
+        };
+        let (rebuilt, ready, terminal, building) = start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(terminal.load(Ordering::Acquire) && !building.load(Ordering::Acquire)) {
+            assert!(Instant::now() < deadline, "C# definition cache rebuild did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.load(Ordering::Acquire), "C# definition cache rebuild failed");
+        assert_caller(rebuilt);
+
+        let (reloaded, ready, terminal, building) = start();
+        assert!(ready.load(Ordering::Acquire) && terminal.load(Ordering::Acquire));
+        assert!(!building.load(Ordering::Acquire), "reload should use the rebuilt cache");
+        assert_caller(reloaded);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    }
+
     #[cfg(all(test, feature = "lang-rust"))]
     fn parser_reuse_automatic_v12_recovery(panics: usize) {
         let fixture = tempfile::tempdir().unwrap();

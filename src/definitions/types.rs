@@ -269,7 +269,8 @@ pub struct CallSite {
 /// marks receivers like `app.Log`, and stores the C# base type `Base(value)` as `Base`.
 /// Version 17 no longer counts comments between C# call arguments as arguments.
 /// Version 18 ignores comments in C# method type parameter and type argument lists.
-pub const DEFINITION_INDEX_VERSION: u32 = 18;
+/// Version 19 uses parsed C# receiver modifiers to build the extension method map.
+pub const DEFINITION_INDEX_VERSION: u32 = 19;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
