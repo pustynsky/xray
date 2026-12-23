@@ -93,6 +93,14 @@ pub(crate) fn included_paths_by_index_rules(
     builder.filter_entry(move |entry| {
         ancestor_keys.contains(&crate::path_identity_key(entry.path()))
     });
+    configure_watcher_walk(&mut builder, respect_git_exclude, include_hidden);
+    builder.build().filter_map(Result::ok)
+        .map(|entry| crate::path_identity_key(entry.path()))
+        .filter(|path| target_keys.contains(path))
+        .collect()
+}
+
+fn configure_watcher_walk(builder: &mut WalkBuilder, respect_git_exclude: bool, include_hidden: bool) {
     builder.follow_links(true);
     builder.hidden(!include_hidden);
     builder.parents(true);
@@ -100,11 +108,6 @@ pub(crate) fn included_paths_by_index_rules(
     builder.git_ignore(true);
     builder.git_global(true);
     builder.git_exclude(respect_git_exclude);
-
-    builder.build().filter_map(Result::ok)
-        .map(|entry| crate::path_identity_key(entry.path()))
-        .filter(|path| target_keys.contains(path))
-        .collect()
 }
 
 
@@ -254,14 +257,63 @@ fn observe_trigram_event(
 }
 
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryRoot {
+    Descendants,
+    Inclusive,
+}
+
+type DirectoryScopes = HashMap<PathBuf, DirectoryRoot>;
+
+fn add_directory_scope(scopes: &mut DirectoryScopes, path: PathBuf, root: DirectoryRoot) {
+    if root == DirectoryRoot::Inclusive {
+        scopes.insert(path, root);
+    } else {
+        scopes.entry(path).or_insert(root);
+    }
+}
+
+struct DirectoryRetry {
+    due: Instant,
+    delay: Duration,
+    paths: DirectoryScopes,
+}
+
 #[derive(Default)]
 struct WatcherBatch {
     dirty: HashSet<PathBuf>,
     removed: HashSet<PathBuf>,
+    directories: DirectoryScopes,
+    directory_retry: Option<DirectoryRetry>,
     started: Option<Instant>,
 }
 
 impl WatcherBatch {
+    fn is_empty(&self) -> bool {
+        self.directory_retry.is_none() && !self.has_ready_work(Instant::now())
+    }
+
+    fn has_ready_work(&self, now: Instant) -> bool {
+        !self.dirty.is_empty() || !self.removed.is_empty() || !self.directories.is_empty()
+            || self.directory_retry_due(now)
+    }
+
+    fn directory_retry_due(&self, now: Instant) -> bool {
+        self.directory_retry.as_ref().is_some_and(|retry| now >= retry.due)
+    }
+
+    fn promote_directory_retry(&mut self) -> Duration {
+        if self.directory_retry_due(Instant::now())
+            && let Some(retry) = self.directory_retry.take()
+        {
+            for (path, root) in retry.paths {
+                add_directory_scope(&mut self.directories, path, root);
+            }
+            return (retry.delay * 2).min(Duration::from_secs(30));
+        }
+        Duration::from_secs(1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn receive(
         &mut self,
@@ -293,17 +345,36 @@ impl WatcherBatch {
             file_index_dirty.store(true, Ordering::Relaxed);
         }
 
+        use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+        let may_name_folder = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))
+            | EventKind::Create(CreateKind::Any | CreateKind::Other));
+        let is_folder_event = matches!(event.kind,
+            EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder))
+            || matches!(event.kind, EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                && event.paths.len() == 2
+                && event.paths.iter().any(|path| path.is_dir());
         let mut dirty = HashSet::new();
         let mut removed = HashSet::new();
-        let queued = classify_event_paths(
+        let mut queued = classify_event_paths(
             &event.kind, &event.paths,
-            |path| !is_inside_git_dir(path)
+            |path| !is_folder_event && !is_inside_git_dir(path) && !(may_name_folder && path.is_dir())
                 && (matches_extensions(path, content_extensions)
                     || def_index.is_some()
                         && (matches_extensions(path, definition_extensions)
                             || is_angular_template_path(path))),
             &mut dirty, &mut removed,
         );
+        let root = crate::path_identity_key(Path::new(dir));
+        for path in &event.paths {
+            if is_inside_git_dir(path) || !can_change_directory(&event.kind, path) {
+                continue;
+            }
+            let key = crate::path_identity_key(path);
+            if key != root && key.starts_with(&root) {
+                add_directory_scope(&mut self.directories, key, DirectoryRoot::Descendants);
+                queued = true;
+            }
+        }
         let relevant_dirty: Vec<_> = dirty.iter().filter(|path| {
             is_definition_update_candidate(path, definition_extensions, def_index)
         }).cloned().collect();
@@ -320,6 +391,10 @@ impl WatcherBatch {
             self.removed.insert(path);
         }
         let now = now();
+        if self.directory_retry_due(now) {
+            self.started = None;
+            return Some(flush(self));
+        }
         if queued && self.started.is_none() {
             self.started = Some(now);
         }
@@ -328,6 +403,18 @@ impl WatcherBatch {
         }
         self.started = None;
         Some(flush(self))
+    }
+}
+
+fn can_change_directory(kind: &EventKind, path: &Path) -> bool {
+    use notify::event::{CreateKind, ModifyKind, RemoveKind};
+    match kind {
+        // Rename and untyped notifications can name directories that no longer exist.
+        EventKind::Create(CreateKind::Folder)
+        | EventKind::Modify(ModifyKind::Name(_))
+        | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other) => true,
+        EventKind::Create(CreateKind::Any | CreateKind::Other) => !path.is_file(),
+        _ => false,
     }
 }
 
@@ -478,11 +565,10 @@ pub fn start_watcher(
 
         let mut batch = WatcherBatch::default();
         let flush_batch = |batch: &mut WatcherBatch| {
-            let outcome = process_watcher_batch_with_scope(
+            let outcome = flush_watcher_batch(
                 &index,
                 &def_index,
-                &mut batch.dirty,
-                &mut batch.removed,
+                batch,
                 &dir_str,
                 &content_extensions,
                 &definition_extensions,
@@ -493,7 +579,7 @@ pub fn start_watcher(
             if outcome.index_changed {
                 index_epoch.fetch_add(1, Ordering::AcqRel);
             }
-            outcome.healthy
+            outcome
         };
         let mut last_autosave = std::time::Instant::now();
         // MCP-WCH-007 (PR-B, Hole #2): tracks whether `process_batch` has
@@ -535,17 +621,16 @@ pub fn start_watcher(
                     if let Some(healthy) = batch.receive(
                         &event, &stats, &file_index_dirty, &def_index, &dir_str,
                         &content_extensions, &definition_extensions, respect_git_exclude,
-                        &scope, Instant::now, flush_batch,
+                        &scope, Instant::now, |batch| {
+                            let outcome = flush_batch(batch);
+                            have_unsaved |= outcome.index_changed;
+                            outcome.healthy
+                        },
                     ) {
                             if !healthy {
                                 error!("RwLock poisoned, watcher thread exiting");
                                 break;
                             }
-                            // process_batch reaches here only on success with
-                            // a now-drained non-empty input — by definition
-                            // the in-RAM index has changes that haven't hit
-                            // disk yet. (MCP-WCH-007, PR-B)
-                            have_unsaved = true;
                             // MCP-WCH-004 + MCP-WCH-007: also check autosave
                             // after a forced flush. Under sustained event
                             // load the `Timeout` branch (where autosave
@@ -579,9 +664,8 @@ pub fn start_watcher(
                         // MCP-WCH-005: drain through the scoped path. A
                         // superseded worker must not touch replacement indexes;
                         // the new worker reconciles changes from disk.
-                        if !batch.dirty.is_empty() || !batch.removed.is_empty() {
-                            let _ = flush_batch(&mut batch);
-                            have_unsaved = true;
+                        if !batch.is_empty() {
+                            have_unsaved |= flush_batch(&mut batch).index_changed;
                         }
                         // MCP-WCH-007: thread is about to exit — there is no
                         // "next quiet-interval tick". Persist any unsaved work
@@ -593,7 +677,7 @@ pub fn start_watcher(
                         break;
                     }
                     // Debounce window expired — process batch
-                    if batch.dirty.is_empty() && batch.removed.is_empty() {
+                    if !batch.has_ready_work(Instant::now()) {
                         // Check periodic autosave (idle-tick path: quiet
                         // interval flushes the tail of a recent burst,
                         // max interval is the unconditional ceiling).
@@ -605,13 +689,12 @@ pub fn start_watcher(
                         }
                         continue;
                     }
-                    if !flush_batch(&mut batch) {
+                    let outcome = flush_batch(&mut batch);
+                    if !outcome.healthy {
                         error!("RwLock poisoned, watcher thread exiting to avoid infinite error loop");
                         break;
                     }
-                    // Successful flush of a non-empty batch — see the
-                    // matching note on the force-flush path. (MCP-WCH-007)
-                    have_unsaved = true;
+                    have_unsaved |= outcome.index_changed;
                     batch.started = None;
                     // MCP-WCH-004 + MCP-WCH-007: opportunistic autosave on
                     // every successful batch flush, not only when the
@@ -631,9 +714,8 @@ pub fn start_watcher(
                     // don't drop incremental updates that the FS already
                     // reported. `process_batch` is best-effort; if the lock
                     // is poisoned we simply give up (same as the live loop).
-                    if !batch.dirty.is_empty() || !batch.removed.is_empty() {
-                        let _ = flush_batch(&mut batch);
-                        have_unsaved = true;
+                    if !batch.is_empty() {
+                        have_unsaved |= flush_batch(&mut batch).index_changed;
                     }
                     // MCP-WCH-007: thread is about to exit — see matching
                     // note on the generation-change path. Persist any
@@ -690,10 +772,234 @@ pub(crate) struct ReindexStats {
 /// Result of a single `update_content_index` call with lock-wait timing.
 struct ContentUpdateResult {
     ok: bool,
+    publication_conflict: bool,
     lock_wait_ms: f64,
     update_ms: f64,
     applied_dirty: usize,
     applied_changes: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_watcher_batch(
+    index: &Arc<RwLock<ContentIndex>>,
+    def_index: &Option<Arc<RwLock<DefinitionIndex>>>,
+    batch: &mut WatcherBatch,
+    dir: &str,
+    content_extensions: &[String],
+    definition_extensions: &[String],
+    respect_git_exclude: bool,
+    trigram_build_gate: &Arc<crate::mcp::handlers::utils::TrigramRebuildGate>,
+    scope: &code_xray::IndexMutationScope,
+) -> BatchProcessResult {
+    let retry_delay = batch.promote_directory_retry();
+    let mut outcome = process_watcher_batch_with_scope(
+        index, def_index, &mut batch.dirty, &mut batch.removed, dir, content_extensions,
+        definition_extensions, respect_git_exclude, trigram_build_gate, scope,
+    );
+    if outcome.healthy && !batch.directories.is_empty() {
+        let (healthy, changed) = reconcile_watcher_directories(
+            index, def_index, batch, dir, content_extensions,
+            definition_extensions, respect_git_exclude, trigram_build_gate, scope, retry_delay,
+        );
+        outcome.healthy = healthy;
+        outcome.index_changed |= changed;
+    }
+    outcome
+}
+
+fn in_directory_scope(path: &Path, directories: &DirectoryScopes) -> bool {
+    directories.get(path) == Some(&DirectoryRoot::Inclusive)
+        || path.ancestors().skip(1).any(|parent| directories.contains_key(parent))
+}
+
+fn add_walk_retries(
+    retry: &mut DirectoryScopes,
+    directories: &DirectoryScopes,
+    gaps: &definitions::DefinitionWalkGaps,
+) {
+    for gap in gaps.paths() {
+        for (dir, root) in directories {
+            if gap.starts_with(dir) {
+                add_directory_scope(retry, gap.to_path_buf(), DirectoryRoot::Inclusive);
+            } else if dir.starts_with(gap) {
+                add_directory_scope(retry, dir.clone(), *root);
+            }
+        }
+    }
+}
+
+fn walk_changed_directories(
+    dir: &str,
+    directories: &DirectoryScopes,
+    respect_git_exclude: bool,
+    include_hidden: bool,
+) -> (HashMap<PathBuf, PathBuf>, definitions::DefinitionWalkGaps) {
+    let ancestors: HashSet<PathBuf> = directories.keys()
+        .flat_map(|path| path.ancestors().map(Path::to_path_buf))
+        .collect();
+    let directories = directories.clone();
+    let descendants = directories.clone();
+    let mut builder = WalkBuilder::new(dir);
+    configure_watcher_walk(&mut builder, respect_git_exclude, include_hidden);
+    builder.filter_entry(move |entry| {
+        let path = crate::path_identity_key(entry.path());
+        !is_inside_git_dir(&path) && (ancestors.contains(&path) || in_directory_scope(&path, &directories))
+    });
+    let mut found = HashMap::new();
+    let mut gaps = definitions::DefinitionWalkGaps::default();
+    for item in builder.build() {
+        match item {
+            Ok(entry) => {
+                if let Some(error) = entry.error() {
+                    debug!(%error, "Watcher directory walk using valid ignore rules");
+                }
+                if entry.file_type().is_some_and(|kind| kind.is_file()) {
+                    let path = crate::path_identity_key(entry.path());
+                    if in_directory_scope(&path, &descendants) {
+                        found.insert(path, PathBuf::from(clean_path(&entry.path().to_string_lossy())));
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(%error, "Watcher directory walk incomplete; retaining unresolved paths");
+                gaps.record(Path::new(dir), &error);
+            }
+        }
+    }
+    (found, gaps)
+}
+
+fn directory_file_delta(
+    previous: Vec<PathBuf>,
+    mut found: HashMap<PathBuf, PathBuf>,
+    gaps: &definitions::DefinitionWalkGaps,
+    mut accepts: impl FnMut(&Path) -> bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    found.retain(|key, path| !gaps.contains(key) && accepts(path));
+    let removed = previous.into_iter()
+        .filter(|path| !gaps.contains(path) && !found.contains_key(path))
+        .collect();
+    (removed, found.into_values().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_watcher_directories(
+    index: &Arc<RwLock<ContentIndex>>,
+    def_index: &Option<Arc<RwLock<DefinitionIndex>>>,
+    batch: &mut WatcherBatch,
+    dir: &str,
+    content_extensions: &[String],
+    definition_extensions: &[String],
+    respect_git_exclude: bool,
+    trigram_build_gate: &Arc<crate::mcp::handlers::utils::TrigramRebuildGate>,
+    scope: &code_xray::IndexMutationScope,
+    retry_delay: Duration,
+) -> (bool, bool) {
+    let directories = &mut batch.directories;
+    let (content_generation, previous_content) = match index.read() {
+        Ok(index) => {
+            if !scope.matches(&index.root) || index.extensions != content_extensions {
+                directories.clear();
+                return (true, false);
+            }
+            let previous: Vec<_> = if let Some(paths) = &index.path_to_id {
+                paths.keys().filter(|path| in_directory_scope(path, directories)).cloned().collect()
+            } else {
+                index.files.iter().filter(|path| !path.is_empty())
+                    .map(|path| crate::path_identity_key(Path::new(path)))
+                    .filter(|path| in_directory_scope(path, directories))
+                    .collect()
+            };
+            (index.publication_generation, previous)
+        }
+        Err(error) => {
+            error!(%error, "Failed to read content paths for watcher directory reconciliation");
+            return (false, false);
+        }
+    };
+    let definition_snapshot = if let Some(def_index) = def_index {
+        match def_index.read() {
+            Ok(index) if scope.matches(&index.root) => {
+                let outstanding = index.freshness.outstanding();
+                let previous = index.path_to_id.keys().chain(index.pending_definition_inputs.keys())
+                    .chain(outstanding.keys())
+                    .filter(|path| in_directory_scope(path, directories)).cloned()
+                    .chain(index.template_owners.keys().map(|path| crate::path_identity_key(Path::new(path)))
+                        .filter(|path| in_directory_scope(path, directories)))
+                    .collect::<HashSet<_>>().into_iter().collect::<Vec<_>>();
+                Some(((index.definition_generation, Arc::clone(&index.freshness)), previous))
+            }
+            Ok(_) => None,
+            Err(error) => {
+                error!(%error, "Failed to read definition paths for watcher directory reconciliation");
+                return (false, false);
+            }
+        }
+    } else {
+        None
+    };
+
+    // Drop ambiguous file notifications once neither index has descendants and
+    // none of the paths can hold a directory.
+    if previous_content.is_empty()
+        && definition_snapshot.as_ref().is_none_or(|(_, previous)| previous.is_empty())
+        && directories.iter().all(|(path, root)| match std::fs::symlink_metadata(path) {
+            Ok(metadata) => *root == DirectoryRoot::Descendants
+                && !metadata.is_dir() && !metadata.file_type().is_symlink(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        })
+    {
+        directories.clear();
+        return (true, false);
+    }
+
+    let (found, gaps) = walk_changed_directories(dir, directories, respect_git_exclude, false);
+    let (removed, dirty) = directory_file_delta(previous_content, found, &gaps,
+        |path| matches_extensions(path, content_extensions));
+    let mut retry = DirectoryScopes::new();
+    add_walk_retries(&mut retry, directories, &gaps);
+    let mut changed = false;
+    if !removed.is_empty() || !dirty.is_empty() {
+        let content = update_content_index_guarded(
+            index, &removed, &dirty, Some(content_extensions), Some(scope), Some(content_generation),
+        );
+        if !content.ok || content.publication_conflict {
+            return (content.ok, false);
+        }
+        if content.applied_changes {
+            crate::mcp::handlers::schedule_watcher_trigram(index, trigram_build_gate);
+            changed = true;
+        }
+    }
+
+    if let Some((expected_definition, previous)) = definition_snapshot {
+        let (found, gaps) = walk_changed_directories(dir, directories, respect_git_exclude, true);
+        let (removed, dirty) = directory_file_delta(previous, found, &gaps,
+            |path| is_definition_update_candidate(path, definition_extensions, def_index));
+        add_walk_retries(&mut retry, directories, &gaps);
+        let definition = update_definition_index_guarded(
+            def_index, &removed, &dirty, Some(scope), Some(&expected_definition),
+        );
+        changed |= definition.applied_changes;
+        batch.dirty.extend(definition.retry_dirty_paths);
+        // A retried removal must be rediscovered: a directory may have moved
+        // back while this batch was being prepared.
+        if !definition.ok || !definition.retry_removed_paths.is_empty() {
+            return (definition.ok, changed);
+        }
+    }
+    directories.clear();
+    if !retry.is_empty() {
+        let pending = batch.directory_retry.get_or_insert_with(|| DirectoryRetry {
+            due: Instant::now() + retry_delay,
+            delay: retry_delay,
+            paths: DirectoryScopes::new(),
+        });
+        for (path, root) in retry {
+            add_directory_scope(&mut pending.paths, path, root);
+        }
+    }
+    (true, changed)
 }
 
 /// Result of a single `update_definition_index` call with lock-wait timing.
@@ -1264,6 +1570,17 @@ fn update_content_index_with_scope(
     expected_extensions: Option<&[String]>,
     scope: Option<&code_xray::IndexMutationScope>,
 ) -> ContentUpdateResult {
+    update_content_index_guarded(index, removed_clean, dirty_clean, expected_extensions, scope, None)
+}
+
+fn update_content_index_guarded(
+    index: &Arc<RwLock<ContentIndex>>,
+    removed_clean: &[PathBuf],
+    dirty_clean: &[PathBuf],
+    expected_extensions: Option<&[String]>,
+    scope: Option<&code_xray::IndexMutationScope>,
+    expected_publication: Option<u64>,
+) -> ContentUpdateResult {
     // ── Phase 1: Tokenize all dirty files OUTSIDE the lock (~5ms × N) ──
     // During this phase, MCP requests work normally on the current index data.
     let mut unique_dirty_paths = HashSet::new();
@@ -1305,7 +1622,14 @@ fn update_content_index_with_scope(
                 || scope.is_some_and(|scope| !scope.matches(&idx.root)) {
                 debug!("Discarding watcher content batch after extension scope changed");
                 return ContentUpdateResult {
-                    ok: true, lock_wait_ms, update_ms: 0.0,
+                    ok: true, publication_conflict: false, lock_wait_ms, update_ms: 0.0,
+                    applied_dirty: 0, applied_changes: false,
+                };
+            }
+            if expected_publication.is_some_and(|generation| generation != idx.publication_generation) {
+                debug!("Deferring watcher directory content update after concurrent publication");
+                return ContentUpdateResult {
+                    ok: true, publication_conflict: true, lock_wait_ms, update_ms: 0.0,
                     applied_dirty: 0, applied_changes: false,
                 };
             }
@@ -1422,6 +1746,7 @@ fn update_content_index_with_scope(
             }
             ContentUpdateResult {
                 ok: true,
+                publication_conflict: false,
                 lock_wait_ms,
                 update_ms,
                 applied_dirty: applied_dirty_count,
@@ -1432,6 +1757,7 @@ fn update_content_index_with_scope(
             error!(error = %e, "Failed to acquire content index write lock (poisoned)");
             ContentUpdateResult {
                 ok: false,
+                publication_conflict: false,
                 lock_wait_ms: 0.0,
                 update_ms: 0.0,
                 applied_dirty: 0,
@@ -1570,6 +1896,16 @@ fn update_definition_index_with_scope(
     dirty_clean: &[PathBuf],
     scope: Option<&code_xray::IndexMutationScope>,
 ) -> DefUpdateResult {
+    update_definition_index_guarded(def_index, removed_clean, dirty_clean, scope, None)
+}
+
+fn update_definition_index_guarded(
+    def_index: &Option<Arc<RwLock<DefinitionIndex>>>,
+    removed_clean: &[PathBuf],
+    dirty_clean: &[PathBuf],
+    scope: Option<&code_xray::IndexMutationScope>,
+    expected_publication: Option<&(u64, Arc<definitions::DefinitionFreshness>)>,
+) -> DefUpdateResult {
     let (relevant_removed, has_exhausted_dirty) =
         inspect_definition_batch(def_index, removed_clean, dirty_clean);
     let removed_clean = relevant_removed.as_slice();
@@ -1605,7 +1941,7 @@ fn update_definition_index_with_scope(
     }
 
 
-    update_definition_index_batch(def_index, removed_clean, dirty_clean, scope)
+    update_definition_index_batch(def_index, removed_clean, dirty_clean, scope, expected_publication)
 }
 
 fn update_definition_index_batch(
@@ -1613,6 +1949,7 @@ fn update_definition_index_batch(
     removed_clean: &[PathBuf],
     dirty_clean: &[PathBuf],
     scope: Option<&code_xray::IndexMutationScope>,
+    expected_publication: Option<&(u64, Arc<definitions::DefinitionFreshness>)>,
 ) -> DefUpdateResult {
     let Some(def_idx) = def_index else {
         return DefUpdateResult {
@@ -1634,11 +1971,27 @@ fn update_definition_index_batch(
         .collect();
     let mut deferred_removed = HashSet::new();
     let mut deferred_dirty = HashSet::new();
+    let publication_conflicts = |index: &DefinitionIndex| {
+        expected_publication.is_some_and(|(generation, freshness)| {
+            *generation != index.definition_generation || !Arc::ptr_eq(freshness, &index.freshness)
+        })
+    };
+    let retry_directory = || {
+        debug!("Deferring watcher directory definition update after concurrent publication");
+        DefUpdateResult {
+            retry_dirty_paths: dirty_clean.to_vec(),
+            retry_removed_paths: removed_clean.to_vec(),
+            ..DefUpdateResult::unchanged()
+        }
+    };
 
     let (workspace_root, existing_owner_keys, freshness, tickets) = match def_idx.read() {
         Ok(index) => {
             if scope.is_some_and(|scope| !scope.matches(&index.root)) {
                 return DefUpdateResult::unchanged();
+            }
+            if publication_conflicts(&index) {
+                return retry_directory();
             }
             let owner_keys = all_changed_paths
                 .iter()
@@ -1812,6 +2165,9 @@ fn update_definition_index_batch(
         Ok(mut index) => {
             if scope.is_some_and(|scope| !scope.matches(&index.root)) {
                 return DefUpdateResult::unchanged();
+            }
+            if publication_conflicts(&index) {
+                return retry_directory();
             }
             let lock_wait_ms = write_wait_start.elapsed().as_secs_f64() * 1000.0;
             let update_start = std::time::Instant::now();
