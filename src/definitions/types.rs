@@ -268,7 +268,8 @@ pub struct CallSite {
 /// Version 16 adds the receiver type of C# calls like `string.Join()` and `Cache<int>.Create()`,
 /// marks receivers like `app.Log`, and stores the C# base type `Base(value)` as `Base`.
 /// Version 17 no longer counts comments between C# call arguments as arguments.
-pub const DEFINITION_INDEX_VERSION: u32 = 17;
+/// Version 18 ignores comments in C# method type parameter and type argument lists.
+pub const DEFINITION_INDEX_VERSION: u32 = 18;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {

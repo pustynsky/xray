@@ -603,9 +603,16 @@ fn csharp_explicit_interface(node: tree_sitter::Node, source: &[u8]) -> Option<S
 }
 
 
+fn csharp_generic_list_arity(list: tree_sitter::Node) -> u16 {
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .count().min(u16::MAX as usize) as u16
+}
+
 fn csharp_method_generic_arity(node: tree_sitter::Node) -> u16 {
     find_child_by_kind(node, "type_parameter_list")
-        .map(|parameters| count_named_children(parameters).min(u16::MAX as u32) as u16)
+        .map(csharp_generic_list_arity)
         .unwrap_or(0)
 }
 
@@ -1223,7 +1230,7 @@ fn csharp_call_generic_arity(node: tree_sitter::Node) -> Option<u16> {
             .filter(|name| name.kind() == "generic_name")
     }?;
     find_child_by_kind(generic, "type_argument_list")
-        .map(|arguments| count_named_children(arguments).min(u16::MAX as u32) as u16)
+        .map(csharp_generic_list_arity)
 }
 
 fn extract_csharp_argument_shapes(

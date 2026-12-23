@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Ignore comments in C# generic method lists.** `Run<int /* c */>(1)` now
+  selects `Run<T>` rather than `Run<T, U>`. Comments in method type parameters
+  no longer change the `symbolId` (#611). Definition indexes rebuild on upgrade
+  (version 18). Use `xray_definitions` to refresh saved IDs for affected
+  declarations: an old ID may now refer to a different overload.
+
 - **Find C# calls on method declaration lines.** Upward `xray_callers` queries
   now find `Run() => Run(1)` when searching for `Run(int)`, without treating
   the declaration itself as a call (#605).

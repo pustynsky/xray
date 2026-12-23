@@ -2205,6 +2205,48 @@ fn test_csharp_exact_root_keeps_calls_on_a_resolved_member_chain() {
 }
 
 #[test]
+fn test_csharp_generic_comments_preserve_exact_overload_edges() {
+    for (parameter, argument) in [
+        ("T", "int /* c */"),
+        ("T /* c */", "int"),
+        ("/* before */ T", "List<int> // after\n"),
+    ] {
+        let source = format!("class Worker {{
+  public void Run<{parameter}>(int first) {{}}
+  public void Run<T, U>(int second) {{}}
+}}
+class Main {{
+  public void Go(Worker w) {{ w.Run<{argument}>(1); }}
+  public void Pair(Worker w) {{ w.Run<int, string>(1); }}
+}}");
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(temp.path());
+        let context = d20_callers_context(&root, "Worker.cs", &source);
+        let one = d20_symbol_id(&context, "Run", "int first");
+        let two = d20_symbol_id(&context, "Run", "int second");
+        assert_ne!(one, two, "{source}");
+        for (id, caller, line) in [(one, "Go", 2), (two, "Pair", 3)] {
+            for (args, kind, method) in [
+                (json!({"targets": [{"symbolId": id}], "direction": "up"}), "caller", caller),
+                (json!({"method": [caller], "class": "Main", "direction": "down"}), "callee", "Run"),
+            ] {
+                let result = dispatch_tool(&context, "xray_callers", &args);
+                assert!(!result.is_error, "{}", result.content[0].text);
+                let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+                let nodes = output["callTree"].as_array().unwrap();
+                assert_eq!(nodes.len(), 1, "{source}\n{output}");
+                assert_eq!(nodes[0]["nodeKind"], kind, "{output}");
+                assert_eq!(nodes[0]["method"], method, "{output}");
+                if kind == "callee" {
+                    assert_eq!(nodes[0]["line"], line, "{output}");
+                }
+                assert_eq!(output["resultStatus"]["complete"], true, "{output}");
+            }
+        }
+    }
+}
+
+#[test]
 fn test_csharp_exact_root_does_not_count_comments_as_arguments() {
     let tree = csharp_exact_caller_tree(&[
         ("Worker.cs", "class Worker {\n  public void Run(string text) {\n    Run(1);\n  }\n  public void Run(int target) {}\n}\n"),
