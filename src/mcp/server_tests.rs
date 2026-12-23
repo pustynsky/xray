@@ -310,7 +310,7 @@ fn test_run_server_with_io_stdout_is_json_rpc_only() {
         r#"{"jsonrpc":"1.0","id":7,"method":"tools/call","params":{"name":"xray_grep","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xray_grep","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#,
-    ].join("\n") + "\n";
+    ].join("\n"); // EOF terminates the last request without a trailing newline.
     let mut reader = std::io::Cursor::new(input.into_bytes());
     let mut output = Vec::new();
 
@@ -319,6 +319,8 @@ fn test_run_server_with_io_stdout_is_json_rpc_only() {
     let stdout = String::from_utf8(output).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 5, "stdout should contain responses only: {stdout}");
+    assert_eq!(serde_json::from_str::<Value>(lines[4]).unwrap(),
+        json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
     for line in lines {
         assert!(!line.contains("PROTO"), "protocol trace leaked to stdout: {line}");
         assert!(!line.contains("REQ  |"), "debug request log leaked to stdout: {line}");
@@ -514,16 +516,6 @@ fn test_initialize_consistent_with_tools_list_rust() {
         "tools/list xray_definitions should mention 'Rust'");
 }
 
-
-#[test]
-fn test_shutdown_flag_initially_false_and_can_be_set() {
-    let flag = Arc::new(AtomicBool::new(false));
-    assert!(!flag.load(Ordering::SeqCst), "shutdown flag should start as false");
-
-    let flag_clone = flag.clone();
-    flag_clone.store(true, Ordering::SeqCst);
-    assert!(flag.load(Ordering::SeqCst), "shutdown flag should be true after setting");
-}
 
 // ─── uri_to_path tests ─────────────────────────────────────────
 

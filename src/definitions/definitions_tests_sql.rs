@@ -1761,16 +1761,9 @@ END
 
 // ─── Defensive coding tests: corrupted SQL must not panic ──────────
 
-/// Truncated CREATE TABLE — name parsed but body is incomplete.
-/// Parser should NOT panic on missing capture groups.
 #[test]
-fn test_sql_corrupted_truncated_create_table() {
-    // Truncated right after TABLE keyword — no name follows
-    let source = "CREATE TABLE";
-    let (defs, calls, stats) = parse_sql_definitions(source, 0);
-    // Should not panic — 0 definitions is acceptable
-    assert!(defs.is_empty() || !defs.is_empty(), "Should not panic on truncated CREATE TABLE");
-    let _ = (calls, stats); // suppress unused warnings
+fn test_sql_truncated_create_table_without_name_does_not_panic() {
+    let _ = parse_sql_definitions("CREATE TABLE", 0);
 }
 
 /// CREATE TABLE with schema dot but missing table name.
