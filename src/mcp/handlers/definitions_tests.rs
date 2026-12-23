@@ -619,6 +619,46 @@ fn test_base_type_matches_only_outer_names() {
 
 #[test]
 #[cfg(feature = "lang-csharp")]
+fn test_csharp_delegate_and_event_kind_filters() {
+    use super::super::handlers_test_utils::HandlerContextBuilder;
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    std::fs::write(root.join("Hub.cs"), r#"class Hub {
+    public delegate void  ChangedHandler(int value);
+    public event ChangedHandler Changed;
+    public event ChangedHandler Custom { add {} remove {} }
+}
+class Other { public int Changed; }
+"#).unwrap();
+    let dir = crate::clean_path(&root.to_string_lossy());
+    let index = crate::definitions::build_definition_index(&crate::definitions::DefIndexArgs {
+        dir: dir.clone(), ext: "cs".to_string(), threads: 1, respect_git_exclude: false,
+    });
+    let ctx = HandlerContextBuilder::new().with_def_index(index).with_server_dir(dir).build();
+    for (kind, expected) in [
+        ("delegate", vec![("ChangedHandler", "Hub", "2-2")]),
+        ("event", vec![("Changed", "Hub", "3-3"), ("Custom", "Hub", "4-4")]),
+        ("field", vec![("Changed", "Other", "6-6")]),
+    ] {
+        let result = handle_xray_definitions(&ctx, &json!({"kind": [kind], "autoCorrect": false}));
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["resultStatus"]["complete"], true, "{output}");
+        let defs = output["definitions"].as_array().unwrap();
+        let mut rows: Vec<_> = defs.iter().map(|def| {
+            assert_eq!(def["kind"], kind, "{def}");
+            (def["name"].as_str().unwrap(), def["parent"].as_str().unwrap(), def["lines"].as_str().unwrap())
+        }).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "{kind}: {output}");
+        if kind == "delegate" {
+            assert_eq!(defs[0]["signature"], "public delegate void ChangedHandler(int value);");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "lang-csharp")]
 fn test_base_type_real_csharp_outer_names_and_transitive_edges() {
     use super::super::handlers_test_utils::HandlerContextBuilder;
     let temp = tempfile::tempdir().unwrap();
