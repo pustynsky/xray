@@ -864,6 +864,15 @@ When `maxTotalNodes` or `maxCallersPerLevel` omits an otherwise eligible node, `
 
 `complete` and `safeForExhaustiveClaims` are independent. With `includeGrepReferences=true`, an in-scope definition-indexed code reference outside the AST graph adds reason `grep_references_outside_call_graph` and sets `safeForExhaustiveClaims=false`, even when traversal is complete. Excluded and text-only references stay advisory; test references do too when `productionOnly=true`.
 
+For C# methods and constructors, a direct call such as `client.Send()` can use the
+declared field type from another indexed part of the same namespace-qualified
+`partial class`. This lookup covers top-level, non-generic classes without primary
+constructors, not file-local types or chained receivers. Conflicting or unknown field types
+or a possible local binding of an otherwise unresolved receiver produce
+`unverified_csharp_partial_field` and `safeForExhaustiveClaims=false` rather than a
+guessed edge. Use `includeGrepReferences=true` or `xray_grep` to check for other
+references. The server rebuilds older definition indexes on upgrade (format 20).
+
 For C# member-access and constructor call nodes, `receiverType` preserves the canonical constructed type when known, including namespace qualification and generic arguments (for example, `Demo.Result<System.Int32>`).
 
 **Backward compatibility:** Single-method calls (no comma) return the existing format with `callTree` at the top level. Multi-method calls return `results` array.
