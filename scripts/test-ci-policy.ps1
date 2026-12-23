@@ -88,10 +88,13 @@ function New-Needs {
 
 try {
     $repoRoot = Split-Path -Parent $PSScriptRoot
-    # Avoid an embedded quote, which legacy PowerShell native argument passing strips.
-    $featurePaths = @(Invoke-CiGit $repoRoot @(
-        'grep', '-lE', 'feature[[:blank:]]*=[[:blank:]]*[[:punct:]]lang-', '--', '*.rs'
-    ))
+    $rustPaths = @(Invoke-CiGit $repoRoot @('ls-files', '--', 'src', 'tests') |
+        Where-Object { $_ -clike '*.rs' })
+    $featurePaths = @(foreach ($path in $rustPaths) {
+        $source = Get-Content -LiteralPath (Join-Path $repoRoot $path) -Raw
+        if ($source -cmatch 'feature\s*=\s*"lang-') { $path }
+    })
+    Assert-True ($featurePaths.Count -gt 0) 'No feature-gated Rust files found in the repository.'
     foreach ($path in $featurePaths) {
         Test-Case "feature-gated path requires full CI: $path" {
             Assert-True (Test-CiFeatureSensitivePath -Path $path) 'Feature-gated Rust path must be classified for full CI.'
