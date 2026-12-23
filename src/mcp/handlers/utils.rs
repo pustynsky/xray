@@ -1416,7 +1416,7 @@ const MAX_MATCHED_TOKENS: usize = 20;
 /// 3. Remove file entries from the tail until under budget
 /// 4. Remove `lines` arrays entirely from file entries
 /// 5. Strip large body fields while preserving signatures and metadata
-/// 6. Remove `lineContent` previews only if capped previews still exceed budget
+/// 6. Fit without `lineContent` previews, then restore what fits on the grep page
 /// 7. **Generic fallback**: truncate any top-level array (e.g. `definitions`,
 ///    `containingDefinitions`, `callTree`) — covers non-grep response formats
 ///
@@ -2484,6 +2484,159 @@ fn phase_remove_line_content(output: &mut Value, reasons: &mut Vec<String>) {
     }
     if removed {
         reasons.push("removed lineContent previews".to_string());
+    }
+}
+
+fn try_restore_grep_preview(
+    file: &mut Value,
+    preview: &[Value],
+    omitted_lines: u64,
+    available_bytes: &mut usize,
+) -> bool {
+    let mut candidate = file.clone();
+    let object = candidate.as_object_mut().expect("grep file entry is an object");
+    object.remove("lineContentOmitted");
+    object.insert("lineContent".into(), Value::Array(preview.to_vec()));
+    if omitted_lines == 0 {
+        object.remove("lineContentLinesOmitted");
+    } else {
+        object.insert("lineContentLinesOmitted".into(), json!(omitted_lines));
+    }
+
+    // A compact JSON file entry contributes exactly its serialized byte length.
+    let replacement_budget = *available_bytes + json_to_string(file).len();
+    let replacement_size = json_to_string(&candidate).len();
+    if replacement_size > replacement_budget {
+        return false;
+    }
+    *available_bytes = replacement_budget - replacement_size;
+    *file = candidate;
+    true
+}
+
+fn grep_preview_matches(groups: &[Value]) -> impl Iterator<Item = (u64, &str)> {
+    groups.iter().filter_map(|group| {
+        Some((
+            group["startLine"].as_u64()?,
+            group["lines"].as_array()?,
+            group["matchIndices"].as_array()?,
+        ))
+    }).flat_map(|(start, lines, indices)| {
+        indices.iter().filter_map(move |index| {
+            let offset = index.as_u64()?;
+            Some((start + offset, lines.get(offset as usize)?.as_str()?))
+        })
+    })
+}
+
+fn grep_preview_lacks_matches(file: &Value) -> bool {
+    file["lineContentOmitted"] == true
+        || (file.get("lineContentLinesOmitted").is_some()
+            && file["lineContent"].as_array().is_some_and(|groups| {
+                groups.iter().all(|group| group.get("matchIndices").is_none())
+            }))
+}
+
+fn restore_grep_previews(output: &mut Value, source: &Value, max_bytes: usize) {
+    let Some(mut available_bytes) = max_bytes.checked_sub(measure_json_size(output)) else {
+        return;
+    };
+    let Some(files) = output.get_mut("files").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(source_files) = source.get("files").and_then(Value::as_array) else {
+        return;
+    };
+
+    struct Preview<'a, I> {
+        file: &'a mut Value,
+        full: Option<&'a [Value]>,
+        matches: I,
+        selected: Vec<Value>,
+        source_lines: u64,
+        already_omitted: u64,
+    }
+
+    let mut previews = Vec::new();
+    for (file, original) in files.iter_mut().zip(source_files) {
+        if !grep_preview_lacks_matches(file) || file["path"] != original["path"] {
+            continue;
+        }
+        let Some(groups) = original["lineContent"].as_array() else { continue };
+        let source_lines = groups.iter()
+            .filter_map(|group| group["lines"].as_array())
+            .map(|lines| lines.len() as u64)
+            .sum();
+        let full = (source_lines <= MAX_LINE_CONTENT_LINES_PER_FILE as u64
+            && grep_preview_matches(groups).nth(MAX_LINES_PER_FILE).is_none())
+            .then_some(groups.as_slice());
+        previews.push(Preview {
+            file,
+            full,
+            matches: grep_preview_matches(groups).filter(|(_, line)| line.len() <= max_bytes),
+            selected: Vec::new(),
+            source_lines,
+            already_omitted: original["lineContentLinesOmitted"].as_u64().unwrap_or(0),
+        });
+    }
+
+    // Give each ranked file a chance at one fitting match per pass before restoring context.
+    for _ in 0..MAX_LINES_PER_FILE {
+        let mut restored = false;
+        for preview in &mut previews {
+            for (start, line) in preview.matches.by_ref() {
+                preview.selected.push(json!({"startLine": start, "lines": [line], "matchIndices": [0]}));
+                let omitted = preview.already_omitted + preview.source_lines - preview.selected.len() as u64;
+                if try_restore_grep_preview(preview.file, &preview.selected, omitted, &mut available_bytes) {
+                    restored = true;
+                    break;
+                }
+                preview.selected.pop();
+            }
+        }
+        if !restored {
+            break;
+        }
+    }
+    for preview in previews {
+        if let Some(full) = preview.full
+            && !preview.selected.is_empty() {
+                try_restore_grep_preview(preview.file, full, preview.already_omitted, &mut available_bytes);
+        }
+    }
+}
+
+pub(crate) fn restore_grep_response_previews(result: &mut ToolCallResult, source: &str, max_bytes: usize) {
+    if result.is_error {
+        return;
+    }
+    let Some(content) = result.content.first_mut() else { return };
+    if !content.text.contains("\"lineContentOmitted\":true")
+        && !content.text.contains("\"lineContentLinesOmitted\":")
+    {
+        return;
+    }
+    let (prefix, body) = content.text.rsplit_once("\n\n")
+        .map_or((None, content.text.as_str()), |(prefix, body)| (Some(prefix), body));
+    let (Ok(mut output), Ok(source)) = (serde_json::from_str::<Value>(body), serde_json::from_str(source)) else {
+        tracing::warn!("Could not restore grep previews: invalid response JSON");
+        return;
+    };
+    let prefix_bytes = prefix.map_or(0, |text| text.len() + 2);
+    let Some(suffix_budget) = max_bytes.checked_sub(prefix_bytes) else { return };
+    let summary = &mut output["summary"];
+    let has_response_bytes = summary.get("responseBytes").is_some();
+    let has_estimated_tokens = summary.get("estimatedTokens").is_some();
+    if has_response_bytes {
+        summary["responseBytes"] = json!(max_bytes);
+    }
+    if has_estimated_tokens {
+        summary["estimatedTokens"] = json!(max_bytes / 4);
+    }
+    restore_grep_previews(&mut output, &source, suffix_budget);
+    let text = serialize_guidance_response(output, prefix, has_response_bytes, has_estimated_tokens);
+    if text.len() <= max_bytes {
+        content.text = text;
     }
 }
 
