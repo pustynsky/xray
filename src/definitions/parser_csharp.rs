@@ -953,6 +953,7 @@ fn extract_csharp_call_site_shape(
         source_end: node.end_byte().min(u32::MAX as usize) as u32,
         receiver,
         receiver_form,
+        receiver_ends_with_name: csharp_receiver_ends_with_name(node, source, field_types),
         base_receiver: csharp_invocation_has_base_receiver(node, source),
         self_receiver: csharp_invocation_has_self_receiver(node, source),
         method_generic_arity: csharp_call_generic_arity(node),
@@ -995,6 +996,26 @@ fn csharp_receiver_form(
         }
         _ => CSharpReceiverForm::Value,
     }
+}
+
+/// Whether `resolve_receiver_type` takes the last name of `a.Name.Target()` as
+/// the receiver type.
+fn csharp_receiver_ends_with_name(
+    node: tree_sitter::Node,
+    source: &[u8],
+    field_types: &HashMap<String, String>,
+) -> bool {
+    node.child(0)
+        .filter(|expression| {
+            node.kind() == "invocation_expression" && expression.kind() == "member_access_expression"
+        })
+        .and_then(|expression| find_child_by_field(expression, "expression"))
+        .filter(|receiver| receiver.kind() == "member_access_expression")
+        .and_then(|receiver| find_child_by_field(receiver, "name"))
+        .map(|name| node_text(name, source).trim())
+        .is_some_and(|name| {
+            name.starts_with(char::is_uppercase) && !field_types.contains_key(name)
+        })
 }
 
 fn csharp_invocation_has_base_receiver(node: tree_sitter::Node, source: &[u8]) -> bool {
@@ -1503,6 +1524,9 @@ fn resolve_receiver_type(
         }
         "this_expression" => Some(class_name.to_string()),
         "base_expression" => base_types.first().map(|bt| bt.split('<').next().unwrap_or(bt).to_string()),
+        // A type, not a value: `string.Join()` or `Cache<int>.Create()`.
+        "predefined_type" | "generic_name" => text.split('<').next()
+            .map(|name| name.trim().trim_start_matches('@').to_string()),
         "object_creation_expression" => extract_csharp_type_from_new_expr(receiver, source),
         "parenthesized_expression" => receiver.named_child(0).and_then(|inner| {
             resolve_known_receiver_type(inner, source, class_name, field_types, base_types)
@@ -1709,8 +1733,15 @@ fn extract_base_types(node: tree_sitter::Node, source: &[u8]) -> Vec<String> {
     if let Some(base_list) = find_child_by_kind(node, "base_list") {
         for i in 0..base_list.child_count() {
             let child = base_list.child(i).unwrap();
-            if child.is_named() {
-                base_types.push(node_text(child, source).to_string());
+            // `Base(value)` names the type `Base`: a record keeps both parts in one
+            // node, a class has a separate node for the arguments.
+            let base_type = match child.kind() {
+                "primary_constructor_base_type" => find_child_by_field(child, "type"),
+                "argument_list" => None,
+                _ => child.is_named().then_some(child),
+            };
+            if let Some(base_type) = base_type {
+                base_types.push(node_text(base_type, source).to_string());
             }
         }
     }

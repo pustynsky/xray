@@ -23,7 +23,7 @@ use crate::definitions::{
 use crate::ContentIndex;
 use crate::mcp::lock_order;
 
-use super::utils::{add_collection_accounting, attach_definition_index_result_status, attach_page_status, attach_result_status, best_match_tier, build_result_status, inject_body_into_obj, inject_branch_warning, inject_index_degraded, json_to_string, name_similarity, parse_page_request, read_enum_string_opt, read_string, PageRequest};
+use super::utils::{add_collection_accounting, attach_definition_index_result_status, attach_page_status, best_match_tier, build_result_status, inject_body_into_obj, inject_branch_warning, inject_index_degraded, json_to_string, name_similarity, parse_page_request, read_enum_string_opt, read_string, PageRequest};
 use super::HandlerContext;
 use super::advisory_hints::value_source_hint;
 use super::file_scope::{intersect_sorted_candidate_ids, ResolvedFileScope};
@@ -410,7 +410,7 @@ fn paginate_xml_on_demand_result(
         returned,
         total,
     );
-    ToolCallResult::success(json_to_string(&attach_result_status(output, result_status)))
+    ToolCallResult::success(json_to_string(&super::utils::attach_result_status(output, result_status)))
 }
 
 

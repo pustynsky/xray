@@ -5684,9 +5684,21 @@ fn resolve_call_site_for_graph_with_evidence(
         .map(|(candidate, _)| *candidate)
         .collect();
     let owner_matches = csharp_prefer_by_value_overload(def_idx, owner_matches);
-    if let Some(resolution) = csharp_resolve_extension_call(
-        def_idx, call, caller_def_idx, shape, &structured, &applicable, &owner_matches,
-    ) {
+    let named_class_converts = csharp_named_class_needs_conversion(
+        def_idx, call, caller_def_idx, shape, &structured, &applicable,
+    );
+    if !named_class_converts
+        && let Some(resolution) = csharp_resolve_extension_call(
+            def_idx, call, caller_def_idx, shape, &structured, &applicable, &owner_matches,
+        )
+    {
+        return with_evidence(resolution);
+    }
+    if (owner_matches.is_empty() || named_class_converts)
+        && let Some(resolution) = csharp_resolve_converting_call(
+            def_idx, call, caller_def_idx, shape, &structured, &applicable, policy,
+        )
+    {
         return with_evidence(resolution);
     }
 
@@ -5701,28 +5713,374 @@ fn resolve_call_site_for_graph_with_evidence(
         });
     }
     if owner_matches.len() == 1 {
-        let selected = owner_matches[0];
-        let mut resolved = vec![selected];
-        let expand_related = !shape.base_receiver
-            && (!csharp_receiver_is_interface(def_idx, shape)
-                || policy.expands_interface_implementations());
-        if expand_related {
-            for (candidate, callable) in applicable {
-                if candidate != selected
-                    && csharp_candidate_has_base_receiver(def_idx, candidate, shape)
-                    && csharp_callable_matches_candidate(def_idx, selected, callable)
-                {
-                    resolved.push(candidate);
-                }
-            }
-        }
-        return with_evidence(CSharpCallResolution::Resolved(resolved));
+        return with_evidence(CSharpCallResolution::Resolved(csharp_with_implementations(
+            def_idx, shape, owner_matches[0], &applicable, policy,
+        )));
     }
     if csharp_candidates_share_shape(def_idx, &owner_matches) {
         with_evidence(CSharpCallResolution::Resolved(owner_matches))
     } else {
         with_evidence(CSharpCallResolution::Ambiguous(owner_matches))
     }
+}
+
+/// The selected method and its overrides or implementations in derived types.
+fn csharp_with_implementations(
+    def_idx: &DefinitionIndex,
+    shape: &CSharpCallSiteShape,
+    selected: u32,
+    applicable: &[(u32, &CSharpCallableRecord)],
+    policy: ResolutionPolicy,
+) -> Vec<u32> {
+    let mut resolved = vec![selected];
+    let expand_related = !shape.base_receiver
+        && (!csharp_receiver_is_interface(def_idx, shape)
+            || policy.expands_interface_implementations());
+    if expand_related {
+        for (candidate, callable) in applicable {
+            if *candidate != selected
+                && csharp_candidate_has_base_receiver(def_idx, *candidate, shape)
+                && csharp_callable_matches_candidate(def_idx, selected, callable)
+            {
+                resolved.push(*candidate);
+            }
+        }
+    }
+    resolved
+}
+
+/// Whether the caller can use the method and the method accepts the call when
+/// arguments may convert.
+fn csharp_converting_call_applies(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    caller_def_idx: u32,
+    candidate: u32,
+    callable: &CSharpCallableRecord,
+    shape: &CSharpCallSiteShape,
+) -> bool {
+    csharp_static_form_is_possible(def_idx, call, callable, shape)
+        && csharp_arguments_apply(
+            def_idx,
+            &callable.parameters,
+            callable.generic_arity,
+            shape,
+            CSharpArgumentTypes::MayConvert,
+        )
+        && csharp_may_be_accessible(def_idx, caller_def_idx, candidate, callable)
+}
+
+/// Whether the access modifiers of the method let the caller use it. Only a
+/// proven lack of access gives `false`.
+fn csharp_may_be_accessible(
+    def_idx: &DefinitionIndex,
+    caller_def_idx: u32,
+    candidate: u32,
+    callable: &CSharpCallableRecord,
+) -> bool {
+    let has_modifier = |modifier| csharp_definition_has_modifier(def_idx, candidate, modifier);
+    let is_protected = has_modifier("protected");
+    // The call reaches an override through the method it overrides.
+    if has_modifier("public")
+        || has_modifier("internal")
+        || has_modifier("override")
+        || callable.explicit_interface.is_some()
+        || (!is_protected
+            && !has_modifier("private")
+            && csharp_is_interface_member(def_idx, candidate))
+    {
+        return true;
+    }
+    let Some(parent) = def_idx.csharp_semantics.strings.get(callable.qualified_parent) else {
+        return true;
+    };
+    let parent_name = parent.rsplit('.').next().unwrap_or(parent);
+    csharp_enclosing_types(def_idx, caller_def_idx).any(|(_, caller_type)| {
+        caller_type.name == parent_name
+            || (is_protected
+                && CSharpReceiverTypes::new(def_idx, &caller_type.name, true).may_inherit(parent))
+    })
+}
+
+/// `Log.Write("a")` where the class `Log` accepts the call only with an argument
+/// conversion. A method of another class cannot be the target, even if its
+/// parameter types match exactly.
+fn csharp_named_class_needs_conversion(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    caller_def_idx: u32,
+    shape: &CSharpCallSiteShape,
+    structured: &[(u32, &CSharpCallableRecord)],
+    applicable: &[(u32, &CSharpCallableRecord)],
+) -> bool {
+    let is_named = |candidate: u32, callable: &CSharpCallableRecord| {
+        callable.explicit_interface.is_none()
+            && csharp_receiver_names_owner(def_idx, call, shape, candidate, callable)
+    };
+    let names_a_class = match shape.receiver_form {
+        CSharpReceiverForm::Name => true,
+        CSharpReceiverForm::NotAValue => !shape.base_receiver,
+        _ => false,
+    };
+    names_a_class
+        && shape.receiver == CSharpTypeEvidence::Unknown
+        && !applicable.iter().any(|(candidate, callable)| is_named(*candidate, callable))
+        && structured.iter().any(|(candidate, callable)| {
+            is_named(*candidate, callable)
+                && csharp_converting_call_applies(
+                    def_idx, call, caller_def_idx, *candidate, callable, shape,
+                )
+        })
+}
+
+/// Resolve a call that no method of the receiver type accepts with the exact
+/// argument types. Returns `None` when no method can be the target.
+fn csharp_resolve_converting_call(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    caller_def_idx: u32,
+    shape: &CSharpCallSiteShape,
+    structured: &[(u32, &CSharpCallableRecord)],
+    applicable: &[(u32, &CSharpCallableRecord)],
+    policy: ResolutionPolicy,
+) -> Option<CSharpCallResolution> {
+    let accepting: Vec<_> = structured.iter().copied()
+        .filter(|(candidate, callable)| {
+            csharp_converting_call_applies(
+                def_idx, call, caller_def_idx, *candidate, callable, shape,
+            )
+        })
+        .collect();
+    if accepting.is_empty() {
+        return None;
+    }
+    let strings = &def_idx.csharp_semantics.strings;
+    let receiver_type = match shape.receiver {
+        CSharpTypeEvidence::Exact(receiver) => Some(strings.get(receiver)?),
+        CSharpTypeEvidence::Unknown => match shape.receiver_form {
+            CSharpReceiverForm::Name => call.receiver_type.as_deref(),
+            // `string.Target()` or `Generic<int>.Target()`.
+            CSharpReceiverForm::NotAValue if !shape.base_receiver => call.receiver_type.as_deref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let ambiguous = |mut candidates: Vec<u32>| {
+        candidates.sort_unstable();
+        candidates.dedup();
+        (!candidates.is_empty()).then_some(CSharpCallResolution::Ambiguous(candidates))
+    };
+    let ids = |methods: &[(u32, &CSharpCallableRecord)]| -> Vec<u32> {
+        methods.iter().map(|(candidate, _)| *candidate).collect()
+    };
+    let conversions_are_proven = |callable: &CSharpCallableRecord| {
+        csharp_arguments_apply(
+            def_idx,
+            &callable.parameters,
+            callable.generic_arity,
+            shape,
+            CSharpArgumentTypes::Proven,
+        )
+    };
+    let Some(receiver_type) = receiver_type else {
+        // The method name and an inexact argument match prove little. In
+        // `App.Log.Write("a")` the name `Log` also points to the class.
+        return match accepting[..] {
+            [(candidate, callable)]
+                if shape.receiver_ends_with_name
+                    && conversions_are_proven(callable)
+                    && csharp_receiver_names_declaring_type(def_idx, call, callable) =>
+            {
+                Some(CSharpCallResolution::Resolved(vec![candidate]))
+            }
+            _ => ambiguous(ids(&accepting)),
+        };
+    };
+    // `Name.Target()` can be a call on a value as well as on a class.
+    let name_meaning = (shape.receiver_form == CSharpReceiverForm::Name
+        && shape.receiver == CSharpTypeEvidence::Unknown)
+        .then(|| csharp_name_meaning(def_idx, caller_def_idx, receiver_type));
+    let targets_of_unknown_value = || -> Vec<u32> {
+        structured.iter()
+            .filter(|(_, callable)| {
+                csharp_extension_arguments_apply(
+                    def_idx, callable, shape, CSharpArgumentTypes::MayConvert,
+                )
+            })
+            .chain(applicable)
+            .map(|(candidate, _)| *candidate)
+            .collect()
+    };
+    if name_meaning == Some(CSharpNameMeaning::MemberOfOtherType) {
+        return ambiguous([ids(&accepting), targets_of_unknown_value()].concat());
+    }
+
+    // Only a value of the interface type gives access to an explicit implementation.
+    let (own, others): (Vec<_>, Vec<_>) = accepting.iter().copied()
+        .filter(|(_, callable)| callable.explicit_interface.is_none())
+        .partition(|(candidate, callable)| {
+            if matches!(shape.receiver, CSharpTypeEvidence::Exact(_)) {
+                csharp_receiver_matches(def_idx, call, caller_def_idx, *candidate, callable, shape)
+            } else {
+                csharp_receiver_names_owner(def_idx, call, shape, *candidate, callable)
+            }
+        });
+    let own = csharp_prefer_by_value_overload(
+        def_idx,
+        own.into_iter().map(|(candidate, _)| candidate).collect(),
+    );
+    let mut inherited: Vec<_> = if call.call_kind == CallSiteKind::Constructor {
+        Vec::new()
+    } else {
+        // `Cache<int>.Target()` records the receiver without type arguments.
+        let arguments_are_missing = shape.self_receiver
+            || shape.receiver_form == CSharpReceiverForm::NotAValue;
+        let types = CSharpReceiverTypes::new(def_idx, receiver_type, arguments_are_missing);
+        others.iter().copied()
+            .filter(|(_, callable)| {
+                strings.get(callable.qualified_parent)
+                    .is_some_and(|parent| types.inheritance(parent) == CSharpInheritance::Yes)
+            })
+            .collect()
+    };
+
+    // A class does not expose the members of its interfaces.
+    let is_class_member = |candidate| !csharp_is_interface_member(def_idx, candidate);
+    if !csharp_receiver_is_interface(def_idx, shape)
+        && (!own.is_empty() || inherited.iter().any(|(candidate, _)| is_class_member(*candidate)))
+    {
+        inherited.retain(|(candidate, _)| is_class_member(*candidate));
+    }
+
+    if name_meaning == Some(CSharpNameMeaning::NoKnownMember)
+        && own.iter().any(|&candidate| !csharp_definition_has_modifier(def_idx, candidate, "static"))
+    {
+        // Only a value has instance methods, and its declaration is not indexed.
+        return ambiguous([own, ids(&inherited), targets_of_unknown_value()].concat());
+    }
+
+    if let [selected] = own[..] {
+        // An overridden method is not a different overload.
+        inherited.retain(|(_, callable)| {
+            !csharp_callable_matches_candidate(def_idx, selected, callable)
+        });
+        // C# prefers the receiver's own method over an inherited one, unless it is
+        // an override.
+        let wins = inherited.is_empty()
+            || (!csharp_definition_has_modifier(def_idx, selected, "override")
+                && def_idx.csharp_semantics.callable_for_definition(selected)
+                    .is_some_and(conversions_are_proven));
+        if wins {
+            return Some(CSharpCallResolution::Resolved(csharp_with_implementations(
+                def_idx, shape, selected, &accepting, policy,
+            )));
+        }
+    } else if csharp_candidates_share_shape(def_idx, &own) && inherited.is_empty() {
+        return Some(CSharpCallResolution::Resolved(own));
+    }
+
+    let mut candidates = own;
+    if candidates.is_empty() {
+        candidates.extend(ids(applicable));
+        if inherited.is_empty()
+            && shape.receiver_form == CSharpReceiverForm::Implicit
+            && call.call_kind != CallSiteKind::Constructor
+        {
+            inherited = others;
+            inherited.retain(|(candidate, callable)| {
+                csharp_simple_name_may_reach(def_idx, receiver_type, *candidate, callable)
+            });
+        }
+    }
+    candidates.extend(ids(&inherited));
+    ambiguous(candidates)
+}
+
+/// Whether `Target()` can lead to a method outside the calling type and its
+/// bases: in an enclosing type or in a `using static` class.
+fn csharp_simple_name_may_reach(
+    def_idx: &DefinitionIndex,
+    caller_type: &str,
+    candidate: u32,
+    callable: &CSharpCallableRecord,
+) -> bool {
+    csharp_definition_has_modifier(def_idx, candidate, "static")
+        || def_idx.csharp_semantics.strings.get(callable.qualified_parent)
+            .and_then(|parent| caller_type.strip_prefix(parent))
+            .is_some_and(|nested| nested.starts_with('.'))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CSharpNameMeaning {
+    MemberOfOtherType,
+    /// `Log Log`: the member leads to the same methods as the class.
+    MemberOfSameName,
+    NoKnownMember,
+}
+
+/// What `name` can mean in the calling type besides a class: a property, field or
+/// primary constructor parameter that the type inherits, declares in another part,
+/// or takes from an enclosing type.
+fn csharp_name_meaning(
+    def_idx: &DefinitionIndex,
+    caller_def_idx: u32,
+    name: &str,
+) -> CSharpNameMeaning {
+    let has_same_name = |member_type: &str| {
+        csharp_owner_name_matches(name, member_type.trim_end().trim_end_matches('?'))
+    };
+    let members: Vec<(&str, bool)> = def_idx.name_index.get(&name.to_lowercase())
+        .into_iter()
+        .flatten()
+        .filter_map(|&index| def_idx.definitions.get(index as usize))
+        .filter(|member| {
+            member.name == name
+                && matches!(member.kind, DefinitionKind::Property | DefinitionKind::Field)
+        })
+        .filter_map(|member| {
+            let member_type = member.signature.as_deref()
+                .and_then(|signature| signature.strip_suffix(name));
+            Some((member.parent.as_deref()?, member_type.is_some_and(has_same_name)))
+        })
+        .collect();
+
+    let mut meaning = CSharpNameMeaning::NoKnownMember;
+    for (_, caller_type) in csharp_enclosing_types(def_idx, caller_def_idx) {
+        let types = CSharpReceiverTypes::new(def_idx, &caller_type.name, true);
+        let declared = members.iter()
+            .filter(|(parent, _)| {
+                *parent == caller_type.name
+                    || types.inheritance(parent) == CSharpInheritance::Yes
+            })
+            .map(|(_, has_same_name)| *has_same_name);
+        let parameters = types.declarations()
+            .filter(|declaration| {
+                // Only a record turns the parameters into inherited properties.
+                declaration.name == caller_type.name || declaration.kind == DefinitionKind::Record
+            })
+            .filter_map(|declaration| {
+                super::csharp_receiver_types::primary_parameter_type(declaration, name)
+            })
+            .map(|parameter_type| has_same_name(&parameter_type));
+        for has_same_name in declared.chain(parameters) {
+            if !has_same_name {
+                return CSharpNameMeaning::MemberOfOtherType;
+            }
+            meaning = CSharpNameMeaning::MemberOfSameName;
+        }
+    }
+    meaning
+}
+
+fn csharp_definition_has_modifier(def_idx: &DefinitionIndex, candidate: u32, modifier: &str) -> bool {
+    def_idx.definitions.get(candidate as usize)
+        .is_some_and(|definition| definition.modifiers.iter().any(|value| value == modifier))
+}
+
+fn csharp_is_interface_member(def_idx: &DefinitionIndex, candidate: u32) -> bool {
+    csharp_candidate_owner(def_idx, candidate)
+        .and_then(|owner| def_idx.definitions.get(owner as usize))
+        .is_some_and(|owner| owner.kind == DefinitionKind::Interface)
 }
 
 /// Whether the text before the method name is the short name of the class that
@@ -5736,6 +6094,21 @@ fn csharp_receiver_names_declaring_type(
         def_idx.csharp_semantics.strings.get(callable.qualified_parent)
             .is_some_and(|parent| parent.rsplit('.').next() == Some(receiver))
     })
+}
+
+/// Same, but `Result.Target()` does not name `Result<T>`, and `Result<int>.Target()`
+/// does not name `Result`.
+fn csharp_receiver_names_owner(
+    def_idx: &DefinitionIndex,
+    call: &CallSite,
+    shape: &CSharpCallSiteShape,
+    candidate: u32,
+    callable: &CSharpCallableRecord,
+) -> bool {
+    let is_generic = shape.receiver_form == CSharpReceiverForm::NotAValue;
+    csharp_receiver_names_declaring_type(def_idx, call, callable)
+        && csharp_candidate_owner_is_generic(def_idx, candidate)
+            .is_none_or(|owner_is_generic| owner_is_generic == is_generic)
 }
 
 /// An extension method takes all its parameters as arguments only when the call
@@ -5937,7 +6310,7 @@ fn csharp_resolve_extension_call_with(
             .filter(|(candidate, _)| candidates.binary_search(candidate).is_ok())
             .all(|(_, callable)| {
                 csharp_extension_arguments_apply(
-                    def_idx, callable, shape, CSharpArgumentTypes::EqualOrObject,
+                    def_idx, callable, shape, CSharpArgumentTypes::Proven,
                 )
             });
     }
@@ -5978,22 +6351,33 @@ fn csharp_closest_extensions(
 enum CSharpArgumentTypes {
     /// Known argument types must equal the parameter types.
     Equal,
-    /// The parameter type can also be `object`, which accepts every argument.
-    EqualOrObject,
+    /// The argument types equal the parameter types or certainly convert to them.
+    Proven,
     /// Only argument types that cannot convert to the parameter type are rejected.
     MayConvert,
 }
 
+/// Whether the index proves that C# converts the argument implicitly.
+fn csharp_argument_converts(def_idx: &DefinitionIndex, argument: &str, parameter: &str) -> bool {
+    let is_predefined = super::csharp_receiver_types::is_predefined_type;
+    argument == parameter
+        || matches!(parameter, "System.Object" | "dynamic")
+        || super::csharp_receiver_types::is_implicit_numeric_conversion(argument, parameter)
+        || (!(is_predefined(argument) && is_predefined(parameter))
+            && matches!(
+                CSharpReceiverTypes::new(def_idx, argument, false)
+                    .fit(parameter, crate::definitions::CSharpExtensionParameter::Type),
+                CSharpExtensionFit::SameType | CSharpExtensionFit::BaseType
+            ))
+}
+
 fn csharp_argument_may_convert(argument: &str, parameter: &str) -> bool {
-    let is_numeric = |ty: &str| {
-        super::csharp_receiver_types::is_predefined_type(ty)
-            && !matches!(ty, "System.String" | "System.Boolean" | "System.Object")
-    };
     argument == parameter
         || parameter == "System.Object"
         || !super::csharp_receiver_types::is_predefined_type(argument)
         || !super::csharp_receiver_types::is_predefined_type(parameter)
-        || (is_numeric(argument) && is_numeric(parameter))
+        || super::csharp_receiver_types::is_implicit_numeric_conversion(argument, parameter)
+        || super::csharp_receiver_types::is_constant_numeric_conversion(argument, parameter)
 }
 
 fn csharp_candidate_applies(
@@ -6077,9 +6461,19 @@ fn csharp_arguments_apply(
                 return false;
             };
             if argument_types != CSharpArgumentTypes::Equal {
+                // A `ref`, `out` or `in` argument is a variable and does not convert.
+                let is_variable = argument.ref_kind != CSharpRefKind::None;
                 let accepts = |ty: &str| match argument_types {
+                    CSharpArgumentTypes::MayConvert if is_variable => {
+                        argument_type == ty
+                            || !super::csharp_receiver_types::is_predefined_type(argument_type)
+                            || !super::csharp_receiver_types::is_predefined_type(ty)
+                    }
                     CSharpArgumentTypes::MayConvert => csharp_argument_may_convert(argument_type, ty),
-                    _ => argument_type == ty || ty == "System.Object",
+                    _ if is_variable => {
+                        super::csharp_receiver_types::same_type_name(argument_type, ty)
+                    }
+                    _ => csharp_argument_converts(def_idx, argument_type, ty),
                 };
                 let element_type = parameter_type.strip_suffix("[]")
                     .filter(|_| parameter.is_params);
@@ -6202,22 +6596,33 @@ fn csharp_same_declaring_type(def_idx: &DefinitionIndex, left: u32, right: u32) 
     left == right || (is_plain_partial(left) && is_plain_partial(right))
 }
 
+/// Type declarations that contain the member.
+fn csharp_enclosing_types(
+    def_idx: &DefinitionIndex,
+    member: u32,
+) -> impl Iterator<Item = (u32, &DefinitionEntry)> {
+    def_idx.definitions.get(member as usize)
+        .and_then(|member| Some((member, def_idx.file_index.get(&member.file_id)?)))
+        .into_iter()
+        .flat_map(|(member, file_definitions)| {
+            file_definitions.iter()
+                .filter_map(|&index| Some((index, def_idx.definitions.get(index as usize)?)))
+                .filter(|(_, definition)| {
+                    matches!(
+                        definition.kind,
+                        DefinitionKind::Class
+                            | DefinitionKind::Struct
+                            | DefinitionKind::Record
+                            | DefinitionKind::Interface
+                    ) && definition.line_start <= member.line_start
+                        && definition.line_end >= member.line_end
+                })
+        })
+}
+
 /// Index of the innermost type declaration that contains the candidate.
 fn csharp_candidate_owner(def_idx: &DefinitionIndex, candidate: u32) -> Option<u32> {
-    let member = def_idx.definitions.get(candidate as usize)?;
-    let file_definitions = def_idx.file_index.get(&member.file_id)?;
-    file_definitions.iter().copied()
-        .filter_map(|index| Some((index, def_idx.definitions.get(index as usize)?)))
-        .filter(|(_, definition)| {
-            matches!(
-                definition.kind,
-                DefinitionKind::Class
-                    | DefinitionKind::Struct
-                    | DefinitionKind::Record
-                    | DefinitionKind::Interface
-            ) && definition.line_start <= member.line_start
-                && definition.line_end >= member.line_end
-        })
+    csharp_enclosing_types(def_idx, candidate)
         .min_by_key(|(_, definition)| definition.line_end.saturating_sub(definition.line_start))
         .map(|(index, _)| index)
 }
