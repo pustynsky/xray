@@ -334,10 +334,14 @@ fn format_and_sort_results(
         summary["maxResults"] = json!(params.max_results);
     }
     inject_branch_warning(&mut summary, ctx);
-    json!({
+    let mut output = json!({
         "files": results,
         "summary": summary
-    })
+    });
+    if params.count_only {
+        output["count"] = json!(match_count);
+    }
+    output
 }
 
 pub(crate) fn handle_xray_fast(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
