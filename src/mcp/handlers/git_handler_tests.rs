@@ -1284,6 +1284,42 @@ fn branch_status_output(repo: &std::path::Path, expected_ref: Option<&str>) -> V
 }
 
 #[test]
+fn test_branch_status_fetch_head_is_worktree_local() {
+    let (_temp, repo, head) = make_revision_status_repo();
+    let linked_temp = tempfile::tempdir().unwrap();
+    let linked = crate::canonicalize_test_root(linked_temp.path()).join("linked tree");
+    git_in(&repo, &["worktree", "add", "--detach", linked.to_str().unwrap(), "HEAD"]);
+
+    let fetch_path = |root: &Path| root.join(git_in(root, &["rev-parse", "--git-path", "FETCH_HEAD"]));
+    let main_fetch = fetch_path(&repo);
+    let linked_fetch = fetch_path(&linked);
+    assert_ne!(main_fetch, linked_fetch);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let set_fetch_time = |path: &Path, seconds: u64| {
+        std::fs::File::create(path).unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+    };
+    set_fetch_time(&main_fetch, now - 9000);
+    let main = branch_status_output(&repo, Some(&head));
+    assert_eq!(main["lastFetchTime"], format_timestamp((now - 9000) as i64));
+    assert_eq!(main["fetchAge"], "2 hours ago");
+    assert_eq!(main["fetchWarning"], "Last fetch: 2 hours ago");
+
+    let missing = branch_status_output(&linked, Some(&head));
+    assert_eq!(missing["lastFetchTime"], Value::Null);
+    assert_eq!(missing["fetchAge"], Value::Null);
+    assert_eq!(missing["fetchWarning"], "No FETCH_HEAD found. Run: git fetch origin");
+    assert!(!linked_fetch.exists());
+
+    set_fetch_time(&linked_fetch, now - 600);
+    let output = branch_status_output(&linked, Some(&head));
+    assert_eq!(output["lastFetchTime"], format_timestamp((now - 600) as i64));
+    assert_eq!(output["fetchAge"], "10 minutes ago");
+    assert_eq!(output["fetchWarning"], Value::Null);
+    assert_eq!(output["revisionMatches"], true);
+}
+
+#[test]
 fn test_branch_status_expected_ref_mismatch() {
     let (_temp, repo, expected_head) = make_revision_status_repo();
     let actual_head = commit_revision(&repo, "second\n", "second");

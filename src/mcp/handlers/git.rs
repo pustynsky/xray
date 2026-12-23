@@ -1628,7 +1628,12 @@ fn get_dirty_files(repo: &str) -> Vec<String> {
 
 /// Get fetch info: ISO timestamp, human-readable age, and warning if stale.
 fn get_fetch_info(repo: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let fetch_head = Path::new(repo).join(".git").join("FETCH_HEAD");
+    // Git may return a repo-relative path or an absolute path outside a linked worktree.
+    let fetch_head = match run_git_command(repo, &["rev-parse", "--git-path", "FETCH_HEAD"]) {
+        Ok(path) if !path.is_empty() => Path::new(repo).join(path),
+        Ok(_) => return (None, None, Some("Git returned an empty FETCH_HEAD path".to_string())),
+        Err(e) => return (None, None, Some(format!("Failed to resolve FETCH_HEAD: {e}"))),
+    };
     match std::fs::metadata(&fetch_head) {
         Ok(meta) => {
             match meta.modified() {
@@ -1651,7 +1656,10 @@ fn get_fetch_info(repo: &str) -> (Option<String>, Option<String>, Option<String>
                 Err(_) => (None, None, None),
             }
         }
-        Err(_) => (None, None, Some("No FETCH_HEAD found. Run: git fetch origin".to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (None, None, Some("No FETCH_HEAD found. Run: git fetch origin".to_string()))
+        }
+        Err(e) => (None, None, Some(format!("Failed to read FETCH_HEAD metadata: {e}"))),
     }
 }
 
