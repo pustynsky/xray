@@ -13,7 +13,7 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -197,7 +197,8 @@ pub(crate) fn dispatch_git_tool(
     ctx: &HandlerContext,
     tool_name: &str,
     arguments: &Value,
-) -> ToolCallResult {
+) -> (ToolCallResult, Duration) {
+    let start = Instant::now();
     let mut result = match tool_name {
         "xray_git_history" => handle_git_history(ctx, arguments, false),
         "xray_git_diff" => handle_git_history(ctx, arguments, true),
@@ -205,10 +206,10 @@ pub(crate) fn dispatch_git_tool(
         "xray_git_activity" => handle_git_activity(ctx, arguments),
         "xray_git_blame" => handle_git_blame(ctx, arguments),
         "xray_branch_status" => handle_branch_status(ctx, arguments),
-        _ => return ToolCallResult::error(format!("Unknown git tool: {}", tool_name)),
+        _ => ToolCallResult::error(format!("Unknown git tool: {}", tool_name)),
     };
     annotate_shallow_clone(&mut result, arguments);
-    result
+    (result, start.elapsed())
 }
 
 /// Inject a `shallowClone` field into successful git tool responses so

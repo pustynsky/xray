@@ -164,6 +164,100 @@ fn dispatch_git_json(ctx: &HandlerContext, tool: &str, args: Value) -> Value {
     serde_json::from_str(&result.content[0].text).unwrap()
 }
 
+fn assert_git_timing(output: &Value, metrics: bool) {
+    let summary = &output["summary"];
+    let inner = summary["searchTimeMs"].as_f64()
+        .unwrap_or_else(|| panic!("missing Git handler timing: {output}"));
+    assert!(inner.is_finite() && inner >= 0.0, "{summary}");
+    if let Some(elapsed) = summary["elapsedMs"].as_f64() {
+        assert!(elapsed <= inner, "{summary}");
+    }
+    if metrics {
+        let total = summary["totalTimeMs"].as_f64().expect("outer dispatch timing");
+        assert!(inner <= total, "{summary}");
+    } else {
+        assert!(summary.get("totalTimeMs").is_none(), "{summary}");
+    }
+}
+
+#[test]
+fn test_git_timing_success_and_handler_errors() {
+    let (_temp, repo) = make_rename_history_repo();
+    let mut ctx = make_fixture_ctx(&repo);
+    for metrics in [false, true] {
+        ctx.metrics = metrics;
+        for (tool, args, payload) in [
+            ("xray_git_history", json!({"repo": repo, "file": "final.txt"}), "commits"),
+            ("xray_git_diff", json!({"repo": repo, "file": "final.txt"}), "commits"),
+            ("xray_git_authors", json!({"repo": repo}), "authors"),
+            ("xray_git_activity", json!({"repo": repo}), "activity"),
+            ("xray_git_blame", json!({"repo": repo, "file": "final.txt", "startLine": 1}), "blame"),
+            ("xray_branch_status", json!({"repo": repo}), "currentBranch"),
+        ] {
+            let output = dispatch_git_json(&ctx, tool, args);
+            assert!(!output[payload].is_null(), "{tool}: {output}");
+            assert!(output["summary"]["elapsedMs"].is_number(), "{output}");
+            assert_git_timing(&output, metrics);
+            if tool == "xray_git_history" {
+                assert_cached_history_contract(&output);
+            }
+            if tool == "xray_branch_status" {
+                let phases = output["summary"]["subTimings"].as_object().unwrap();
+                let elapsed = output["summary"]["elapsedMs"].as_f64().unwrap();
+                assert!(!phases.is_empty());
+                assert!(phases.values().all(|phase| phase.as_f64().unwrap() <= elapsed));
+            }
+        }
+
+        let result = dispatch_tool(&ctx, "xray_git_blame", &json!({
+            "repo": repo, "file": "final.txt", "startLine": 0,
+        }));
+        assert!(result.is_error);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["error"], "startLine must be >= 1");
+        assert!(output["summary"].get("elapsedMs").is_none());
+        assert_git_timing(&output, metrics);
+    }
+}
+
+#[test]
+fn test_git_timing_follow_empty_and_stale_cache_fallback() {
+    let (_temp, repo) = make_rename_history_repo();
+    let mut ctx = make_fixture_ctx(&repo);
+    ctx.metrics = true;
+
+    let followed = dispatch_git_json(&ctx, "xray_git_history", json!({
+        "repo": repo, "file": "final.txt", "noCache": true,
+    }));
+    assert_followed_history_contract(&followed);
+    assert_eq!(history_messages(&followed), [
+        "rename middle to final", "rename original to middle", "add original",
+    ]);
+    assert_git_timing(&followed, true);
+
+    let args = json!({"repo": repo, "file": "final.txt", "author": "New Author"});
+    let empty = dispatch_git_json(&ctx, "xray_git_history", args.clone());
+    assert_cached_history_contract(&empty);
+    assert_eq!(empty["commits"], json!([]));
+    assert!(empty.get("warning").is_none(), "{empty}");
+    assert_git_timing(&empty, true);
+
+    std::fs::write(repo.join("final.txt"), "new content\n").unwrap();
+    commit_fixture(&repo, "New Author", "new@example.com", "edit after cache build");
+    let fallback = dispatch_git_json(&ctx, "xray_git_history", args);
+    assert_followed_history_contract(&fallback);
+    assert_eq!(history_messages(&fallback), ["edit after cache build"]);
+    assert_git_timing(&fallback, true);
+
+    let never_tracked = dispatch_git_json(&ctx, "xray_git_history", json!({
+        "repo": repo, "file": "never-tracked.txt", "noCache": true,
+    }));
+    assert_followed_history_contract(&never_tracked);
+    assert_eq!(never_tracked["commits"], json!([]));
+    assert!(never_tracked["warning"].as_str().unwrap().contains("File never tracked in git"));
+    assert_git_timing(&never_tracked, true);
+}
+
 fn history_messages(output: &Value) -> Vec<String> {
     output["commits"]
         .as_array()

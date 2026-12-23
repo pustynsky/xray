@@ -1683,12 +1683,24 @@ pub(crate) fn tool_result_output(result: &ToolCallResult) -> Option<Value> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn inject_response_guidance_with_args(
     result: ToolCallResult,
     tool_name: &str,
     indexed_ext: &str,
     ctx: &super::HandlerContext,
     invocation_args: Option<&Value>,
+) -> ToolCallResult {
+    inject_response_guidance_with_timing(result, tool_name, indexed_ext, ctx, invocation_args, None)
+}
+
+pub(crate) fn inject_response_guidance_with_timing(
+    result: ToolCallResult,
+    tool_name: &str,
+    indexed_ext: &str,
+    ctx: &super::HandlerContext,
+    invocation_args: Option<&Value>,
+    git_search_time: Option<Duration>,
 ) -> ToolCallResult {
     let was_error = result.is_error;
     let mut output = match tool_result_output(&result) {
@@ -1736,6 +1748,9 @@ pub(crate) fn inject_response_guidance_with_args(
     };
 
     if let Some(summary) = output.get_mut("summary").and_then(|v| v.as_object_mut()) {
+        if let Some(elapsed) = git_search_time {
+            summary.insert("searchTimeMs".to_string(), json!((elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0));
+        }
         if let Some(query) = context_query { summary.insert("nextStepQuery".to_string(), query); }
         summary.insert("policyReminder".to_string(), json!(build_policy_reminder(indexed_ext)));
         if let Some(hint) = context_hint {

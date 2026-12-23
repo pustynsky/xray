@@ -1852,6 +1852,18 @@ Five MCP tools for querying git history, plus `xray_branch_status` for the curre
 
 Default cached history is intentionally direct-path, not rename-followed history. Cache-backed tools report `source="git-cache"` and identify the detected default-branch snapshot with `cacheBranch` and `cacheHead`; when no conventional default branch exists, `cacheBranch` is the fallback ref `HEAD`. Their CLI fallbacks report `source="git-cli"` and omit cache revision fields. History summaries additionally report `lineage="direct-path"`, `safeForFullHistory=false`, and `totalCommitsExact=false` for cache results. CLI history reports `lineage="follow"` and `safeForFullHistory=true`.
 
+### Response timings
+
+| Summary field | What it measures |
+|---|---|
+| `searchTimeMs` | Time inside the Git handler dispatch, including handler validation, cache work, CLI fallback, empty-result checks, and shallow-clone annotation. Present without `--metrics`, including on empty results and handler errors. |
+| `elapsedMs` | Existing, path-specific timer on successful results. It measures the selected cache lookup, CLI operation, or branch-status work, not the entire handler; its boundaries vary by path. |
+| `subTimings` | Individual phases of `xray_branch_status` within its `elapsedMs` window. These timings are rounded separately and need not sum to `elapsedMs` or `searchTimeMs`. |
+| `totalTimeMs` | With `--metrics`, wall time from MCP tool dispatch to metrics injection, before final response rendering and transport. For a response from a Git handler, `searchTimeMs <= totalTimeMs`. |
+
+Requests rejected before a Git handler runs (for example, strict argument checking)
+retain the general dispatch diagnostics; they have no Git-specific timing.
+
 ### Parameters (shared across git tools)
 
 | Parameter    | Type   | Required | Description |

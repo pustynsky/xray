@@ -23,7 +23,7 @@ mod xml_on_demand;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tracing::{info, warn};
@@ -1264,8 +1264,8 @@ pub fn dispatch_tool(
 ) -> ToolCallResult {
     let dispatch_start = Instant::now();
     tracing::info!(tool = tool_name, "[dispatch-trace] dispatch entered");
-    let (result, unknown_args_report) = dispatch_inner(ctx, tool_name, arguments);
-    finalize_response(result, ctx, tool_name, arguments, dispatch_start, unknown_args_report)
+    let (result, unknown_args_report, git_search_time) = dispatch_inner(ctx, tool_name, arguments);
+    finalize_response(result, ctx, tool_name, arguments, dispatch_start, unknown_args_report, git_search_time)
 }
 
 /// All gate checks + handler dispatch. May `return` early from any gate —
@@ -1274,7 +1274,7 @@ fn dispatch_inner(
     ctx: &HandlerContext,
     tool_name: &str,
     arguments: &Value,
-) -> (ToolCallResult, Option<arg_validation::UnknownArgsReport>) {
+) -> (ToolCallResult, Option<arg_validation::UnknownArgsReport>, Option<Duration>) {
     // Workspace gate: always-available tools bypass the workspace check
     let is_workspace_independent = matches!(tool_name,
         "xray_info" | "xray_help" | "xray_reindex" | "xray_reindex_definitions"
@@ -1295,7 +1295,7 @@ fn dispatch_inner(
                     "serverDir": ws.dir,
                     "workspaceStatus": "unresolved"
                 });
-                return (ToolCallResult::error(error_msg.to_string()), None);
+                return (ToolCallResult::error(error_msg.to_string()), None, None);
             }
             WorkspaceStatus::Reindexing => {
                 let error_msg = serde_json::json!({
@@ -1305,7 +1305,7 @@ fn dispatch_inner(
                     "serverDir": ws.dir,
                     "workspaceStatus": "reindexing"
                 });
-                return (ToolCallResult::error(error_msg.to_string()), None);
+                return (ToolCallResult::error(error_msg.to_string()), None, None);
             }
             WorkspaceStatus::Resolved => { /* proceed */ }
         }
@@ -1316,10 +1316,10 @@ fn dispatch_inner(
     // they need to run even when ready=false (e.g., after workspace switch).
     // Their concurrent build protection uses content_building/def_building flags.
     if requires_def_index(tool_name) && !ctx.def_ready.load(Ordering::Acquire) {
-        return (build_index_not_ready_response(ctx, "definition"), None);
+        return (build_index_not_ready_response(ctx, "definition"), None, None);
     }
     if requires_content_index(ctx, tool_name) && !ctx.content_ready.load(Ordering::Acquire) {
-        return (build_index_not_ready_response(ctx, "content"), None);
+        return (build_index_not_ready_response(ctx, "content"), None, None);
     }
 
     // Strict args validation: detect unknown/aliased keys before dispatch.
@@ -1333,7 +1333,7 @@ fn dispatch_inner(
     {
         // Return None for unknown_args: strict_error_response already embeds
         // the full warning — inject_warning would duplicate it.
-        return (arg_validation::strict_error_response(tool_name, rep), None);
+        return (arg_validation::strict_error_response(tool_name, rep), None, None);
     }
 
     let result = match tool_name {
@@ -1348,12 +1348,13 @@ fn dispatch_inner(
         "xray_help" => handle_xray_help(ctx, arguments),
         // Git history tools
         "xray_git_history" | "xray_git_diff" | "xray_git_authors" | "xray_git_activity" | "xray_git_blame" | "xray_branch_status" => {
-            git::dispatch_git_tool(ctx, tool_name, arguments)
+            let (result, elapsed) = git::dispatch_git_tool(ctx, tool_name, arguments);
+            return (result, unknown_args_report, Some(elapsed));
         }
-        _ => return (ToolCallResult::error(format!("Unknown tool: {}", tool_name)), None),
+        _ => return (ToolCallResult::error(format!("Unknown tool: {}", tool_name)), None, None),
     };
 
-    (result, unknown_args_report)
+    (result, unknown_args_report, None)
 }
 
 /// Response pipeline: guidance → unknown-args warning → metrics/truncation → optional guidance prefix.
@@ -1365,6 +1366,7 @@ fn finalize_response(
     arguments: &Value,
     dispatch_start: Instant,
     unknown_args_report: Option<arg_validation::UnknownArgsReport>,
+    git_search_time: Option<Duration>,
 ) -> ToolCallResult {
     // Guidance injection: adaptive policy reminder, nextStepHint, workspace metadata.
     let was_error = result.is_error;
@@ -1372,12 +1374,13 @@ fn finalize_response(
         ctx.policy_reminder_mode,
         utils::current_unix_time_secs(),
     );
-    let result = utils::inject_response_guidance_with_args(
+    let result = utils::inject_response_guidance_with_timing(
         result,
         tool_name,
         &ctx.server_ext,
         ctx,
         Some(arguments),
+        git_search_time,
     );
     let result = if was_error {
         ToolCallResult { is_error: true, ..result }
