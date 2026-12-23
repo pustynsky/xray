@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Separate callers with the same name and line.** When two methods in different
+  files had the same class name, method name and start line, `xray_callers` showed
+  only one of them, listed the call lines of both under it, and still reported a
+  complete answer. Each method is now a separate node with its own file and call
+  lines, also with `direction=down`
+  ([#589](https://github.com/pustynsky/xray/issues/589)). Deeper levels of
+  `direction=up` in C# are still searched by class name, so they appear under only
+  one of these methods.
+
 - **Stable candidates for ambiguous C# calls.** `xray_callers` shows at most 10
   candidates of an ambiguous call, but did not say when it left some out, and
   `direction=down` could show a different set after the index was rebuilt

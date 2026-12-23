@@ -1,5 +1,6 @@
 //! xray_callers handler: call tree building (up/down).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -1637,7 +1638,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         let mut builder = CallerTreeBuilder {
             ctx: &caller_ctx,
             max_depth,
-            visited: HashSet::new(),
+            visited: VisitedMethods::default(),
             file_cache,
             total_body_lines_emitted,
             root_accounted_callers: HashSet::new(),
@@ -1668,12 +1669,6 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
             )
         };
 
-        // CALL-005: dedup is only needed when resolveInterfaces=true, which is
-        // the only path that can produce duplicate root-level callers (the same
-        // caller found through multiple interface implementations). Without
-        // interface resolution the builder cannot emit duplicates, so the O(N)
-        // walk + per-node `format!()` allocations are pure waste on the hot path.
-        let tree = if resolve_interfaces { dedup_caller_tree(tree) } else { tree };
         let ambiguous_references = count_nodes_by_kind(&tree, "ambiguousCaller");
         let total_top_level_roots = builder.root_total_candidates;
         let full_body_lines_available = if include_body {
@@ -1884,7 +1879,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         let mut builder = CalleeTreeBuilder {
             ctx: &caller_ctx,
             max_depth,
-            visited: HashSet::new(),
+            visited: VisitedMethods::default(),
             file_cache,
             total_body_lines_emitted,
             total_limit_hit: false,
@@ -2262,7 +2257,7 @@ fn handle_multi_method_callers(
             let mut builder = CallerTreeBuilder {
                 ctx: &caller_ctx,
                 max_depth,
-                visited: HashSet::new(),
+                visited: VisitedMethods::default(),
                 file_cache,
                 total_body_lines_emitted,
                 root_accounted_callers: HashSet::new(),
@@ -2312,8 +2307,6 @@ fn handle_multi_method_callers(
             };
             file_cache = builder.file_cache;
             total_body_lines_emitted = builder.total_body_lines_emitted;
-            // CALL-005: only dedup when resolveInterfaces=true (see single-method handler).
-            let tree = if resolve_interfaces { dedup_caller_tree(tree) } else { tree };
             let method_nodes = node_count.load(std::sync::atomic::Ordering::Relaxed);
             total_nodes_all += method_nodes;
 
@@ -2394,7 +2387,7 @@ fn handle_multi_method_callers(
             let mut builder = CalleeTreeBuilder {
                 ctx: &caller_ctx,
                 max_depth,
-                visited: HashSet::new(),
+                visited: VisitedMethods::default(),
                 file_cache,
                 total_body_lines_emitted,
                 total_limit_hit: false,
@@ -2848,40 +2841,42 @@ fn build_grep_references(
 
 // ─── Internal helpers ───────────────────────────────────────────────
 
-fn caller_output_identity(
-    caller_name: &str,
-    caller_parent: Option<&str>,
-    caller_line: u32,
-    file_path: &str,
-) -> String {
-    let file_name = Path::new(file_path)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("?");
-    format!(
-        "{}.{}.{}.{}",
-        caller_parent.unwrap_or("?"),
-        caller_name,
-        file_name,
-        caller_line,
-    )
+/// Methods already expanded in one call tree.
+///
+/// A key without a definition covers every method with that key. Otherwise only the
+/// listed definitions are covered, because the key (class, method and line) can be
+/// the same for methods in different files.
+#[derive(Default)]
+struct VisitedMethods(HashMap<String, Option<HashSet<u32>>>);
+
+impl VisitedMethods {
+    /// Returns `false` if the method was already expanded.
+    fn insert(&mut self, key: String, definition: Option<u32>) -> bool {
+        match self.0.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(definition.map(|index| HashSet::from([index])));
+                true
+            }
+            Entry::Occupied(mut entry) => match (entry.get_mut(), definition) {
+                (Some(definitions), Some(index)) => definitions.insert(index),
+                _ => false,
+            },
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.values().map(|definitions| definitions.as_ref().map_or(1, HashSet::len)).sum()
+    }
 }
 
-/// Remove duplicate nodes from the caller tree (can occur with resolveInterfaces
-/// when the same caller is found through multiple interface implementations).
-fn dedup_caller_tree(tree: Vec<Value>) -> Vec<Value> {
-    let mut seen: HashSet<String> = HashSet::new();
-    tree.into_iter()
-        .filter(|node| {
-            let key = caller_output_identity(
-                node.get("method").and_then(|v| v.as_str()).unwrap_or("?"),
-                node.get("class").and_then(|v| v.as_str()),
-                node.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                node.get("file").and_then(|v| v.as_str()).unwrap_or("?"),
-            );
-            seen.insert(key)
+fn is_typescript_definition(def_idx: &DefinitionIndex, definition: u32) -> bool {
+    def_idx.definitions.get(definition as usize)
+        .and_then(|definition| def_idx.files.get(definition.file_id as usize))
+        .and_then(|file| Path::new(file).extension())
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("ts") || extension.eq_ignore_ascii_case("tsx")
         })
-        .collect()
 }
 
 /// CALL-V-001: build the lowercase lookup map from
@@ -3182,10 +3177,11 @@ fn resolve_parent_file_ids(
 struct CallerTreeBuilder<'a> {
     ctx: &'a CallerTreeContext<'a>,
     max_depth: usize,
-    visited: HashSet<String>,
+    visited: VisitedMethods,
     file_cache: HashMap<String, Option<super::utils::BodySource>>,
     total_body_lines_emitted: usize,
-    root_accounted_callers: HashSet<String>,
+    /// Callers already counted at the root. Interface expansion can find them again.
+    root_accounted_callers: HashSet<u32>,
     total_limit_hit: bool,
     tests_found: Vec<Value>,
     /// MINOR-7: counts callers dropped by per-level `maxCallersPerLevel` truncation.
@@ -4261,13 +4257,16 @@ impl CallerTreeBuilder<'_> {
         } else {
             format!("{}.{}", method_lower, target_line.unwrap_or(0))
         };
-        let visited_key = if current_depth == 0 {
-            self.visited.insert(visited_key.clone());
-            format!("root:{visited_key}")
+        // Only TypeScript recursion passes the exact caller. Other languages recurse by name.
+        let visited_definition = root_definition
+            .filter(|&definition| is_typescript_definition(self.ctx.def_idx, definition));
+        let first_visit = if current_depth == 0 {
+            self.visited.insert(visited_key.clone(), visited_definition);
+            self.visited.insert(format!("root:{visited_key}"), None)
         } else {
-            visited_key
+            self.visited.insert(visited_key, visited_definition)
         };
-        if !self.visited.insert(visited_key) {
+        if !first_visit {
             return Vec::new();
         }
 
@@ -4303,8 +4302,8 @@ impl CallerTreeBuilder<'_> {
             ambiguous_candidates: Vec<u32>,
         }
 
-        let mut caller_map: HashMap<String, CallerInfo> = HashMap::new();
-        let mut caller_order: Vec<String> = Vec::new(); // preserve insertion order
+        let mut caller_map: HashMap<u32, CallerInfo> = HashMap::new();
+        let mut caller_order: Vec<u32> = Vec::new(); // preserve insertion order
 
         // Safety cap: collect more callers than needed so we can sort test vs non-test
         // before truncating. This avoids scanning ALL postings for popular tokens.
@@ -4426,14 +4425,8 @@ impl CallerTreeBuilder<'_> {
                     continue;
                 }
 
-                let caller_key = format!("{}.{}.{}",
-                    caller_parent.as_deref().unwrap_or("?"),
-                    caller_name,
-                    caller_line
-                );
-
                 let is_ambiguous = !ambiguous_candidates.is_empty();
-                if let Some(existing) = caller_map.get_mut(&caller_key) {
+                if let Some(existing) = caller_map.get_mut(&caller_di) {
                     let call_sites = if is_ambiguous {
                         &mut existing.ambiguous_call_sites
                     } else {
@@ -4447,8 +4440,8 @@ impl CallerTreeBuilder<'_> {
                     existing.ambiguous_candidates.dedup();
                 } else {
                     if caller_map.len() >= collection_limit { continue; }
-                    caller_order.push(caller_key.clone());
-                    caller_map.insert(caller_key, CallerInfo {
+                    caller_order.push(caller_di);
+                    caller_map.insert(caller_di, CallerInfo {
                         name: caller_name,
                         parent: caller_parent,
                         line: caller_line,
@@ -4474,34 +4467,16 @@ impl CallerTreeBuilder<'_> {
         }
 
         if current_depth == 0 {
-            caller_order.retain(|caller_key| {
-                let info = &caller_map[caller_key];
-                let identity = caller_output_identity(
-                    &info.name,
-                    info.parent.as_deref(),
-                    info.line,
-                    &info.file_path,
-                );
-                !self.root_accounted_callers.contains(&identity)
-            });
-            for caller_key in &caller_order {
-                let info = &caller_map[caller_key];
-                self.root_accounted_callers.insert(caller_output_identity(
-                    &info.name,
-                    info.parent.as_deref(),
-                    info.line,
-                    &info.file_path,
-                ));
-            }
+            caller_order.retain(|&caller_di| self.root_accounted_callers.insert(caller_di));
         }
 
         // Phase 1.5: Sort callers — non-test first (primary), popularity DESC (secondary)
         // Then truncate to max_callers_per_level (with impactAnalysis exception for tests)
         // C2 fix: Precache popularity scores to avoid O(n log n) string allocations in sort closure
-        let popularity_cache: HashMap<String, usize> = caller_order.iter()
+        let popularity_cache: HashMap<u32, usize> = caller_order.iter()
             .map(|key| {
                 let info = &caller_map[key];
-                (key.clone(), caller_popularity(self.ctx.content_index, &info.name))
+                (*key, caller_popularity(self.ctx.content_index, &info.name))
             })
             .collect();
         caller_order.sort_by(|a, b| {
@@ -4535,10 +4510,10 @@ impl CallerTreeBuilder<'_> {
             if non_test_end > max_per_level {
                 self.per_level_dropped += non_test_end - max_per_level;
                 // Too many non-test callers: truncate non-test portion, keep all tests
-                let tests: Vec<String> = caller_order.split_off(max_per_level);
+                let tests: Vec<u32> = caller_order.split_off(max_per_level);
                 // tests now contains: remaining non-test (if any) + all test callers
                 // We need to keep only test callers from `tests`
-                let test_keys: Vec<String> = tests.into_iter()
+                let test_keys: Vec<u32> = tests.into_iter()
                     .filter(|k| is_test_caller(self.ctx.def_idx, caller_map[k].di, &caller_map[k].file_path))
                     .collect();
                 caller_order.extend(test_keys);
@@ -4660,19 +4635,8 @@ impl CallerTreeBuilder<'_> {
             // Recurse with the CALLER's parent class as the class filter.
             let mut next_chain = call_chain.to_vec();
             next_chain.push(info.name.clone());
-            let recursive_root = self
-                .ctx
-                .def_idx
-                .definitions
-                .get(info.di as usize)
-                .and_then(|definition| self.ctx.def_idx.files.get(definition.file_id as usize))
-                .and_then(|file| Path::new(file).extension())
-                .and_then(|extension| extension.to_str())
-                .filter(|extension| {
-                    extension.eq_ignore_ascii_case("ts")
-                        || extension.eq_ignore_ascii_case("tsx")
-                })
-                .map(|_| info.di);
+            let recursive_root = Some(info.di)
+                .filter(|&definition| is_typescript_definition(self.ctx.def_idx, definition));
             let sub_callers = self.build_with_root(
                 &info.name,
                 info.parent.as_deref(),
@@ -4734,7 +4698,7 @@ impl CallerTreeBuilder<'_> {
                 } else {
                     let dedup_key =
                         format!("iface_expand:{}:{}", pc.to_lowercase(), method_lower);
-                    self.visited.insert(dedup_key)
+                    self.visited.insert(dedup_key, None)
                 }
             } else {
                 false
@@ -5053,7 +5017,7 @@ fn count_nodes_by_kind(nodes: &[Value], node_kind: &str) -> usize {
 struct CalleeTreeBuilder<'a> {
     ctx: &'a CallerTreeContext<'a>,
     max_depth: usize,
-    visited: HashSet<String>,
+    visited: VisitedMethods,
     file_cache: HashMap<String, Option<super::utils::BodySource>>,
     total_body_lines_emitted: usize,
     total_limit_hit: bool,
@@ -5131,13 +5095,14 @@ impl CalleeTreeBuilder<'_> {
             .map(|definition| definition.line_start)
             .or_else(|| find_target_line(def_idx, &method_lower, class_filter));
 
-        // Use class.method.line as visit key to distinguish overloads
+        // Use class.method.line as visit key to distinguish overloads. The definition
+        // separates methods with the same key in different files.
         let visit_key = if let Some(cls) = class_filter {
             format!("{}.{}.{}", cls.to_lowercase(), method_lower, target_line.unwrap_or(0))
         } else {
             format!("{}.{}", method_lower, target_line.unwrap_or(0))
         };
-        if !self.visited.insert(visit_key) {
+        if !self.visited.insert(visit_key, root_definition) {
             return Vec::new();
         }
 
@@ -5184,7 +5149,8 @@ impl CalleeTreeBuilder<'_> {
         }
 
         let mut callees: Vec<Value> = Vec::new();
-        let mut seen_callees: HashSet<String> = HashSet::new();
+        let mut seen_callees: HashSet<u32> = HashSet::new();
+        let mut seen_ambiguous_calls: HashSet<(u32, &str, u32)> = HashSet::new();
         let mut level_candidates_seen = 0usize;
 
         'methods: for &method_di in &method_def_indices {
@@ -5227,18 +5193,18 @@ impl CalleeTreeBuilder<'_> {
                     CSharpCallResolution::Ambiguous(candidates) => {
                         let shape = def_idx.csharp_semantics.call_shape(method_di, call_ordinal);
                         let source_start = shape.map(|value| value.source_start).unwrap_or(call.line);
-                        let callee_key = format!("ambiguous.{}.{}", call.method_name, source_start);
-                        if seen_callees.contains(&callee_key) {
+                        let call_key = (method_di, call.method_name.as_str(), source_start);
+                        if seen_ambiguous_calls.contains(&call_key) {
                             continue;
                         }
                         if level_candidates_seen >= limits.max_callers_per_level {
-                            seen_callees.insert(callee_key);
+                            seen_ambiguous_calls.insert(call_key);
                             self.per_level_dropped += 1;
                             continue;
                         }
                         let candidate_position = level_candidates_seen;
                         level_candidates_seen += 1;
-                        seen_callees.insert(callee_key);
+                        seen_ambiguous_calls.insert(call_key);
                         if !self.select_root_candidate(current_depth, candidate_position) {
                             continue;
                         }
@@ -5293,21 +5259,15 @@ impl CalleeTreeBuilder<'_> {
                         continue;
                     }
 
-                    let callee_key = format!("{}.{}.{}",
-                        callee_def.parent.as_deref().unwrap_or("?"),
-                        callee_def.name,
-                        callee_def.line_start
-                    );
-
-                    if seen_callees.contains(&callee_key) { continue; }
+                    if seen_callees.contains(&callee_di) { continue; }
                     if level_candidates_seen >= limits.max_callers_per_level {
-                        seen_callees.insert(callee_key);
+                        seen_callees.insert(callee_di);
                         self.per_level_dropped += 1;
                         continue;
                     }
                     let candidate_position = level_candidates_seen;
                     level_candidates_seen += 1;
-                    seen_callees.insert(callee_key);
+                    seen_callees.insert(callee_di);
                     if !self.select_root_candidate(current_depth, candidate_position) {
                         continue;
                     }

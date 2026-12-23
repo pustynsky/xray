@@ -541,7 +541,7 @@ fn test_prefilter_does_not_expand_by_base_types() {
     };
 
     // --- Run build_caller_tree ---
-    let visited = HashSet::new();
+    let visited = VisitedMethods::default();
     let limits = CallerLimits {
         max_callers_per_level: 50,
         max_total_nodes: 200,
@@ -664,7 +664,7 @@ fn test_callee_tree_depth2_no_cross_class_pollution() {
     ]);
 
     let def_idx = make_def_index(definitions, method_calls);
-    let visited = HashSet::new();
+    let visited = VisitedMethods::default();
     let limits = CallerLimits { max_callers_per_level: 50, max_total_nodes: 200 };
     let node_count = AtomicUsize::new(0);
 
@@ -2506,7 +2506,7 @@ fn test_caller_tree_preserves_class_filter_during_recursion() {
     };
 
     // --- Run build_caller_tree with depth=3 ---
-    let visited = HashSet::new();
+    let visited = VisitedMethods::default();
     let limits = CallerLimits { max_callers_per_level: 50, max_total_nodes: 200 };
     let node_count = AtomicUsize::new(0);
 
@@ -2915,7 +2915,7 @@ fn test_sql_callee_tree_exec_dependencies() {
         ..Default::default()
     };
 
-    let visited = HashSet::new();
+    let visited = VisitedMethods::default();
     let limits = CallerLimits { max_callers_per_level: 50, max_total_nodes: 200 };
     let node_count = AtomicUsize::new(0);
 
@@ -3039,7 +3039,7 @@ fn test_sql_caller_tree_who_calls_sp() {
         ..Default::default()
     };
 
-    let visited = HashSet::new();
+    let visited = VisitedMethods::default();
     let limits = CallerLimits { max_callers_per_level: 50, max_total_nodes: 200 };
     let node_count = AtomicUsize::new(0);
 
@@ -3156,7 +3156,7 @@ fn test_sql_function_definition_is_not_reported_as_unscoped_self_caller() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 3,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -3479,7 +3479,7 @@ END
     let mut caller_builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 3,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -3500,7 +3500,7 @@ END
     let mut masked_exec_builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 3,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -3534,7 +3534,7 @@ END
         let mut quoted_caller_builder = CallerTreeBuilder {
             ctx: &caller_ctx,
             max_depth: 3,
-            visited: HashSet::new(),
+            visited: VisitedMethods::default(),
             file_cache: HashMap::new(),
             total_body_lines_emitted: 0,
             root_accounted_callers: HashSet::new(),
@@ -3569,7 +3569,7 @@ END
         let mut quoted_callee_builder = CalleeTreeBuilder {
             ctx: &caller_ctx,
             max_depth: 3,
-            visited: HashSet::new(),
+            visited: VisitedMethods::default(),
             file_cache: HashMap::new(),
             total_body_lines_emitted: 0,
             total_limit_hit: false,
@@ -3592,7 +3592,7 @@ END
     let mut recursive_caller_builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 3,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -3618,7 +3618,7 @@ END
     let mut collision_builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 3,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -3643,7 +3643,7 @@ END
     let mut spatial_collision_builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 3,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -3667,7 +3667,7 @@ END
     let mut callee_builder = CalleeTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 3,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         total_limit_hit: false,
@@ -4454,7 +4454,7 @@ fn test_impact_analysis_finds_test_methods() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 5,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -4509,7 +4509,7 @@ fn test_impact_analysis_finds_test_methods() {
     let mut production_builder = CallerTreeBuilder {
         ctx: &production_ctx,
         max_depth: 5,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -4636,7 +4636,7 @@ fn test_impact_analysis_non_test_method_recurses_normally() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 5,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -5906,7 +5906,7 @@ fn test_per_level_truncation_reports_dropped_count() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 1,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -6003,7 +6003,7 @@ fn test_per_level_truncation_not_set_when_under_limit() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 1,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -7017,7 +7017,7 @@ fn test_impact_analysis_cap_sets_truncation_flag_when_collection_capped() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 1,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -7067,7 +7067,7 @@ fn test_impact_analysis_bounded_collection_starves_late_test_callers() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 1,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -7127,7 +7127,7 @@ fn test_impact_analysis_with_class_filter_avoids_starvation() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 1,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -7309,7 +7309,7 @@ fn test_mid_tree_iface_expansion_finds_caller_through_sibling_impl() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 2,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -7354,7 +7354,7 @@ fn test_mid_tree_iface_expansion_finds_caller_through_sibling_impl() {
     let mut builder_off = CallerTreeBuilder {
         ctx: &caller_ctx_off,
         max_depth: 2,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -7393,7 +7393,7 @@ fn test_mid_tree_iface_expansion_finds_caller_through_sibling_impl() {
     let mut builder_d1 = CallerTreeBuilder {
         ctx: &caller_ctx_d1,
         max_depth: 1,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
@@ -7556,7 +7556,7 @@ fn test_root_iface_expansion_honors_visible_depth_budget() {
     let mut builder = CallerTreeBuilder {
         ctx: &caller_ctx,
         max_depth: 2,
-        visited: HashSet::new(),
+        visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
         total_body_lines_emitted: 0,
         root_accounted_callers: HashSet::new(),
