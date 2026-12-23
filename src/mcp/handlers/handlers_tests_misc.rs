@@ -1902,18 +1902,18 @@ fn test_xray_info_worker_panics_shows_degraded() {
 fn test_xray_info_no_degraded_when_no_panics() {
     use super::handlers_test_utils::make_empty_ctx;
     let ctx = make_empty_ctx();
+    ctx.index.write().unwrap().files.push("healthy.rs".to_string());
+    ctx.content_ready.store(true, std::sync::atomic::Ordering::Release);
     let result = dispatch_tool(&ctx, "xray_info", &json!({}));
-    assert!(!result.is_error);
+    assert!(!result.is_error, "{}", result.content[0].text);
     let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
     let indexes = output["indexes"].as_array().unwrap();
-    let content_idx = indexes.iter().find(|i| i["type"] == "content");
-    if let Some(ci) = content_idx {
-        // When workerPanics == 0, degraded field should be absent or false
-        assert!(
-            ci["degraded"].is_null() || ci["degraded"] == false,
-            "degraded must be absent or false when workerPanics == 0"
-        );
-    }
+    let content: Vec<_> = indexes.iter().filter(|i| i["type"] == "content").collect();
+    assert_eq!(content.len(), 1, "{indexes:?}");
+    let ci = content[0];
+    assert_eq!(ci["files"], 1);
+    assert!(ci.get("workerPanics").is_none_or(|n| n == 0), "{ci}");
+    assert!(ci.get("degraded").is_none_or(|flag| flag == false), "{ci}");
 }
 
 

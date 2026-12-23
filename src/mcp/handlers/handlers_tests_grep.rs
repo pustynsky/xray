@@ -3853,33 +3853,23 @@ fn test_grep_path_separators_across_modes_and_exclusions() {
 
 #[test]
 fn test_grep_file_filter_substring_basename_matches_includes_siblings() {
-    // file='Service.cs' is a SUBSTRING filter (not exact). The basename
-    // substring "service.cs" appears in `Service.cs`, `MyService.cs`,
-    // `OldService.cs`, etc., so all of them are accepted — this is
-    // documented contract, not a bug. Use the dir=<file> auto-convert
-    // form (covered separately) when you want exact-file scoping.
-    let (ctx, tmp) = make_e2e_substring_ctx();
-    let result = handle_xray_grep(&ctx, &json!({
-        "terms": ["httpclient"],
-        "file": ["Service.cs"]
-    }));
-    assert!(!result.is_error);
-    let output: serde_json::Value = serde_json::from_str(&result.content[0].text).unwrap();
-    if let Some(files) = output["files"].as_array() {
-        for f in files {
-            let path = f["path"].as_str().unwrap_or("").to_lowercase();
-            // Substring oracle: full path or basename must contain "service.cs".
-            // Stronger than the previous `ends_with("service.cs")` which only
-            // checked the basename suffix and accidentally read like an
-            // exact-basename oracle (it isn't — substring is the contract).
-            assert!(
-                path.contains("service.cs"),
-                "file= substring filter violated: path '{}' does not contain 'service.cs'",
-                path
-            );
-        }
-    }
-    cleanup_tmp(&tmp);
+    let ctx = make_substring_ctx(
+        vec![("httpclient", 0, vec![1]), ("httpclient", 1, vec![1]), ("httpclient", 2, vec![1])],
+        vec!["Service.cs", "MyService.cs", "Other.cs"],
+    );
+    let paths = |args: Value| {
+        let result = handle_xray_grep(&ctx, &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        let mut paths: Vec<_> = output["files"].as_array().unwrap().iter()
+            .map(|f| f["path"].as_str().unwrap().to_string()).collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(paths(json!({"terms": ["httpclient"]})),
+        ["MyService.cs", "Other.cs", "Service.cs"]);
+    assert_eq!(paths(json!({"terms": ["httpclient"], "file": ["Service.cs"]})),
+        ["MyService.cs", "Service.cs"]);
 }
 
 #[test]

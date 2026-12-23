@@ -4817,32 +4817,41 @@ fn test_xray_callers_include_body_nonexistent_file() {
 
 #[test]
 fn test_include_body_response_budget_64kb() {
-    // When includeBody=true is passed, dispatch_tool should use 64KB budget
-    // instead of the default 16KB. We test this by checking that the
-    // INCLUDE_BODY_MIN_RESPONSE_BYTES constant is correctly applied.
-    use crate::mcp::handlers::utils::DEFAULT_MAX_RESPONSE_BYTES;
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let source = format!(r#"class Service {{
+    public void Submit() {{ }}
+    public void Process() {{
+        Submit();
+        // {}
+        // END_OF_PROCESS
+    }}
+}}"#, "x".repeat(24 * 1024));
+    let mut ctx = d20_callers_context(&root, "Service.cs", &source);
+    ctx.max_response_bytes = 16 * 1024;
 
-    let ctx = HandlerContext {
-        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES, // 16KB
-        ..Default::default()
-    };
+    // A single target avoids batch scaling; only the byte budget should apply.
+    let mut args = json!({
+        "method": ["Submit"], "class": "Service", "depth": 1,
+        "maxBodyLines": 0, "maxTotalBodyLines": 0
+    });
+    let plain = dispatch_tool(&ctx, "xray_callers", &args);
+    assert!(!plain.is_error, "{}", plain.content[0].text);
+    let output: Value = serde_json::from_str(&plain.content[0].text).unwrap();
+    assert_eq!(output["callTree"][0]["method"], "Process");
+    assert!(output["callTree"][0].get("body").is_none());
 
-    // Without includeBody: effective_max should be 16KB (default)
-    let result_no_body = dispatch_tool(&ctx, "xray_callers", &json!({
-        "method": ["NonExistent"]
-    }));
-    // The error result won't be truncated, but the dispatch logic was exercised
-
-    // With includeBody=true: effective_max should be 64KB
-    // We can't directly observe the effective_max, but we verify the feature
-    // compiles and runs without error
-    let result_with_body = dispatch_tool(&ctx, "xray_callers", &json!({
-        "method": ["NonExistent"],
-        "includeBody": true
-    }));
-    // Both should succeed (no error from budget logic)
-    assert!(!result_no_body.is_error || result_no_body.content[0].text.contains("Definition index"));
-    assert!(!result_with_body.is_error || result_with_body.content[0].text.contains("Definition index"));
+    args["includeBody"] = json!(true);
+    let result = dispatch_tool(&ctx, "xray_callers", &args);
+    let text = &result.content[0].text;
+    assert!(!result.is_error, "{text}");
+    let bytes = text.len();
+    assert!(bytes > 16 * 1024 && bytes < 64 * 1024, "response: {bytes} bytes");
+    let output: Value = serde_json::from_str(text).unwrap();
+    let caller = &output["callTree"][0];
+    assert_eq!(caller["method"], "Process");
+    let body = caller["body"].as_array().unwrap();
+    assert!(body.iter().any(|line| line.as_str().unwrap().trim() == "// END_OF_PROCESS"));
 }
 
 
