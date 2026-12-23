@@ -149,6 +149,40 @@ fn command_with_watch(root: &Path, ext: &str, watch: bool) -> Command {
     command
 }
 
+#[test]
+fn serve_rejects_invalid_options_before_stdio() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(workspace.path().join("sample.rs"), "fn sample() {}\n").unwrap();
+    let capture = tempfile::tempdir().unwrap();
+    let stdout = capture.path().join("stdout");
+    let stderr = capture.path().join("stderr");
+    for options in [
+        ["--standalone", "--internal-backend"],
+        ["--max-response-kb", "invalid"],
+    ] {
+        let mut child = command_with_watch(workspace.path(), "rs", false)
+            .args(options)
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn().unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() { break status; }
+            if start.elapsed() >= Duration::from_secs(10) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("serve did not reject {options:?} before timeout");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let diagnostic = fs::read_to_string(&stderr).unwrap();
+        assert_eq!(status.code(), Some(2), "{options:?}: {diagnostic}");
+        assert!(diagnostic.contains(options[0]), "{options:?}: {diagnostic}");
+        assert!(fs::read(&stdout).unwrap().is_empty(), "{options:?} wrote to stdout");
+    }
+}
+
 struct Client {
     child: Child,
     input: Option<ChildStdin>,
