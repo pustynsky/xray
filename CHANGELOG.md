@@ -10,6 +10,10 @@
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).
 
+- **Require every condition in `xray grep --all`.** Multiple tokens matching one
+  substring or regex no longer stand in for a missing condition. A single token
+  can still match several conditions (#468).
+
 - **Find earlier commits across renames.** `xray_git_history` with `noCache=true`
   and `xray_git_diff` now follow the file before applying dates, author, message
   and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).

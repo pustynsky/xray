@@ -666,12 +666,19 @@ fn cmd_grep_phrase(
     Ok(())
 }
 
+struct GrepExpansion {
+    tokens: Vec<String>,
+    // Consecutive runs in query order, including zero-length runs for unmatched conditions.
+    group_sizes: Vec<usize>,
+}
+
 /// Expand terms using trigram index for substring matching.
 fn expand_substring_terms(
     raw_terms: &[String],
     trigram_idx: &crate::TrigramIndex,
-) -> Vec<String> {
+) -> GrepExpansion {
     let mut expanded = Vec::new();
+    let mut group_sizes = Vec::with_capacity(raw_terms.len());
     for term in raw_terms {
         let matched_tokens = crate::mcp::handlers::utils::find_matching_tokens_for_term(term, trigram_idx);
         if matched_tokens.is_empty() {
@@ -680,16 +687,17 @@ fn expand_substring_terms(
             eprintln!("Substring '{}' matched {} tokens: {}", term, matched_tokens.len(),
                 matched_tokens.iter().take(10).cloned().collect::<Vec<_>>().join(", "));
         }
+        group_sizes.push(matched_tokens.len());
         expanded.extend(matched_tokens.into_iter().map(str::to_owned));
     }
-    expanded
+    GrepExpansion { tokens: expanded, group_sizes }
 }
 
 /// Expand terms using regex pattern matching against all indexed tokens.
 fn expand_regex_terms(
     raw_terms: &[String],
     index_keys: &HashMap<String, Vec<crate::Posting>>,
-) -> Result<Vec<String>, SearchError> {
+) -> Result<GrepExpansion, SearchError> {
     let expansion = expand_shared_regex_terms(raw_terms, index_keys)
         .map_err(|error| SearchError::InvalidRegex {
             pattern: error.pattern,
@@ -702,7 +710,10 @@ fn expand_regex_terms(
             eprintln!("Regex '{}' matched {} tokens", pattern, match_count);
         }
     }
-    Ok(expansion.expanded_tokens)
+    Ok(GrepExpansion {
+        tokens: expansion.expanded_tokens,
+        group_sizes: expansion.pattern_match_counts,
+    })
 }
 
 /// Expand raw comma-separated search terms based on search mode (substring/regex/exact).
@@ -711,18 +722,19 @@ fn expand_grep_terms(
     index: &ContentIndex,
     use_substring: bool,
     use_regex: bool,
-) -> Result<Vec<String>, SearchError> {
+) -> Result<GrepExpansion, SearchError> {
     if use_substring {
         Ok(expand_substring_terms(raw_terms, &index.trigram))
     } else if use_regex {
         expand_regex_terms(raw_terms, &index.index)
     } else {
         let mut seen = std::collections::HashSet::new();
-        Ok(raw_terms
+        let tokens: Vec<_> = raw_terms
             .iter()
             .filter(|term| seen.insert((*term).clone()))
             .cloned()
-            .collect())
+            .collect();
+        Ok(GrepExpansion { group_sizes: vec![1; tokens.len()], tokens })
     }
 }
 
@@ -730,7 +742,7 @@ struct FileScore { file_path: String, lines: Vec<u32>, tf_idf: f64, occurrences:
 
 struct GrepScoreOptions {
     require_all: bool,
-    raw_term_count: usize,
+    group_sizes: Vec<usize>,
     boost_exact_file_stem: bool,
 }
 
@@ -752,7 +764,9 @@ fn score_grep_results(
     let normalized_file_stem_term = (options.boost_exact_file_stem && terms.len() == 1)
         .then(|| code_xray::normalize_identifier_for_file_stem(&terms[0]));
 
-    for term in terms {
+    let groups = options.group_sizes.iter().enumerate()
+        .flat_map(|(group, &size)| std::iter::repeat_n(group, size));
+    for (group, term) in groups.zip(terms) {
         if let Some(postings) = index.index.get(term.as_str()) {
             let doc_freq = postings.len() as f64;
             let idf = (total_docs / doc_freq).ln();
@@ -781,13 +795,16 @@ fn score_grep_results(
                 entry.tf_idf += tf_idf;
                 entry.occurrences += occurrences;
                 entry.lines.extend_from_slice(&posting.lines);
-                entry.terms_matched += 1;
+                // AND advances through the matched prefix once per group; a gap cannot be filled later.
+                if !options.require_all || entry.terms_matched == group {
+                    entry.terms_matched += 1;
+                }
             }
         }
     }
 
     let mut results: Vec<FileScore> = file_scores.into_values()
-        .filter(|fs| !options.require_all || fs.terms_matched >= options.raw_term_count).collect();
+        .filter(|fs| !options.require_all || fs.terms_matched == options.group_sizes.len()).collect();
 
     for result in &mut results { result.lines.sort(); result.lines.dedup(); }
     results.sort_by(|a, b| b.tf_idf.partial_cmp(&a.tf_idf).unwrap_or(std::cmp::Ordering::Equal));
@@ -820,21 +837,21 @@ fn cmd_grep(args: GrepArgs) -> Result<(), SearchError> {
         raw_terms.retain(|term| seen.insert(term.clone()));
     }
 
-    let terms = expand_grep_terms(&raw_terms, &index, use_substring, args.regex)?;
+    let GrepExpansion { tokens, group_sizes } = expand_grep_terms(&raw_terms, &index, use_substring, args.regex)?;
 
     let mode_str = if use_substring { if args.all { "SUBSTRING-AND" } else { "SUBSTRING-OR" } }
         else if args.regex { "REGEX" } else if args.all { "AND" } else { "OR" };
 
-    let raw_term_count = if args.regex || use_substring { raw_terms.len() } else { terms.len() };
+    let term_count = if args.all { group_sizes.len() } else { tokens.len() };
     let results = score_grep_results(
         &index,
-        &terms,
+        &tokens,
         &ext,
         &args.exclude_dir,
         &args.exclude,
         GrepScoreOptions {
             require_all: args.all,
-            raw_term_count,
+            group_sizes,
             boost_exact_file_stem: exact_file_stem_boost_enabled(args.exact, args.regex),
         },
     );
@@ -855,7 +872,7 @@ fn cmd_grep(args: GrepArgs) -> Result<(), SearchError> {
             } else {
                 println!("[{:.4}] {} ({} occurrences, {}/{} terms, lines: {})",
                     result.tf_idf, result.file_path, result.occurrences,
-                    result.terms_matched, terms.len(),
+                    result.terms_matched, term_count,
                     result.lines.iter().take(10).map(|n| n.to_string()).collect::<Vec<_>>().join(", "));
             }
         }
@@ -864,7 +881,7 @@ fn cmd_grep(args: GrepArgs) -> Result<(), SearchError> {
     let search_elapsed = search_start.elapsed();
     let total_elapsed = start.elapsed();
     eprintln!("\n{} files, {} occurrences matching {} terms [{}]: '{}' (index: {} files, {} unique tokens)",
-        match_count, line_count, terms.len(), mode_str, args.pattern, index.files.len(), index.index.len());
+        match_count, line_count, term_count, mode_str, args.pattern, index.files.len(), index.index.len());
     eprintln!("Index load: {:.3}s | Search+Rank: {:.6}s | Total: {:.3}s",
         load_elapsed.as_secs_f64(), search_elapsed.as_secs_f64(), total_elapsed.as_secs_f64());
     Ok(())
