@@ -8,16 +8,23 @@ function Invoke-CiGit {
     return $output
 }
 
+function Test-CiFeatureSensitivePath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    return $Path -cmatch '\Asrc/(definitions|mcp)/|\Asrc/cli/(serve\.rs|workspace_profiles(?:/|\.rs\z))|\Asrc/(main_tests|tips|tips_tests)\.rs\z'
+}
+
 function Get-CiMode {
     param(
-        [Parameter(Mandatory)][ValidateSet('pull_request', 'push', 'workflow_dispatch')]
+        [Parameter(Mandatory)][ValidateSet('pull_request', 'push', 'workflow_dispatch', 'schedule')]
         [string]$EventName,
         [string]$BaseSha,
         [string]$HeadSha,
         [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot)
     )
 
-    if ($EventName -cne 'pull_request') { return 'full' }
+    if ($EventName -ceq 'workflow_dispatch' -or $EventName -ceq 'schedule') { return 'full' }
+    if ($EventName -ceq 'push') { return 'core' }
     foreach ($sha in @($BaseSha, $HeadSha)) {
         if ($sha -cnotmatch '\A(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\z') {
             throw 'PR classification requires full base and head commit SHAs.'
@@ -38,6 +45,7 @@ function Get-CiMode {
 
     $allowedPaths = @(
         'README.md'
+        'AGENTS.md'
         'CHANGELOG.md'
         'LICENSE-APACHE'
         'LICENSE-MIT'
@@ -77,10 +85,23 @@ function Get-CiMode {
         '.github/skills/xray-review-playbook/script-hazards.md'
         '.github/skills/xray-review-playbook/validation-matrix.md'
     )
+    $docsOnly = $true
     foreach ($path in $paths) {
-        if ($allowedPaths -cnotcontains $path) { return 'full' }
+        if ($allowedPaths -cnotcontains $path) {
+            $docsOnly = $false
+            break
+        }
     }
-    return 'docs'
+    if ($docsOnly) { return 'docs' }
+
+    foreach ($path in $paths) {
+        if ($allowedPaths -ccontains $path) { continue }
+        $isFeatureSensitive = Test-CiFeatureSensitivePath -Path $path
+        $isCoreSource = $path -cmatch '\Asrc/.+\.rs\z' -and -not $isFeatureSensitive
+        $isCoreTest = $path -cmatch '\Atests/.+\.rs\z' -and -not $isFeatureSensitive
+        if (-not ($isCoreSource -or $isCoreTest)) { return 'full' }
+    }
+    return 'core'
 }
 
 function Assert-CiResults {
@@ -91,18 +112,23 @@ function Assert-CiResults {
         throw 'CI classification did not succeed.'
     }
     $mode = $classification.Value.outputs.mode
-    if ($mode -cnotin @('full', 'docs')) {
+    if ($mode -cnotin @('full', 'core', 'docs')) {
         throw "CI classification returned an invalid mode: '$mode'."
     }
 
-    $jobs = @('setup', 'clippy', 'build-windows', 'test-windows', 'test-ubuntu',
+    $jobs = @('setup', 'clippy', 'clippy-windows', 'build-windows', 'test-windows', 'test-ubuntu',
         'setup-integration', 'feature-matrix', 'audit', 'deny')
     if (@($Needs.PSObject.Properties).Count -ne ($jobs.Count + 1)) {
         throw 'CI gate received an unexpected dependency set.'
     }
-    $expected = if ($mode -ceq 'full') { 'success' } else { 'skipped' }
+    $coreJobs = @('clippy', 'test-windows', 'test-ubuntu')
     foreach ($job in $jobs) {
         $dependency = $Needs.PSObject.Properties[$job]
+        $expected = switch ($mode) {
+            'full' { 'success' }
+            'core' { if ($coreJobs -ccontains $job) { 'success' } else { 'skipped' } }
+            'docs' { 'skipped' }
+        }
         if (-not $dependency -or $dependency.Value.result -cne $expected) {
             throw "CI job '$job' must be '$expected' for mode '$mode'."
         }
