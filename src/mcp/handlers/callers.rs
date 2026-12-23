@@ -4033,8 +4033,7 @@ fn collect_sql_call_site_postings(
 }
 
 /// Collect all (file_id, line_start) pairs for method definitions matching `method_lower`.
-/// These represent definition sites that should be excluded from caller results
-/// (a method's own definition line is not a call site).
+/// A declaration alone is not evidence of a call.
 fn collect_definition_locations(
     def_idx: &DefinitionIndex,
     method_lower: &str,
@@ -4627,6 +4626,7 @@ impl CallerTreeBuilder<'_> {
                 extension.eq_ignore_ascii_case("ts") || extension.eq_ignore_ascii_case("tsx")
             });
             let is_rust = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("rs"));
+            let is_csharp = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("cs"));
             if !parent_file_matches && !is_typescript { continue; }
 
             let find_file = || {
@@ -4643,7 +4643,9 @@ impl CallerTreeBuilder<'_> {
             for &line in &posting.lines {
                 if caller_map.len() >= collection_limit { break; }
 
-                if definition_locations.contains(&(def_fid, line)) { continue; }
+                // A C# overload can forward on its declaration line: Run() => Run(1).
+                let on_declaration = definition_locations.contains(&(def_fid, line));
+                if on_declaration && !is_csharp { continue; }
 
                 let find_caller = || find_containing_method(self.ctx.def_idx, def_fid, line)
                     .map(|(_, _, _, di)| di);
@@ -4674,6 +4676,7 @@ impl CallerTreeBuilder<'_> {
                 if !parent_file_matches { continue; }
                 let requires_call_site_validation = root_definition.is_some()
                     || parent_class.is_some()
+                    || on_declaration
                     || is_sql
                     || is_typescript
                     || is_rust;
