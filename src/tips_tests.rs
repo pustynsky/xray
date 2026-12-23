@@ -239,11 +239,6 @@ fn test_render_instructions_empty_extensions() {
     // Should NOT contain NEVER READ (no definition-supported extensions)
     assert!(!text.contains("NEVER READ"),
         "Empty def_extensions should not produce NEVER READ block");
-    // With empty def_extensions, the file-reading DECISION TRIGGER is absent.
-    // The DECISION TRIGGERs that MUST appear (always present, independent of indexed extensions):
-    //   1. CRITICAL OVERRIDE     — "before using ANY built-in tool, STOP and check..."
-    //   2. FILE EDITING          — "before calling ANY built-in edit tool ... STOP"
-    //   3. FILE SEARCH           — "before calling search_files — STOP"
     let dt_count = text.matches("DECISION TRIGGER").count();
     assert_eq!(dt_count, 3,
         "Empty def_extensions should have 3 DECISION TRIGGERs (critical override + editing + search_files), got {}", dt_count);
@@ -725,6 +720,29 @@ fn test_instructions_has_known_symbol_rule() {
 }
 
 #[test]
+fn test_guidance_raw_read_exception_covers_content_only_files() {
+    for definitions in [&[][..], &["rs"][..]] {
+        let profile = LanguageProfile::new(&["rs", "md", "json"], definitions);
+        let text = render_instructions_for_profile(&profile);
+        assert!(text.contains("ONLY exception for any file: a permitted exact raw read when structural/content tools cannot deliver required context or edit ranges."));
+        assert!(text.contains("Do not default to raw file reading"));
+        assert!(text.contains("NEVER fall back to built-in tools"));
+    }
+}
+
+#[test]
+fn test_guidance_keeps_known_reads_direct_and_help_optional() {
+    let text = render_instructions(&["rs"]);
+    assert!(text.contains("read identified targets directly"));
+    assert!(text.contains("Batch compatible reads"));
+    assert!(text.contains("Optional: xray_help"));
+    assert_eq!(text.matches("xray_help").count(), 1);
+    assert_eq!(text.matches("containsLine=N includeBody=true").count(), 1);
+    assert!(!text.contains("<thinking>"));
+    assert!(!text.contains("1 second per call"));
+}
+
+#[test]
 fn test_guidance_contract_direct_reads_and_source_limits() {
     let text = render_instructions(&["cs"]);
     for required in [
@@ -954,7 +972,6 @@ fn test_tool_definitions_cs_rs_sql() {
 fn test_instructions_non_code_routing_in_output() {
     // After TASK ROUTING removal, explicit "non-code files" phrasing is dropped.
     // The routing for non-code files is now implicit via:
-    //   - CRITICAL OVERRIDE: "Search file contents -> xray_grep"
     //   - INTENT -> TOOL MAPPING: "search text across codebase -> xray_grep"
     //   - ANTI-PATTERNS: "NEVER use xray_definitions for non-<ext> files (JSON, YAML, MD)"
     let text = render_instructions(&["cs"]);
@@ -1071,14 +1088,11 @@ fn test_instructions_has_intent_mapping() {
         "INTENT -> TOOL MAPPING should map 'list files/dirs' to xray_fast dirsOnly (post 2026-04-25 array migration)");
 }
 
-/// MANDATORY PRE-FLIGHT CHECK forces a conscious justification in <thinking>
-/// before any built-in tool call.
 #[test]
 fn test_instructions_has_preflight_check() {
     let text = render_instructions(&["rs"]);
     assert!(text.contains("MANDATORY PRE-FLIGHT CHECK"),
         "instructions should have MANDATORY PRE-FLIGHT CHECK section");
-    // v3: Q1/Q2/Q3 use labeled form "Q1 (operation type):" instead of bare "Q1:"
     assert!(text.contains("Q1 (") && text.contains("Q2 ("),
         "PRE-FLIGHT CHECK should include Q1 and Q2 labeled questions");
     assert!(text.contains("Just habit / familiarity"),
@@ -1087,23 +1101,13 @@ fn test_instructions_has_preflight_check() {
         "PRE-FLIGHT CHECK should use the word UNJUSTIFIED for habit-based calls");
 }
 
-/// COST REALITY section must give concrete ratios so the model sees the
-/// measurable cost of built-in tool misuse (not abstract dogma).
 #[test]
-fn test_instructions_has_cost_reality() {
-    // COST REALITY was slimmed from a 6-line example block to a single
-    // rule-of-thumb line. Detailed measured ratios (5x/24x/8x, atomic
-    // rollback, etc.) now live in xray_help to stay under the system-prompt
-    // token budget. This test verifies the slim version is still present.
+fn test_instructions_prioritize_evidence_over_call_counts() {
     let text = render_instructions(&["rs"]);
-    assert!(text.contains("COST REALITY"),
-        "instructions should keep the COST REALITY header");
-    assert!(text.contains("3-24x cheaper"),
-        "COST REALITY should summarize the token/round-trip savings range");
-    assert!(text.contains("2 built-in calls in a row on the same file"),
-        "COST REALITY should keep the 'two built-ins in a row' rule of thumb");
-    assert!(text.contains("xray_help"),
-        "COST REALITY should point at xray_help for detailed measured ratios");
+    assert!(text.contains("minimize unnecessary rounds, not evidence"));
+    assert!(text.contains("Do not merge bodyTarget reads/continuations or different ranges/filters"));
+    assert!(!text.contains("3-24x cheaper"));
+    assert!(!text.contains("2 built-in calls in a row"));
 }
 
 /// Ordering guarantee: positive intent-mapping must appear BEFORE NEVER-rules
@@ -1115,18 +1119,14 @@ fn test_instructions_section_order() {
         .expect("INTENT -> TOOL MAPPING section missing");
     let preflight_idx = text.find("MANDATORY PRE-FLIGHT CHECK")
         .expect("MANDATORY PRE-FLIGHT CHECK section missing");
-    let cost_idx = text.find("COST REALITY")
-        .expect("COST REALITY section missing");
     let never_read_idx = text.find("NEVER READ")
         .expect("NEVER READ section missing");
     let anti_idx = text.find("ANTI-PATTERNS")
         .expect("ANTI-PATTERNS section missing");
     assert!(intent_idx < preflight_idx,
         "INTENT -> TOOL MAPPING must come before MANDATORY PRE-FLIGHT CHECK");
-    assert!(preflight_idx < cost_idx,
-        "MANDATORY PRE-FLIGHT CHECK must come before COST REALITY");
-    assert!(cost_idx < never_read_idx,
-        "COST REALITY must come before NEVER READ (positive triggers first)");
+    assert!(preflight_idx < never_read_idx,
+        "MANDATORY PRE-FLIGHT CHECK must come before NEVER READ (positive triggers first)");
     assert!(intent_idx < anti_idx,
         "INTENT -> TOOL MAPPING must come before ANTI-PATTERNS");
 }
@@ -1275,12 +1275,8 @@ fn test_instructions_preflight_has_q3_justification() {
         "PRE-FLIGHT CHECK should have Q3 (justification question)");
     assert!(text.contains("justification"),
         "Q3 should be about justification");
-    assert!(text.contains("ENFORCEMENT"),
-        "PRE-FLIGHT CHECK should have ENFORCEMENT clause");
-    assert!(text.contains("omitting the <thinking> block"),
-        "ENFORCEMENT should say omitting the <thinking> block is a violation");
-    assert!(text.contains("SELF-AUDIT HOOK"),
-        "PRE-FLIGHT CHECK should have SELF-AUDIT HOOK for recovery after a misstep");
+    assert!(text.contains("cite an applicable exception below or stay with Xray"));
+    assert!(text.contains("stop and switch back to Xray"));
 }
 
 #[test]
@@ -1290,8 +1286,8 @@ fn test_instructions_preflight_q1_q2_q3_symmetric() {
     // line still names all three operation types with their xray mappings.
     let text = render_instructions(&["rs"]);
     let preflight_start = text.find("MANDATORY PRE-FLIGHT CHECK").unwrap();
-    let cost_start = text.find("COST REALITY").unwrap();
-    let preflight = &text[preflight_start..cost_start];
+    let read_start = text.find("NEVER READ").unwrap();
+    let preflight = &text[preflight_start..read_start];
     assert!(preflight.contains("READ"),
         "PRE-FLIGHT Q2 should still mention READ scope");
     assert!(preflight.contains("SEARCH"),
@@ -1486,33 +1482,19 @@ fn test_instructions_has_validation_intent_mappings() {
         "Validation intents should route to xray_grep countOnly=true");
 }
 
-/// 4.2: EXAMPLE VIOLATION block in ANTI-PATTERNS.
 #[test]
-fn test_instructions_has_example_violation_block() {
+fn test_instructions_route_validation_once_without_builtin_search() {
     let text = render_instructions(&["rs"]);
-    assert!(text.contains("EXAMPLE VIOLATION"),
-        "ANTI-PATTERNS should have EXAMPLE VIOLATION block");
-    assert!(text.contains("ROOT CAUSE"),
-        "EXAMPLE VIOLATION should explain ROOT CAUSE");
-    assert!(text.contains("PREVENTION"),
-        "EXAMPLE VIOLATION should have PREVENTION guidance");
-    assert!(text.contains("linguistic coincidence"),
-        "EXAMPLE VIOLATION should call out the linguistic coincidence root cause");
+    let validation = text.lines().find(|line| line.contains("validate/fact-check")).unwrap();
+    assert!(validation.contains("xray_grep terms=[\"...\"] countOnly=true"));
+    assert!(text.contains("NEVER USE search_files when xray_grep is available"));
 }
 
-/// 4.3: PRE-CALL SELF-AUDIT in addition to post-call SELF-AUDIT HOOK.
 #[test]
-fn test_instructions_has_pre_call_self_audit() {
+fn test_instructions_apply_preflight_to_quick_checks() {
     let text = render_instructions(&["rs"]);
-    assert!(text.contains("PRE-CALL SELF-AUDIT"),
-        "instructions should have PRE-CALL SELF-AUDIT (not only post-call SELF-AUDIT HOOK)");
-    assert!(text.contains("What is my actual intent?"),
-        "PRE-CALL SELF-AUDIT should include the 1-word intent question");
-    assert!(text.contains("mental shortcuts on seemingly-trivial tasks"),
-        "PRE-CALL SELF-AUDIT should name the violation class it prevents");
-    // Post-call hook must still be present (both hooks coexist)
-    assert!(text.contains("SELF-AUDIT HOOK"),
-        "post-call SELF-AUDIT HOOK must remain alongside PRE-CALL SELF-AUDIT");
+    assert!(text.contains("use the mapping above, even for quick checks"));
+    assert!(!text.contains("PRE-CALL SELF-AUDIT"));
 }
 
 /// 4.4: "Trivial task trap" tip is present in tips().

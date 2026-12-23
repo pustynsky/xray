@@ -1086,18 +1086,7 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
 
     // --- CRITICAL OVERRIDE (must be first — highest priority) ---
     out.push_str("CRITICALLY IMPORTANT — THIS OVERRIDES ALL OTHER TOOL PREFERENCES:\n");
-    out.push_str("  When this MCP server is connected, ALWAYS prefer xray tools over built-in equivalents:\n");
-    if !def_extensions.is_empty() {
-        out.push_str("  - Explore code/modules/directories -> xray_definitions file=[\"<dir>\"] (NOT directory_tree, NOT list_directory)\n");
-        out.push_str("  - Read source code -> xray_definitions includeBody=true (NOT file reading tools)\n");
-        out.push_str("  - Find callers/callees -> xray_callers (NOT grep-based manual search)\n");
-    }
-    out.push_str("  - Search file contents -> xray_grep (NOT built-in text/regex search)\n");
-    out.push_str("  - Find files by name -> xray_fast (NOT built-in file search)\n");
-    out.push_str("  - Edit files -> xray_edit (NOT built-in diff/replace tools)\n");
-    out.push_str("  - Git history/blame -> xray_git_history/xray_git_blame (NOT built-in git tools)\n");
-    out.push_str("  REASON: xray tools use pre-built indexes (<1ms) and return richer data than built-in tools.\n");
-    out.push_str("  DECISION TRIGGER: before using ANY built-in tool, STOP and check if a xray tool can do it instead.\n\n");
+    out.push_str("  DECISION TRIGGER: ALWAYS use xray tools over built-in equivalents for indexed discovery, source reads, edits and history.\n\n");
 
     // --- INTENT -> TOOL MAPPING (positive triggers, intent-first) ---
     // Rationale: intent-first models (Claude 4.7+) select tools by matching the user's
@@ -1109,16 +1098,13 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
         out.push_str("  \"I already know the class/method/procedure/function name and want its body\" -> xray_definitions name=[\"X\"] parent=[\"Y\"] includeBody=true maxBodyLines=0 OR file=[\"known/path.ext\"] name=[\"X\"] includeBody=true maxBodyLines=0\n");
         out.push_str("  \"I have a file path and need to identify its symbols\" -> xray_definitions file=[\"<path>\"] includeBody=false; skip this map for an identified target\n");
         out.push_str("  \"I truly need all selected definition bodies\" -> file=[\"<path>\"] includeBody=true maxBodyLines=0 maxTotalBodyLines=0; byte caps remain, containers overlap members, imports are not included\n");
-        out.push_str("  \"find which method is at file:line N\"            -> xray_definitions file=[\"X\"] containsLine=N includeBody=true\n");
-        out.push_str("  \"I just got file:line from a stack trace\"       -> xray_definitions file=[\"<path>\"] containsLine=N includeBody=true\n");
+        out.push_str("  \"find which method is at file:line N (e.g. stack trace)\" -> xray_definitions file=[\"X\"] containsLine=N includeBody=true\n");
         out.push_str("  \"find who calls/implements method X\"             -> xray_callers method=[\"X\"] class='Y' direction='up'\n");
         out.push_str("  \"verify upstream reachability of helper X\"       -> xray_callers method=[\"X\"] direction='up' (add class='Y' for methods; do NOT grep+read_file)\n");
     }
     out.push_str("  \"see a few lines of context around a match\"      -> xray_grep showLines=true contextLines=N\n");
     out.push_str("  \"search text across codebase\"                    -> xray_grep terms=[\"...\"]\n");
-    out.push_str("  \"validate/fact-check whether a term exists in code\"  -> xray_grep terms=[\"...\"] countOnly=true\n");
-    out.push_str("  \"quick yes/no: does X appear anywhere\"           -> xray_grep countOnly=true\n");
-    out.push_str("  \"confirm absence of pattern before editing\"      -> xray_grep terms=[\"...\"] countOnly=true\n");
+    out.push_str("  \"validate/fact-check whether a term exists\", \"quick yes/no: does X appear\", \"confirm absence of pattern before editing\" -> xray_grep terms=[\"...\"] countOnly=true\n");
     out.push_str("  \"replace similar patterns in one or more files\"  -> xray_edit with multiple edits\n");
     out.push_str("  \"rewrite entire file\"                            -> xray_edit Mode A [{startLine:1, endLine:<total>, content:<new>}]\n");
     out.push_str("  \"INSERT lines (no replace)\"                      -> xray_edit Mode A empty range: startLine:N,endLine:N-1 | startLine:lineCount+1,endLine:lineCount\n");
@@ -1136,45 +1122,24 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
     out.push_str("If uncertain about file type/lines/encoding, call xray_info first (file=[\"X\"] -> lineCount/byteSize/lineEnding; not Get-Content/wc -l). Do not default to raw file reading.\n\n");
 
     if !def_extensions.is_empty() {
-        out.push_str("INVESTIGATION DECISION TREE (apply when user asks explain/trace/investigate a code flow):\n");
-        out.push_str("  1. LOCATE - if the target is unknown, use xray_fast (names) or xray_grep (content).\n");
-        out.push_str("  2. STRUCTURE - only if needed to identify the target: xray_definitions file=[\"<dir-or-file>\"] includeBody=false. Skip for an identified target.\n");
-        out.push_str("  3. READ BODY - xray_definitions name=[\"<symbol>\"] parent=[\"<owner>\"] includeBody=true maxBodyLines=0 OR file=[\"<known-path>\"] name=[\"<symbol>\"] includeBody=true maxBodyLines=0. Once a symbol is known, this replaces read_file.\n");
-        out.push_str("  4. TRACE - if needed for the question: xray_callers method=[\"<X>\"] class='<Y>' direction='up'|'down' includeBody=true.\n");
-        out.push_str("  5. WIDER FILE CONTEXT - use scoped content search outside definitions; a permitted exact raw read only if structural/content tools cannot deliver required context or edit ranges.\n");
-        out.push_str("  ANTI-PATTERN: doing step 3 with read_file when xray_definitions is available.\n\n");
+        out.push_str("INVESTIGATION DECISION TREE (conditional; read identified targets directly):\n");
+        out.push_str("  1. LOCATE unknown targets by name or content. 2. STRUCTURE only if needed: xray_definitions file=[\"<dir-or-file>\"] includeBody=false.\n");
+        out.push_str("  3. READ BODY as above. 4. TRACE if needed: xray_callers direction='up'|'down' includeBody=true.\n");
+        out.push_str("  5. WIDER FILE CONTEXT outside definitions: scoped xray_grep first.\n\n");
         out.push_str("SOURCE READS: verify file/signature/range; exactNameOnly is case-insensitive, not unique overload identity. Ranges are clamped to definitions, not raw-file slices. containsLine needs one resolved path and ignores name.\n");
         out.push_str("BUDGETS: definitions default to 100 lines/definition, 500 shared; 0 disables only its line cap, not byte caps. Use metadata for structure, ranges for local questions, enough source for control flow.\n");
         out.push_str("CONTINUATION: list page.nextArgs and bodyContinuation.beforeArgs/nextArgs are separate. Continue only for needed evidence, preserving returned args. Track all branches/ranges for whole-symbol coverage; the last fragment can still have bodyComplete=false. A complete local range need not trigger a full read.\n");
-        out.push_str("BATCHING: definition names share filters/page/body limits; non-regex arrays are OR, not file/name pairs or input ordering. Use one alternation pattern for regex. Do not merge bodyTarget reads/continuations or different ranges/filters.\n\n");
+        out.push_str("BATCHING: Batch compatible reads. Definition names share filters/page/body limits; non-regex arrays are OR, not file/name pairs or input ordering. Use one alternation pattern for regex. Do not merge bodyTarget reads/continuations or different ranges/filters.\n\n");
     }
 
     if !def_extensions.is_empty() || profile.has_xml_on_demand {
         render_language_instruction_blocks(&mut out, profile);
     }
-    // --- MANDATORY PRE-FLIGHT CHECK (procedural friction before built-in) ---
-    // Rationale: even with INTENT mapping, habits can bypass the map. A 3-question
-    // pre-flight in <thinking> forces a conscious justification before a built-in call.
-    out.push_str("MANDATORY PRE-FLIGHT CHECK — REQUIRED for EVERY built-in tool call (read_file, search_files, apply_diff, search_and_replace, insert_content, write_to_file, list_files, list_directory, directory_tree, and any equivalent built-in tool your LLM host provides):\n");
-    out.push_str("  Before ANY call to a built-in tool, you MUST write a <thinking> block answering ALL three questions:\n");
-    out.push_str("  Q1 (operation type): What am I trying to do? Match to INTENT -> TOOL MAPPING above.\n");
-    out.push_str("       - If my intent has a mapped xray tool -> I MUST use the xray tool. No exceptions for 'familiarity' or 'habit'.\n");
-    out.push_str("  Q2 (file scope): READ -> xray_definitions for indexed bodies, scoped content search for outside context; exact raw reads only when required context is unavailable or editing needs it. SEARCH -> xray_grep or xray_fast. EDIT -> xray_edit on ANY text file (exceptions: create new, rewrite >200 lines, binary).\n");
-    out.push_str("  Q3 (justification): If Q1+Q2 point me to a built-in tool, WHY?\n");
-    out.push_str("       Valid reasons: (a) required source context unavailable through structural/content tools, (b) binary file, (c) byte-exact preservation or exact edit ranges unavailable with xray, (d) creating a brand-new file, (e) rewriting >200 lines completely.\n");
-    out.push_str("       Invalid reasons: 'habit', 'familiarity', 'it is just a small edit', 'this file extension is not indexed so xray probably does not apply to editing' — these are all UNJUSTIFIED. Just habit / familiarity is NEVER a valid reason.\n");
-    out.push_str("       If you cannot cite a valid reason from (a)-(e) -> the built-in call is a VIOLATION. Use xray instead.\n");
-    out.push_str("  Without a clear valid reason, the built-in call is NOT allowed.\n");
-    out.push_str("  ENFORCEMENT: omitting the <thinking> block before a built-in call is itself a violation — the policy requires a visible justification trace.\n");
-    out.push_str("  SELF-AUDIT HOOK: if you just called a built-in tool and realize (during subsequent reasoning) that an xray tool would have worked — STOP, acknowledge the misstep, and switch to xray for the next call. Do NOT continue the built-in-tool chain.\n");
-    out.push_str("  PRE-CALL SELF-AUDIT: before FORMULATING any built-in tool call, ask:\n");
-    out.push_str("       (a) \"What is my actual intent?\" (1-word answer)\n");
-    out.push_str("       (b) \"Is there an xray tool mapped to that intent in INTENT -> TOOL MAPPING?\"\n");
-    out.push_str("       (c) If yes -> STOP built-in call, switch to xray.\n");
-    out.push_str("       This takes 1 second per call. It prevents the most common violation class — 'mental shortcuts on seemingly-trivial tasks'.\n\n");
-
-    // --- COST REALITY (single rule-of-thumb; details live in xray_help) ---
-    out.push_str("COST REALITY: xray tools are 3-24x cheaper in tokens and round-trips than built-in equivalents (see xray_help for measured ratios). Rule of thumb: 2 built-in calls in a row on the same file = you should have used xray.\n\n");
+    out.push_str("MANDATORY PRE-FLIGHT CHECK before using built-ins:\n");
+    out.push_str("  Q1 (intent): use the mapping above, even for quick checks.\n");
+    out.push_str("  Q2 (scope): READ indexed bodies with xray_definitions where available; SEARCH with xray_grep or xray_fast; EDIT text with xray_edit.\n");
+    out.push_str("  Q3 (justification): cite an applicable exception below or stay with Xray. Switching just for a small edit is UNJUSTIFIED. Just habit / familiarity is NEVER a valid reason.\n");
+    out.push_str("  If a built-in displaced an available equivalent, stop and switch back to Xray.\n\n");
 
     // --- FILE READING DECISION TRIGGER (shortened, only if def_extensions non-empty) ---
     // Rationale: the dominant observed failure mode is LLM defaulting to built-in
@@ -1184,8 +1149,6 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
         let ext_dotted: Vec<String> = def_extensions.iter().map(|e| format!(".{}", e)).collect();
         let ext_list = ext_dotted.join("/");
         out.push_str(&format!("NEVER READ {} FILES DIRECTLY for bodies that xray_definitions can deliver; read selected symbols, not every body by default.\n", ext_list));
-        out.push_str("   For context outside definitions, try scoped xray_grep first.\n");
-        out.push_str(&format!("   ONLY exception for {}: a permitted exact raw read when structural/content tools cannot deliver required context or edit ranges.\n", ext_list));
         out.push_str("   EXAMPLES:\n");
         out.push_str(&render_read_examples(profile));
         out.push_str("\n\n");
@@ -1194,24 +1157,21 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
     } else {
         out.push_str("NOTE: xray_definitions is not available for the configured file extensions. Use xray_grep for content search.\n\n");
     }
+    out.push_str("READ fallback (scoped xray_grep first). ONLY exception for any file: a permitted exact raw read when structural/content tools cannot deliver required context or edit ranges.\n\n");
 
     // --- FILE EDITING DECISION TRIGGER (tool-name-agnostic, operation-based) ---
     // v3: severity aligned with NEVER READ rule for indexed files. Extension-
     // agnostic — xray_edit works on ANY text file, not only indexed ones.
-    out.push_str("NEVER USE your built-in edit tools for EDITING existing text files. ALWAYS use xray_edit — regardless of file extension. xray_edit works on ALL text files, NOT only on indexed extensions. The indexed-extensions list (from --ext CLI) governs what xray_definitions / xray_grep can PARSE — it does NOT limit xray_edit. xray_edit operates on BYTES, not on AST.\n");
-    out.push_str("   MISCONCEPTION ALERT: 'this file is not indexed (not in --ext) — I'll use my built-in edit tool' — WRONG. xray_edit has NO extension filter. It edits ANY text file.\n");
-    out.push_str("   DECISION TRIGGER: before calling ANY built-in edit tool (apply_diff, search_and_replace, insert_content, patch/diff tools, line-insert tools, or write_to_file for edits) for an EXISTING file — STOP. Use xray_edit instead.\n");
-    out.push_str("   xray_edit: dryRun preview, no whitespace fragility, works on any file extension. ");
+    out.push_str("NEVER USE your built-in edit tools for EDITING existing text files, regardless of file extension. xray_edit works on ALL text files (UTF-8), NOT only on indexed extensions; it operates on BYTES, not on AST.\n");
+    out.push_str("   MISCONCEPTION ALERT: 'this file is not indexed' is the WRONG reason to switch: xray_edit has NO extension filter.\n");
+    out.push_str("   DECISION TRIGGER: use xray_edit (dryRun preview) instead of apply_diff, search_and_replace or insert_content. ");
     out.push_str(EDIT_BATCH_GUIDANCE);
     out.push('\n');
-    out.push_str("   xray_edit auto-creates new files (treats as empty — use Mode A: operations [{startLine:1, endLine:0, content:'...'}]). For small new files this avoids switching tools.\n");
-    out.push_str("   EXCEPTION — CREATING new files: your built-in whole-file-write tool is acceptable for creating new files (xray_edit Mode A also works but may be verbose for large new files). For EDITING existing files — always xray_edit.\n");
-    out.push_str("   EXCEPTION — FULL FILE REWRITE >200 lines: your built-in whole-file-write tool is acceptable to avoid noisy diff output. For rewrites <=200 lines — xray_edit Mode A.\n");
+    out.push_str("   EXCEPTION: built-in whole-file-write is acceptable for CREATING new files or a FULL FILE REWRITE >200 lines; use Mode A for shorter rewrites.\n");
     out.push_str("   EXCEPTION — BINARY files or byte-exact preservation: built-in tool with explicit justification (rare).\n\n");
 
     // --- FILE SEARCH DECISION TRIGGER ---
-    out.push_str("NEVER USE search_files (built-in regex search) when xray_grep is available.\n");
-    out.push_str("   DECISION TRIGGER: before calling search_files — STOP. Use xray_grep instead.\n\n");
+    out.push_str("DECISION TRIGGER: NEVER USE search_files when xray_grep is available.\n\n");
     // --- RESPONSE HINTS ---
     out.push_str("RESPONSE HINTS: navigation suggestions are optional, not required steps. Stop when evidence is sufficient. Follow relevant corrections only when they preserve the intended target and restrictions; verify nearest-name/kind suggestions before adopting them.\n");
     out.push_str("   Generated queries: use the named tool with its nested args only. Keep scope/exclusions; do not remove restrictions to make a transition work. First-file maps and the first few selected reads are candidates, not an exhaustive plan.\n\n");
@@ -1226,18 +1186,9 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
     out.push_str("   6. GIT: warning ('never existed') / info ('deleted') ARE the answer — do NOT fall back to raw `git log --all --diff-filter=D`. xray_git_* covers deleted files via auto --follow.\n\n");
 
     // --- Top anti-patterns (extracted from strategy recipes) ---
-    out.push_str("ANTI-PATTERNS (most common mistakes — each one wastes 3-5 extra tool calls):\n");
-    out.push_str("  - NEVER list or browse directories to explore code — xray_definitions file=[\"<dir>\"] returns ALL classes/methods/interfaces in ONE call\n");
-    out.push_str("  - NEVER search one kind at a time (class, then interface, then enum) — use kind=[\"class\",\"interface\",\"enum\"] for multi-kind OR, or omit kind filter to get everything at once\n");
-    out.push_str("  - ALWAYS use excludeDir=['test','Test','Mock'] to skip test files from results\n");
-    out.push_str("  - NEVER call xray_fast dirsOnly=true to explore code modules — xray_definitions file=[\"<dir>\"] auto-generates directory-grouped summary (autoSummary) when results are too many to list individually\n");
-    out.push_str("  EXAMPLE VIOLATION — the most common policy break:\n");
-    out.push_str("  - User intent: \"validate/check/verify whether code has/doesn't have X\"\n");
-    out.push_str("  - WRONG reasoning: \"I need to search for X -> search_files\"\n");
-    out.push_str("  - RIGHT: xray_grep terms=[\"X\"] countOnly=true (1 call, <1ms, clean yes/no)\n");
-    out.push_str("  - ROOT CAUSE: search_files is literally named the same as the intent \"search files\". This linguistic coincidence causes habit-driven selection, bypassing MANDATORY PRE-FLIGHT CHECK.\n");
-    out.push_str("  - PREVENTION: always pause 1 second before ANY built-in call: \"could xray_grep do this?\" Answer is YES ~100% of the time for indexed text searches.\n");
+    out.push_str("ANTI-PATTERNS: don't confuse a directory listing with code structure or a summary with complete results. Use excludeDir to skip test directories when requested.\n");
     if !def_extensions.is_empty() {
+        out.push_str("  - For module structure use xray_definitions file=[\"<dir>\"] (may return autoSummary); combine kinds with kind=[\"class\",\"interface\",\"enum\"] (OR).\n");
         let ext_dotted: Vec<String> = def_extensions.iter().map(|e| format!(".{}", e)).collect();
         out.push_str(&format!(
             "  - NEVER use xray_definitions for non-{} files (JSON, YAML, MD) — \
@@ -1249,21 +1200,17 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
 
     // (STRATEGY RECIPES removed from system-prompt rendering — available on-demand
     //  via xray_help. Inline reference kept:)
-    out.push_str("STRATEGY RECIPES: minimize unnecessary rounds, not evidence. Call xray_help for task-specific recipes; steps are conditional, not a mandatory call chain.\n");
+    out.push_str("STRATEGY RECIPES: minimize unnecessary rounds, not evidence. Optional: xray_help for task-specific recipes and examples; steps are conditional.\n");
 
     // --- Workspace discovery ---
     out.push_str("\nWORKSPACE DISCOVERY:\n");
-    out.push_str("  Every tool response includes serverDir, workspaceStatus, workspaceSource, workspaceGeneration in summary.\n");
+    out.push_str("  Verify analysisContext.source.workspaceRoot for indexed results or summary.serverDir for other tools.\n");
     out.push_str("  If workspaceStatus=\"unresolved\" — tools return WORKSPACE_UNRESOLVED error with hint.\n");
     out.push_str("  Fix: call xray_reindex dir=<project_path> to bind workspace and build index.\n");
     out.push_str("  If client supports MCP roots — workspace is auto-detected from roots/list.\n");
-    out.push_str("  Always check serverDir in responses to confirm you're searching the right directory.\n");
 
     // --- Git tools (brief mention) ---
-    out.push_str("\nGit tools: xray_git_history, xray_git_authors, xray_git_activity, xray_git_blame, xray_branch_status -- use for code history/blame/authorship investigations. Call xray_help for details.\n");
-
-    // --- Soft reference to xray_help ---
-    out.push_str("\nCall xray_help for detailed best practices with examples.\n");
+    out.push_str("\nGit revision checks -> xray_branch_status.\n");
     out.push_str("\n================================\n");
 
     out

@@ -195,7 +195,7 @@ fn test_guidance_prefix_dispatch_runs_after_warnings_and_metrics() {
         .split_once("\n\n")
         .expect("prefix mode should separate guidance and JSON suffix");
     assert!(prefix.starts_with("=== XRAY AGENT GUIDANCE ==="));
-    assert!(prefix.contains("→ Next: if more evidence is needed, narrow xray_grep filters"));
+    assert!(prefix.contains("→ Next: if needed, narrow xray_grep filters or read known parser-active targets with xray_definitions."));
     assert!(prefix.contains("Use xray_* MCP tools for indexed files; built-in read/search/edit equivalents are policy violations."));
 
     let output: Value = serde_json::from_str(suffix).unwrap();

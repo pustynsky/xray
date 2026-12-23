@@ -61,7 +61,7 @@ pub fn tool_definitions(def_extensions: &[String]) -> Vec<ToolDefinition> {
 pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_available: bool) -> Vec<ToolDefinition> {
     let lang_list = crate::tips::format_supported_languages(def_extensions);
     let xml_definition_note = if xml_on_demand_available {
-        " XML on-demand: for .xml, .config, .csproj, .vbproj, .fsproj, .vcxproj, .nuspec, .vsixmanifest, .manifestxml, .appxmanifest, .props, .targets, .resx files, use file='<path>' with containsLine=<N> or name='<element>' to parse XML on-the-fly and get structural context with parent promotion (leaf elements are auto-promoted to parent block). The name filter searches both element names AND text content of leaf elements (e.g., name='PremiumStorage' finds <ServiceType>PremiumStorage</ServiceType> and returns the parent block with matchedBy='textContent', matchedChild='ServiceType'). Text content search requires term >= 3 chars. Multiple leaf matches in same parent are de-duplicated into one result with matchedChildren array. Name matches take priority over textContent matches. Passing a directory path returns a clear error with guidance to use xray_fast."
+        " XML on-demand: use one file (.xml, .config, .csproj, .vbproj, .fsproj, .vcxproj, .nuspec, .vsixmanifest, .manifestxml, .appxmanifest, .props, .targets, .resx), not a directory (use xray_fast). Supply containsLine or name. Element names take priority over leaf text (>=3 chars, matchedBy='textContent'). Leaf matches promote to the parent, grouped by parent with matchedChild or matchedChildren."
     } else {
         ""
     };
@@ -176,7 +176,7 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
 
         ToolDefinition {
             name: "xray_fast".to_string(),
-            description: "PREFERRED file lookup tool — searches pre-built file name index. Instant results (~35ms for 100K files). Auto-builds index if not present. Pass multiple patterns as an array (`pattern: [\"UserService\",\"OrderProcessor\"]`) for multi-file lookup with OR semantics. Supports `pattern=['*']` or an empty array with `dir` to list ALL files/directories (wildcard listing). Use with dirsOnly=true to list subdirectories. ALWAYS use this instead of built-in list_files or list_directory. When dirsOnly=true with wildcard, returns directories sorted by fileCount (largest modules first) and includes fileCount field. Result list is unbounded — for 'does X exist' / scale checks use `countOnly=true`; on large repos always scope with `dir=`/`ext=` or cap with `maxResults=`.".to_string(),
+            description: "PREFERRED indexed file lookup (auto-builds index). Use instead of built-in listings. Batch patterns with OR; list with pattern=['*'] or [] plus dir; dirsOnly=true sorts by fileCount. Results are unbounded by default: use countOnly for existence, scope large searches with dir/ext or cap with maxResults.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -272,22 +272,12 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
             } else {
                 format!(
                     "PREFERRED for code exploration and source-body reading. \
-                     Discover structure with metadata; read identified bodies or containsLine targets directly without an overview. \
-                     Definition bodies are not whole files; container/member source overlaps. \
-                     Disambiguate by file/signature/range. \
-                     Uses pre-built AST index for instant results (~0.001s). \
-                     LANGUAGE-SPECIFIC: Supports {}. Only these extensions are indexed — for other file types (JSON, config, MD) use xray_grep.{} \
-                     Requires server started with --definitions flag. \
-                     Supports 'containsLine' to find which method/class contains a given line number. \
-                     Supports 'includeBody' to return actual source code inline. \
-                     Broad metadata queries can return autoSummary. Use offset=0 for ordinary list results, or narrow the query. \
-                     Line caps and response byte budgets still apply; use returned bodyContinuation arguments \
-                     when more source is needed. \
-                     ADVISORY HINTS: Property/Field results may include 'valueSourceHint' (string) when the \
-                     symbol carries an attribute with a string-literal argument — the hint surfaces those \
-                     literals as ready-to-grep keys for external config files (manifest, appsettings, env, \
-                     secrets). Shape-based: it does NOT classify the attribute as a binder, only frames \
-                     'if any attribute binds to external configuration, search here'.",
+                     Read identified symbols or containsLine targets directly with includeBody=true; no overview required. \
+                     Verify file/signature/range. Bodies are not whole files; containers overlap members. \
+                     For autoSummary, narrow metadata queries or use offset=0 for a list. \
+                     Line and byte caps apply; follow returned bodyContinuation args for more source. \
+                     Property/field valueSourceHint gives attribute literals to grep in config, not proof of binding. \
+                     Requires --definitions. Supports {}; use xray_grep for other indexed content.{}",
                     lang_list,
                     xml_definition_note,
                 )
@@ -463,22 +453,12 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
                 "Call chain analysis not available — definition index not configured. Start server with --definitions flag.".to_string()
             } else {
                 format!(
-                    "RECOMMENDED for call chain analysis -- find all callers of a method and build a call tree \
-                     (up or down) in a SINGLE sub-millisecond request. Supports {}. DI-aware. Returns a hierarchical \
-                     call tree with method signatures, file paths, and line numbers. Always specify the 'class' parameter \
-                     to avoid mixing callers from unrelated classes. Requires server started with --definitions flag. \
-                     Limitation: calls through local variables (e.g., `var x = service.GetFoo(); x.Bar()`) may not be \
-                     detected because the tool uses AST parsing without type inference. DI-injected fields, C# and TypeScript typed \
-                     parameters, direct receivers, and compatible ternary/nullish-coalescing receivers are supported. \
-                     ADVISORY HINTS (direction='up' only): the response may include an 'advisories' field (array of \
-                     strings) flagging known AST blind spots: (a) when class= is passed and the class implements an \
-                     interface, suggests re-running with class=IFoo to include interface-receiver call sites; \
-                     (b) when 1–3 callers are returned (and the result was NOT truncated), suggests an \
-                     'xray_grep terms=METHOD countOnly=true' cross-check to verify completeness against AST blind spots \
-                     (DI/dynamic dispatch). Suppressed when 'truncated' or 'perLevelTruncated' is true. \
-                     SCOPING: for prod-only investigation pass `productionOnly=true` to exclude test files/methods from \
-                     both the call tree and resultStatus. If the response sets `perLevelTruncated=true`, reduce `depth=` \
-                     or tighten `class=`/`excludeDir=` instead of raising `maxCallersPerLevel`.",
+                    "RECOMMENDED for DI-aware caller/callee trees with signatures, paths and lines. Supports {} with --definitions. \
+                     Specify class when known to avoid mixing names. AST matching supports direct receivers, injected fields, \
+                     typed C#/TypeScript parameters and compatible ternary/coalescing receivers, but can miss locals or dynamic calls. \
+                     Upward advisories may suggest an interface class or xray_grep cross-check for 1-3 callers; suppressed on truncation. \
+                     productionOnly=true excludes tests from the tree and resultStatus. For perLevelTruncated=true, \
+                     reduce depth or narrow class/excludeDir instead of raising maxCallersPerLevel.",
                     lang_list
                 )
             },
@@ -612,8 +592,15 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
         },
         ToolDefinition {
             name: "xray_edit".to_string(),
-            description: format!("ALWAYS USE THIS instead of apply_diff, search_and_replace, or insert_content for ANY file edit. Edit a file by line-range operations or text-match replacements. Auto-creates new files when they don't exist (treats as empty — use Mode A: operations [{{startLine:1, endLine:0, content:'...'}}] for new file content). Mode A (operations): Replace/insert/delete lines by line number. Applied bottom-up to avoid offset cascade. Mode B (edits): Find and replace text or regex patterns, or insert content after/before anchor text. Applied sequentially. Returns unified diff. Use dryRun=true to preview without writing — pure preview, no parent directories or temp files are created on disk. Works on any text file (not limited to --dir). Accepts absolute or relative paths. UTF-8 only: files with invalid UTF-8 sequences (Windows-1251, Shift-JIS, GB2312, Latin-1) are rejected with an error rather than silently corrupted via lossy decode. Supports multi-file editing via 'paths'. {} \
-                PREFERRED over apply_diff for all file edits — per-file replacement (temp + fsync + rename), per-call unique temp names so concurrent edits do not collide, no whitespace issues, minimal token cost. FLEX-WHITESPACE FALLBACK: Mode B search/replace and insertAfter/insertBefore try exact match first, then strip-trailing-WS, then trim-blank-lines; the 4th step (regex-based whitespace-collapsing match) is opt-in and only runs when the edit carries an `expectedContext` — without `expectedContext` a failed match returns `Text not found` with a hint (no silent cross-block misfires). FIELD-NAME ALIASES: edits[] items accept common cross-tool aliases (oldText/newText, oldString/newString, old_str/new_str, find/with, pattern/replacement, after/before/text → search/replace/insertAfter/insertBefore/content) and silently rewrite them to canonical names before validation; a conflict (both alias AND canonical present in the same item) is still rejected. IDEMPOTENCY: insertAfter/insertBefore detect if the would-be-inserted content already exists adjacent to the anchor and skip the edit (response: skippedDetails[].reason = \"alreadyApplied: ...\"). APPLIED: excludes skipIfNotFound/idempotent skips; counts in-memory applications, not writes. Thus applied>0 may pair with writeStatus=\"unchanged\". EDIT RESULTS: every successful response carries `editResults: [{{idx, matchCount}}]` — one entry per input edit in input order. matchCount reports actual replacements (Mode B) or 1-per-applied-op / 0-per-skipped-op (Mode A), letting callers detect over-matches without re-running the batch. RESULT FIDELITY: >2,000-line files return bounded, non-patchable hunks; rendered diffs >256 KB are truncated. Mixed LF/CRLF files are rejected before dryRun/write. Response lineEnding is \"LF\" or \"CRLF\"; pure CRLF stays CRLF on disk. BYTE NO-OP: exact final/source equality skips staging, replacement, and reindex. POST-WRITE VERIFICATION: committed files are re-read and byte-compared; mismatch is an error. SYNC REINDEX: committed files refresh content/definition indexes before response, so follow-up Xray queries see changes without watcher delay. Non-dryRun response fields: writeStatus (\"committed\" | \"unchanged\" — unchanged means final bytes matched the existing file and no write occurred), reindexStatus (\"completed\" | \"pending\" | \"skipped\"), reindexSkipReason (when skipped: \"contentUnchanged\", \"outsideServerDir\", \"extensionNotIndexed\", \"insideGitDir\", or \"ignoredByIndexRules\"), contentIndexUpdated (bool), defIndexUpdated (bool — true only after a complete definition delta apply), definitionGeneration (u64), fileListInvalidated (bool — true when a new file is created → xray_fast cache will rebuild on next call), reindexElapsedMs (string, e.g. \"0.42\"), skippedReason (DEPRECATED alias of reindexSkipReason — emitted alongside it for backward compat). dryRun: true OMITS all reindex fields. Multi-file responses report per-file reindex outcome and a single summary.reindexElapsedMs. If an index lock is poisoned during reindex, the response includes reindexWarning explaining that the FS watcher will reconcile within 500ms — the write itself has already completed.", crate::tips::EDIT_BATCH_GUIDANCE),
+            description: format!("ALWAYS USE THIS instead of apply_diff, search_and_replace, or insert_content for text edits. PREFERRED even for unindexed extensions. Absolute or relative paths, not limited to --dir. Invalid UTF-8 is rejected. Mode A (operations): bottom-up line ranges; create missing files with startLine:1,endLine:0. Mode B (edits): sequential text/regex replacements or anchored inserts. Returns unified diff; dryRun=true creates no files or directories. For multiple files use paths. {} \
+                Mode B tries exact, stripped trailing whitespace, then trimmed blank lines. Whitespace collapsing requires expectedContext; otherwise unmatched text returns `Text not found` with a hint. \
+                Aliases (oldText/newText, oldString/newString, old_str/new_str, find/with, pattern/replacement, after/before/text) normalize before validation; conflicts with canonical fields are rejected. \
+                Adjacent duplicate inserts are skipped (skippedDetails[].reason: alreadyApplied). applied excludes skips and counts in-memory changes, not writes. \
+                editResults lists idx and matchCount per input in order: replacements for Mode B, 1 applied or 0 skipped for Mode A. \
+                >2,000-line files return bounded, non-patchable hunks; rendered diffs >256 KB are truncated. Mixed LF/CRLF files are rejected before dryRun/write. lineEnding reports LF or CRLF. \
+                Byte-identical results skip staging, replacement and reindex (writeStatus=unchanged). Per-file replacements use unique temp files, fsync and rename; post-write byte mismatch is an error. \
+                Check reindexStatus (completed/pending/skipped), reindexSkipReason and reindexWarning before relying on index freshness. defIndexUpdated requires a complete delta; definitionGeneration tracks the index version. \
+                A poisoned lock warning follows a completed write; the watcher reconciles the index. dryRun omits reindex fields. Multi-file results report per-file outcomes and summary.reindexElapsedMs. See xray_help for skip reasons.", crate::tips::EDIT_BATCH_GUIDANCE),
             input_schema: json!({
                 "type": "object",
                 "properties": {

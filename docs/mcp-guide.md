@@ -161,11 +161,9 @@ The manual workspace registration below does not configure SDK Agent Host.
 
 4. **Restart VS Code** — the MCP server starts automatically. Your MCP-compatible AI agent (Roo Code, Cline, etc.) now has access to all MCP tools. The server also sends an `instructions` field during MCP initialization with best practices for tool selection. The instructions include:
    - **INTENT → TOOL MAPPING:** compact positive-framed lookup (`"see context around a match" → xray_grep showLines`, `"read source code" → xray_definitions includeBody`, etc.). Placed immediately after `CRITICAL OVERRIDE` so intent-first models see it before reaching NEVER-rules.
-   - **TASK ROUTING table:** maps user tasks to recommended tools (auto-generated, context-aware based on indexed file extensions).
-   - **MANDATORY PRE-FLIGHT CHECK:** Q1/Q2/Q3 questions the model should answer in `<thinking>` before ANY built-in tool call (read_file, apply_diff, search_files, write_to_file, list_files, list_directory, directory_tree, search_and_replace, insert_content). Explicit "habit/familiarity → UNJUSTIFIED" rule.
-   - **COST REALITY:** measured token/round-trip ratios (5x, 24x, 3x fewer) for common built-in patterns vs the xray equivalent. Rule of thumb: 2 built-in calls in a row on the same file = you should have used xray.
+   - **MANDATORY PRE-FLIGHT CHECK:** before using a built-in, check intent and scope, then identify a permitted exception or stay with Xray. Habit and quick checks are not exceptions.
    - **DECISION TRIGGERs:** routing guards for built-in operations, including editing and search. Indexed-body reads prefer selected definitions; required outside context has a scoped fallback.
-   - **Fallback rule:** guidance for uncertain file types.
+   - **Fallback rule:** check uncertain file types with `xray_info`. For any file, use a permitted exact raw read only if structural tools and scoped content search cannot supply required context or edit ranges.
    - **Strategy Recipes:** an on-demand `xray_help` reference rather than inlined recipes. Steps are conditional; minimize unnecessary rounds without a fixed call quota or loss of evidence.
    - **Named policy anchor:** the instructions are wrapped in `=== XRAY_POLICY ===` / `================================` so the agent sees a stable, reusable policy name during MCP initialization.
 
@@ -246,19 +244,24 @@ Behavior rules:
 
 ### `nextStepHint` dictionary
 
-The `nextStepHint` value depends on which tool was called. Navigation is optional:
+Initialization gives the Xray-first routing rules. Use `xray_definitions` directly
+for a known symbol or line; batch compatible names with the same filters and
+ranges. Neither a symbol map nor `xray_help` is a prerequisite. Use `xray_help`
+for examples, including edit modes and pagination workflows.
+
+The table lists fallback wording; tool-specific hints take precedence. Navigation is optional:
 stop when evidence is sufficient, and verify that suggested corrections preserve
 the intended target and restrictions. A generated first-file symbol map is not
 a search continuation or an exhaustive plan; skip it for an identified target.
 
 | Tool | `nextStepHint` |
 |------|----------------|
-| `xray_grep` | `"Next: if more evidence is needed, narrow xray_grep filters or read an identified parser-active target with xray_definitions."` |
-| `xray_fast` | `"Next: if more evidence is needed, inspect parser-active targets with xray_definitions, or use xray_grep for content."` |
-| `xray_definitions` | `"Next: if more evidence is needed, use xray_callers for call relationships or xray_grep for text/configuration references."` |
-| `xray_callers` | `"Next: if more evidence is needed, use xray_definitions for selected source or xray_grep for text references."` |
-| `xray_edit` | `"Next: if verification is needed, use xray_definitions for selected source or xray_grep for related references."` |
-| `xray_git_*` / `xray_branch_status` | `"Next: if more evidence is needed, use xray_definitions for selected source or xray_callers for call impact."` |
+| `xray_grep` | `"Next: if needed, narrow xray_grep filters or read known parser-active targets with xray_definitions."` |
+| `xray_fast` | `"Next: if needed, xray_definitions for parser-active targets or xray_grep for content."` |
+| `xray_definitions` | `"Next: if needed, xray_callers for calls or xray_grep for text/config references."` |
+| `xray_callers` | `"Next: if needed, xray_definitions for selected source or xray_grep for text references."` |
+| `xray_edit` | `"Next: if verifying, xray_definitions for selected source or xray_grep for related references."` |
+| `xray_git_*` / `xray_branch_status` | `"Next: if needed, xray_definitions for selected source or xray_callers for impact."` |
 | `xray_info`, `xray_help`, `xray_reindex`, `xray_reindex_definitions` | _(not present)_ |
 
 For `xray_grep` and `xray_fast` the server first tries a result-aware hint derived from the matched files. The values above are the fallbacks used when no result-specific hint applies.
@@ -269,8 +272,8 @@ Example:
 {
   "summary": {
     "tool": "xray_grep",
-    "policyReminder": "=== XRAY_POLICY === Prefer xray MCP tools over environment built-ins. Check xray applicability before next tool call. Use environment tools only with explicit justification. Indexed extensions: cs, ts, tsx. For other file types, use read_file or environment tools. INTENT->TOOL: context-around-match->xray_grep showLines | read-method-body->xray_definitions includeBody | stack-trace (file:line)->xray_definitions containsLine | replace-in-files->xray_edit | list-dir->xray_fast dirsOnly | find-callers->xray_callers. ================================",
-    "nextStepHint": "Next: if more evidence is needed, narrow xray_grep filters or read an identified parser-active target with xray_definitions."
+    "policyReminder": "=== XRAY_POLICY - ENFORCEMENT === REQUIRED: use xray_* for indexed reads, searches and edits. NO EXCEPTIONS for habit or quick checks. STOP: using a built-in when Xray covers the case is a protocol error. VIOLATION = calling built-in equivalents for [rs]: use xray_definitions (read), xray_grep (search), xray_edit (edit). INTENT->TOOL: context-around-match->xray_grep showLines | read-method-body->xray_definitions includeBody | stack-trace (file:line)->xray_definitions containsLine | replace-in-files->xray_edit | list-dir->xray_fast dirsOnly | find-callers->xray_callers. ================================",
+    "nextStepHint": "Next: if needed, narrow xray_grep filters or read known parser-active targets with xray_definitions."
   }
 }
 ```
