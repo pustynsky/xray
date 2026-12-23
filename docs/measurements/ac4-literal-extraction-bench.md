@@ -84,7 +84,7 @@ spectrum; the main ones are:
 | `\d+`                        | No extractable literal, exits early                           |
 | `(foo|bar|baz|...)*`         | Long OR chain, worst-case literal-set walk                    |
 
-Extraction takes tens of microseconds for typical patterns. Extreme ones,
+Extraction takes tens to a few hundred microseconds for typical patterns. Extreme ones,
 such as 100 nested groups or thousands of alternatives, take milliseconds.
 Size limits in the extractor keep that cost bounded. Investigate if a
 typical pattern exceeds `1 ms`.
