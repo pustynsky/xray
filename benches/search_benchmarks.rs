@@ -446,7 +446,7 @@ fn build_trigram_for_bench(inverted: &HashMap<String, Vec<Posting>>) -> TrigramI
         list.dedup();
     }
 
-    TrigramIndex { tokens, trigram_map }
+    TrigramIndex { tokens, trigram_map, ..Default::default() }
 }
 
 fn add_skewed_substring_tokens(index: &mut ContentIndex, decoy_count: usize) {

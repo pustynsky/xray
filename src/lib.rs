@@ -682,12 +682,147 @@ pub struct Posting {
 
 /// Trigram index for substring search.
 /// Maps 3-character sequences to tokens containing them.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct TrigramIndex {
-    /// All unique tokens from the inverted index, sorted alphabetically.
+    /// Unique tokens at the last full build or checkpoint, sorted alphabetically.
     pub tokens: Vec<String>,
     /// Trigram → sorted vec of token indices (into `tokens` vec).
     pub trigram_map: HashMap<String, Vec<u32>>,
+    /// Changes relative to the sorted base. Checkpoints fold them into the v5 layout.
+    #[serde(skip)]
+    pub delta: TrigramDelta,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrigramDelta {
+    added: std::collections::BTreeSet<String>,
+    removed: std::collections::BTreeSet<u32>,
+    added_bytes: usize,
+}
+
+impl TrigramIndex {
+    pub fn live_len(&self) -> usize {
+        self.tokens.len() - self.delta.removed.len() + self.delta.added.len()
+    }
+
+    /// Compare only touched keys against the immutable base, after the entire
+    /// batch has been applied. IDs never move while queries can see this base.
+    pub fn update_membership(&mut self, token: &str, present: bool) -> bool {
+        match self.tokens.binary_search_by(|key| key.as_str().cmp(token)) {
+            Ok(id) if present => self.delta.removed.remove(&(id as u32)),
+            Ok(id) => self.delta.removed.insert(id as u32),
+            Err(_) if present => {
+                if self.delta.added.insert(token.to_owned()) {
+                    self.delta.added_bytes += token.len();
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => {
+                if self.delta.added.remove(token) {
+                    self.delta.added_bytes -= token.len();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn needs_compaction(&self) -> bool {
+        // Bound both the candidate scan per term and retained long identifiers.
+        self.delta.added.len() + self.delta.removed.len() > 1024
+            || self.delta.added_bytes > 64 * 1024
+    }
+
+    /// Candidate IDs must be in ascending order, as in the base posting lists.
+    pub fn matching_tokens<'a>(&'a self, term: &str, ids: impl IntoIterator<Item = u32>) -> Vec<&'a str> {
+        let mut removed = self.delta.removed.iter().copied().peekable();
+        let mut matches = Vec::new();
+        for id in ids {
+            while removed.next_if(|&next| next < id).is_some() {}
+            if removed.peek() == Some(&id) {
+                continue;
+            }
+            if let Some(token) = self.tokens.get(id as usize).filter(|token| token.contains(term)) {
+                matches.push(token.as_str());
+            }
+        }
+
+        // Merge backwards in place so unread base matches are never overwritten.
+        let mut base = matches.len();
+        matches.extend(self.delta.added.iter().map(String::as_str).filter(|token| token.contains(term)));
+        if base > 0 && base < matches.len() && matches[base - 1] > matches[base] {
+            let added = matches[base..].to_vec();
+            for (i, &token) in added.iter().enumerate().rev() {
+                let end = base;
+                while base > 0 && matches[base - 1] > token {
+                    base -= 1;
+                }
+                matches.copy_within(base..end, base + i + 1);
+                matches[base + i] = token;
+            }
+        }
+        matches
+    }
+
+    /// Merge during the existing checkpoint copy. Translate postings instead
+    /// of generating and sorting every trigram again on save or startup.
+    fn checkpoint(&self) -> Self {
+        if self.delta.added.is_empty() && self.delta.removed.is_empty() {
+            return self.clone();
+        }
+        let mut tokens = Vec::with_capacity(self.live_len());
+        let mut remap = vec![u32::MAX; self.tokens.len()];
+        let mut additions = self.delta.added.iter().peekable();
+        let mut extra = HashMap::<String, Vec<u32>>::new();
+        let mut add = |new: &String, tokens: &mut Vec<String>| {
+            for tri in generate_trigrams(new) {
+                extra.entry(tri).or_default().push(tokens.len() as u32);
+            }
+            tokens.push(new.clone());
+        };
+        let mut removed = self.delta.removed.iter().copied().peekable();
+        for (i, token) in self.tokens.iter().enumerate() {
+            if removed.next_if_eq(&(i as u32)).is_some() { continue; }
+            while let Some(new) = additions.next_if(|new| *new < token) {
+                add(new, &mut tokens);
+            }
+            remap[i] = tokens.len() as u32;
+            tokens.push(token.clone());
+        }
+        for new in additions {
+            add(new, &mut tokens);
+        }
+        let mut trigram_map = HashMap::with_capacity(self.trigram_map.len());
+        for (tri, ids) in &self.trigram_map {
+            let mut translated = Vec::with_capacity(ids.len());
+            translated.extend(ids.iter().filter_map(|&id| remap.get(id as usize).copied())
+                .filter(|&id| id != u32::MAX));
+            if !translated.is_empty() { trigram_map.insert(tri.clone(), translated); }
+        }
+        for (tri, ids) in extra {
+            let list = trigram_map.entry(tri).or_default();
+            list.extend(ids);
+            list.sort_unstable();
+            list.dedup();
+        }
+        Self { tokens, trigram_map, ..Self::default() }
+    }
+}
+
+impl Serialize for TrigramIndex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if !self.delta.added.is_empty() || !self.delta.removed.is_empty() {
+            return self.checkpoint().serialize(serializer);
+        }
+        let mut state = serializer.serialize_struct("TrigramIndex", 2)?;
+        state.serialize_field("tokens", &self.tokens)?;
+        state.serialize_field("trigram_map", &self.trigram_map)?;
+        state.end()
+    }
 }
 
 /// Generate trigrams (3-char sliding windows) from a token.
@@ -949,7 +1084,7 @@ impl ContentIndex {
             total_tokens: self.total_tokens,
             extensions: self.extensions.clone(),
             file_token_counts: self.file_token_counts.clone(),
-            trigram: self.trigram.clone(),
+            trigram: self.trigram.checkpoint(),
             trigram_dirty: self.trigram_dirty,
             path_to_id: self.path_to_id.clone(),
             read_errors: self.read_errors,

@@ -861,7 +861,7 @@ fn test_wide_substring_waits_for_inflight_trigram_rebuild() {
 }
 
 #[test]
-fn test_xray_edit_schedules_background_trigram_rebuild() {
+fn test_xray_edit_keeps_small_trigram_updates_ready() {
     let temp_dir = tempfile::tempdir().unwrap();
     let root = crate::canonicalize_test_root(temp_dir.path());
     let file_path = root.join("Edited.cs");
@@ -899,17 +899,37 @@ fn test_xray_edit_schedules_background_trigram_rebuild() {
     let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
     assert_eq!(output["contentIndexUpdated"], true);
 
+    for (term, expected) in [("afterneed", 1), ("beforeneed", 0)] {
+        let out = regex_queue_output(&ctx, &json!({"terms":[term], "substring":true}));
+        assert_eq!(out["files"].as_array().unwrap().len(), expected);
+    }
+    let out = regex_queue_output(&ctx, &json!({"terms":["AfterNeedle"], "lineRegex":true, "ext":["cs"]}));
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+    let result = dispatch_tool(&ctx, "xray_edit", &json!({
+        "path": file_path_string,
+        "edits": [{"search": "AfterNeedle", "replace": "\nAfterNeedle AfterNeedle"}],
+    }));
+    assert!(!result.is_error);
+    let out = regex_queue_output(&ctx, &json!({"terms":["afterneed"], "substring":true}));
+    assert_eq!(out["files"][0]["lines"], json!([2]));
+    assert!(!ctx.index.read().unwrap().trigram_dirty);
+    assert_eq!(ctx.trigram_build_gate.attempts.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // Overflow still exercises the background edit worker, without an on-demand query.
+    let bulk = (0..1100).map(|i| format!("newtoken{i}")).collect::<Vec<_>>().join(" ");
+    let result = dispatch_tool(&ctx, "xray_edit", &json!({
+        "path": file_path_string,
+        "edits": [{"search": "AfterNeedle AfterNeedle", "replace": bulk}],
+    }));
+    assert!(!result.is_error);
     let gate = &ctx.trigram_build_gate;
-    let (busy, _) = gate.done.wait_timeout_while(gate.building.lock().unwrap(),
+    let (busy, timeout) = gate.done.wait_timeout_while(gate.building.lock().unwrap(),
         std::time::Duration::from_secs(5), |busy| {
             *busy || gate.attempts.load(std::sync::atomic::Ordering::Relaxed) == 0
         }).unwrap();
-    assert!(!*busy);
+    assert!(!*busy && !timeout.timed_out());
     drop(busy);
-    let idx = ctx.index.read().unwrap();
-    assert!(!idx.trigram_dirty && idx.trigram.tokens.iter().any(|token| token == "afterneedle"));
-    drop(idx);
-    let trigram = ctx.trigram_build_gate.snapshot(&ctx.index);
+    let trigram = gate.snapshot(&ctx.index);
     assert_eq!(trigram.last_dirty_trigger, super::utils::TrigramDirtyTrigger::Edit);
     assert_eq!(trigram.last_build_trigger, super::utils::TrigramBuildTrigger::Edit);
     assert!(trigram.last_build_ms.is_some());

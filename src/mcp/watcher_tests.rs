@@ -743,7 +743,8 @@ fn test_targeted_purge_matches_full_scan() {
         &targeted_counts,
         &ids,
     );
-    batch_purge_files(&mut full_scan.index, &mut full_scan.file_tokens, &full_scan_counts, &ids);
+    let scanned = batch_purge_files(&mut full_scan.index, &mut full_scan.file_tokens, &full_scan_counts, &ids);
+    assert_eq!(scanned, touched_tokens);
 
     assert_eq!(touched_tokens, vec![
         "exclusive_a".to_string(),
@@ -788,12 +789,8 @@ fn test_fallback_when_file_tokens_empty() {
     let file_token_counts = index.file_token_counts.clone();
     let touched_tokens = batch_purge_files(&mut index.index, &mut index.file_tokens, &file_token_counts, &ids);
 
-    assert_eq!(touched_tokens, vec![
-        "exclusive_a".to_string(),
-        "exclusive_b".to_string(),
-        "exclusive_c".to_string(),
-        "shared".to_string(),
-    ]);
+    // Scanning without a reverse map must not snapshot unrelated vocabulary.
+    assert_eq!(touched_tokens, ["exclusive_b", "shared"]);
     assert!(!index.index.contains_key("exclusive_b"));
     assert!(index.index["shared"].iter().all(|posting| posting.file_id != 1));
 }
@@ -1221,6 +1218,74 @@ fn make_batch_test_setup()
     let index = build_watch_index_from(index);
 
     (tmp, dir, Arc::new(RwLock::new(index)))
+}
+
+#[test]
+fn watcher_trigram_delta_matches_full_index_and_checkpoint() {
+    let (_tmp, root, index) = make_batch_test_setup();
+    let cache = tempfile::tempdir().unwrap();
+    let gate = test_trigram_build_gate();
+    let a = root.join("a.cs");
+    let b = root.join("b.cs");
+    {
+        let mut idx = index.write().unwrap();
+        idx.trigram = crate::index::build_trigram_index(&idx.index);
+    }
+    let original = index.read().unwrap().trigram.tokens.clone();
+    for (step, (left, right)) in [
+        ("Alpha HttpClient client", "class Beta ILogger logger"),
+        ("HttpClient client", "class Alpha Beta ILogger logger"),
+        ("HttpClient client", "class Aaaaa Beta ILogger logger"),
+        ("HttpClient client Zzzzz", "class Aaaaa Beta ILogger logger"),
+        ("HttpClient client", "class Beta ILogger logger"),
+        ("Alpha HttpClient client", "class Beta ILogger logger"),
+    ].into_iter().enumerate() {
+        std::fs::write(&a, left).unwrap();
+        std::fs::write(&b, right).unwrap();
+        let mut dirty = HashSet::from([a.clone(), b.clone()]);
+        process_batch(&index, &None, &mut dirty, &mut HashSet::new(), &gate);
+        let idx = index.read().unwrap();
+        assert!(!idx.trigram_dirty);
+        assert_eq!(idx.trigram.tokens, original);
+        let full = crate::index::build_trigram_index(&idx.index);
+        if step < 2 { assert_eq!(full.tokens, original); }
+        if step == 2 { assert_eq!(full.tokens.len(), original.len()); assert_ne!(full.tokens, original); }
+        for term in ["a", "aaa", "lph", "client", "zzz"] {
+            let expected: Vec<_> = full.tokens.iter().map(String::as_str).filter(|t| t.contains(term)).collect();
+            assert_eq!(idx.trigram.matching_tokens(term, 0..original.len() as u32), expected);
+        }
+        crate::save_content_index(&idx, cache.path()).unwrap();
+        let saved = crate::load_content_index(&idx.root, "cs", cache.path()).unwrap();
+        assert!(!saved.trigram_dirty);
+        assert_eq!(saved.trigram.tokens, full.tokens);
+        assert_eq!(saved.trigram.trigram_map, full.trigram_map);
+        if step == 2 {
+            let mut reloaded = build_watch_index_from(saved);
+            reloaded.index.remove("aaaaa");
+            update_trigram_membership(&mut reloaded, full.tokens.len(), &["aaaaa".into()]);
+            assert!(!reloaded.trigram_dirty);
+            assert_eq!(reloaded.build_head().trigram.tokens,
+                crate::index::build_trigram_index(&reloaded.index).tokens);
+        }
+    }
+    assert_eq!(gate.attempts.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn trigram_delta_byte_bound_and_dirty_generation() {
+    let mut idx = ContentIndex::default();
+    let long = "a".repeat(64 * 1024);
+    idx.index.insert(long.clone(), vec![Posting { file_id: 0, lines: vec![1] }]);
+    update_trigram_membership(&mut idx, 0, &[long]);
+    assert!(!idx.trigram_dirty);
+    idx.index.insert("more".into(), vec![Posting { file_id: 0, lines: vec![1] }]);
+    update_trigram_membership(&mut idx, 1, &["more".into()]);
+    assert!(idx.trigram_dirty);
+    let snapshot = idx.trigram_generation;
+    idx.index.remove("more");
+    update_trigram_membership(&mut idx, 2, &["more".into()]);
+    assert!(idx.trigram_dirty);
+    assert_ne!(idx.trigram_generation, snapshot);
 }
 
 fn watcher_token_regex_projection(output: &Value) -> Value {

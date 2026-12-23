@@ -793,7 +793,7 @@ fn make_test_index(
         files,
         index,
         file_token_counts,
-        trigram: TrigramIndex { tokens, trigram_map },
+        trigram: TrigramIndex { tokens, trigram_map, ..Default::default() },
         ..Default::default()
     }
 }
@@ -1024,7 +1024,7 @@ fn test_expand_substring_terms_matches_via_trigram() {
             trigram_map.entry(tri).or_default().push(idx as u32);
         }
     }
-    let trigram_idx = TrigramIndex { tokens, trigram_map };
+    let trigram_idx = TrigramIndex { tokens, trigram_map, ..Default::default() };
 
     // "client" is a substring of "httpclient" only
     let terms = vec!["client".to_string()];
@@ -1045,7 +1045,7 @@ fn test_expand_substring_terms_matches_multiple() {
             trigram_map.entry(tri).or_default().push(idx as u32);
         }
     }
-    let trigram_idx = TrigramIndex { tokens, trigram_map };
+    let trigram_idx = TrigramIndex { tokens, trigram_map, ..Default::default() };
 
     // "http" is a substring of both httpclient and httphandler
     let terms = vec!["http".to_string()];
@@ -1064,7 +1064,7 @@ fn test_expand_substring_terms_no_match() {
             trigram_map.entry(tri).or_default().push(idx as u32);
         }
     }
-    let trigram_idx = TrigramIndex { tokens, trigram_map };
+    let trigram_idx = TrigramIndex { tokens, trigram_map, ..Default::default() };
 
     let terms = vec!["zzzzz".to_string()];
     let result = expand_substring_terms(&terms, &trigram_idx);
@@ -1080,7 +1080,7 @@ fn test_expand_substring_terms_short_term_linear_scan() {
         "abc".to_string(),
     ];
     let trigram_map: HashMap<String, Vec<u32>> = HashMap::new(); // empty — short terms don't use it
-    let trigram_idx = TrigramIndex { tokens, trigram_map };
+    let trigram_idx = TrigramIndex { tokens, trigram_map, ..Default::default() };
 
     // "ax" should match "ax" via linear scan
     let terms = vec!["ax".to_string()];
@@ -1091,7 +1091,7 @@ fn test_expand_substring_terms_short_term_linear_scan() {
 #[test]
 fn test_expand_substring_terms_unicode_short_term_linear_scan() {
     let tokens = vec!["中".to_string(), "中文".to_string(), "abc".to_string()];
-    let trigram_idx = TrigramIndex { tokens, trigram_map: HashMap::new() };
+    let trigram_idx = TrigramIndex { tokens, ..Default::default() };
 
     let result = expand_substring_terms(&["中".to_string()], &trigram_idx);
 

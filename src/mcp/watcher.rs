@@ -1319,6 +1319,7 @@ fn update_content_index_with_scope(
                 // CLI load, so `xray grep` never pays reverse-map memory/cpu.
                 idx.rebuild_file_tokens();
             }
+            let previous_vocab_len = idx.index.len();
             let mut touched_tokens = Vec::new();
 
             // Batch purge: touch only stale files' token posting lists when
@@ -1385,7 +1386,7 @@ fn update_content_index_with_scope(
                 // A targeted batch cannot certify the whole index: another path
                 // may still need a retry. Only reconciliation can
                 // advance the persisted content watermark.
-                idx.invalidate_trigram();
+                update_trigram_membership(idx, previous_vocab_len, &touched_tokens);
             }
 
             // Conditionally shrink collections after retain() to release excess capacity.
@@ -1949,6 +1950,31 @@ fn update_definition_index_batch(
                 retry_removed_paths: Vec::new(),
             }
         }
+    }
+}
+
+fn update_trigram_membership(idx: &mut ContentIndex, previous_len: usize, touched: &[String]) {
+    if idx.trigram_dirty || idx.trigram.live_len() != previous_len {
+        idx.invalidate_trigram();
+        return;
+    }
+    let mut changed = false;
+    for token in touched {
+        changed |= idx.trigram.update_membership(token, idx.index.contains_key(token));
+        if idx.trigram.needs_compaction() {
+            idx.trigram.delta = Default::default();
+            idx.invalidate_trigram();
+            debug!("trigram update: full rebuild required");
+            return;
+        }
+    }
+    if idx.trigram.live_len() != idx.index.len() {
+        idx.invalidate_trigram();
+        warn!("Incomplete trigram update; scheduling a full rebuild");
+    } else if changed {
+        debug!("trigram update: incremental");
+    } else {
+        debug!("trigram update: unchanged vocabulary");
     }
 }
 
@@ -2611,10 +2637,13 @@ fn batch_purge_files(
         // Compatibility path for cold/deserialized indexes before
         // `rebuild_file_tokens()` has run. It is slower, but correct because it
         // inspects every posting instead of trusting absent reverse data.
-        let mut touched_tokens = Vec::with_capacity(inverted.len());
+        let mut touched_tokens = Vec::new();
         inverted.retain(|token, postings| {
-            touched_tokens.push(token.clone());
+            let before = postings.len();
             postings.retain(|p| !file_ids.contains(&p.file_id));
+            if postings.len() != before {
+                touched_tokens.push(token.clone());
+            }
             !postings.is_empty()
         });
         touched_tokens.sort_unstable();
@@ -3509,6 +3538,7 @@ fn reconcile_content_index_with_disk_files_scoped(
                     }
                 }
             }
+            let previous_vocab_len = idx.index.len();
             let mut touched_tokens = Vec::new();
 
             // Batch purge stale postings through file_tokens when available.
@@ -3566,7 +3596,7 @@ fn reconcile_content_index_with_disk_files_scoped(
                 if !has_failed_indexed_files {
                     idx.created_at = walk_start;
                 }
-                idx.invalidate_trigram();
+                update_trigram_membership(idx, previous_vocab_len, &touched_tokens);
             }
 
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

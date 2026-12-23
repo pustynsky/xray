@@ -276,6 +276,7 @@ fn test_warm_up_with_data() {
         extensions: vec!["cs".to_string()],
         file_token_counts: vec![1, 1],
         trigram: TrigramIndex {
+            delta: Default::default(),
             tokens: vec!["httpclient".to_string(), "httphandler".to_string()],
             trigram_map,
         },
@@ -295,6 +296,7 @@ fn test_warm_up_is_idempotent() {
         root: ".".to_string(),
         files: vec!["file1.cs".to_string()],
         trigram: TrigramIndex {
+            delta: Default::default(),
             tokens: vec!["abcdef".to_string()],
             trigram_map,
         },
@@ -330,6 +332,7 @@ fn test_warm_up_then_search_works() {
         extensions: vec!["cs".to_string()],
         file_token_counts: vec![1],
         trigram: TrigramIndex {
+            delta: Default::default(),
             tokens: vec!["foobar".to_string()],
             trigram_map,
         },
@@ -695,6 +698,7 @@ fn test_trigram_index_serialization_roundtrip() {
     trigram_map.insert("abc".to_string(), vec![0, 1, 2]);
     trigram_map.insert("bcd".to_string(), vec![1, 2]);
     let ti = TrigramIndex {
+        delta: Default::default(),
         tokens: vec!["abcdef".to_string(), "bcdefg".to_string(), "cdefgh".to_string()],
         trigram_map,
     };
@@ -710,6 +714,7 @@ fn test_content_index_with_trigram_serialization() {
     let ci = ContentIndex {
         root: ".".to_string(),
         trigram: TrigramIndex {
+            delta: Default::default(),
             tokens: vec!["hello".to_string()],
             trigram_map: {
                 let mut m = HashMap::new();

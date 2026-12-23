@@ -20,7 +20,7 @@ use code_xray::{normalize_identifier_for_file_stem, score_token_tf_idf};
 #[allow(unused_imports)] // `self` needed by test submodules for utils::ExcludePatterns
 use super::utils::{self,
     build_line_content_from_matches, inject_branch_warning, is_under_dir, json_to_string,
-    intersect_trigram_postings, matches_ext_filter, partition_verified_lines,
+    find_matching_tokens_for_term, matches_ext_filter, partition_verified_lines,
     read_enum_string_with_default, stale_lines_warning, stale_phrase_warning,
     validate_search_dir,
 };
@@ -1186,12 +1186,9 @@ fn files_containing_substring(
     trigram_idx: &crate::TrigramIndex,
     inverted: &HashMap<String, Vec<crate::Posting>>,
 ) -> HashSet<u32> {
-    let token_ids = find_matching_tokens_for_term(term, trigram_idx);
     let mut out = HashSet::new();
-    for tok_id in token_ids {
-        if let Some(token) = trigram_idx.tokens.get(tok_id as usize)
-            && let Some(postings) = inverted.get(token)
-        {
+    for token in find_matching_tokens_for_term(term, trigram_idx) {
+        if let Some(postings) = inverted.get(token) {
             for p in postings {
                 out.insert(p.file_id);
             }
@@ -2142,11 +2139,13 @@ pub(crate) fn schedule_watcher_trigram(
     index: &Arc<RwLock<ContentIndex>>,
     gate: &Arc<utils::TrigramRebuildGate>,
 ) {
+    if !index.read().unwrap_or_else(|e| e.into_inner()).trigram_dirty { return; }
     gate.mark_dirty(utils::TrigramDirtyTrigger::Watcher);
     schedule_trigram(index, gate, utils::TrigramBuildTrigger::Watcher);
 }
 
 pub(crate) fn schedule_trigram_rebuild_after_edit(ctx: &HandlerContext) {
+    if !ctx.index.read().unwrap_or_else(|e| e.into_inner()).trigram_dirty { return; }
     ctx.trigram_build_gate.mark_dirty(utils::TrigramDirtyTrigger::Edit);
     schedule_trigram(&ctx.index, &ctx.trigram_build_gate, utils::TrigramBuildTrigger::Edit);
 }
@@ -3842,38 +3841,6 @@ fn auto_switch_to_phrase_if_needed(
     Some(result)
 }
 
-/// Find token indices matching a term as a substring via the trigram index.
-/// For short terms (<3 chars), falls back to linear scan.
-/// Returns indices into the trigram token list.
-fn find_matching_tokens_for_term(
-    term: &str,
-    trigram_idx: &crate::TrigramIndex,
-) -> Vec<u32> {
-    if term.chars().count() < 3 {
-        // Linear scan for very short terms (no trigrams possible)
-        return trigram_idx.tokens.iter().enumerate()
-            .filter(|(_, tok)| tok.contains(term))
-            .map(|(i, _)| i as u32)
-            .collect();
-    }
-
-    let Some(candidate_indices) = intersect_trigram_postings(term, trigram_idx) else {
-        return Vec::new();
-    };
-
-    // Verify candidates actually contain the term (.contains() check)
-    let verify_start = Instant::now();
-    let verified: Vec<u32> = candidate_indices.into_iter()
-        .filter(|&idx| {
-            trigram_idx.tokens.get(idx as usize)
-                .is_some_and(|tok| tok.contains(term))
-        })
-        .collect();
-    debug!("[substring-trace] Token verification for '{}': {} verified from candidates in {:.3}ms",
-        term, verified.len(), verify_start.elapsed().as_secs_f64() * 1000.0);
-    verified
-}
-
 #[derive(Default)]
 struct CountOnlyFileEntry {
     occurrences: usize,
@@ -4372,10 +4339,7 @@ fn handle_substring_search(
             tokens.sort_unstable();
             tokens
         } else {
-            let matched_token_indices = find_matching_tokens_for_term(term, trigram_idx);
-            matched_token_indices.iter()
-                .filter_map(|&idx| trigram_idx.tokens.get(idx as usize).map(String::as_str))
-                .collect()
+            find_matching_tokens_for_term(term, trigram_idx)
         };
         diag.index_search_ms += index_search_start
             .map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);

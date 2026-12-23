@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Avoid full substring-index rebuilds after small saves.** Watcher updates and
+  `xray_edit` keep the index ready when only occurrences change. Small vocabulary
+  changes are searchable immediately, including by `lineRegex`. Substring searches
+  merge new matches without re-sorting the full result set. Larger batches
+  still use the background rebuild. Existing caches remain compatible
+  ([#567](https://github.com/pustynsky/xray/issues/567)).
+
 - **Find C# extension methods called on a value.** `xray_callers` with
   `direction=down` returned no callee for `text.Target()` and claimed the answer
   was complete. The same calls were missing from `direction=up` with a `symbolId`
