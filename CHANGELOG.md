@@ -28,6 +28,10 @@
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).
 
+- **Shorten repeated MCP guidance.** Initialization, tool descriptions and
+  follow-up hints now repeat fewer instructions. Read known symbols directly
+  or batch compatible reads; `xray_help` remains optional (#533).
+
 - **Require every condition in `xray grep --all`.** Multiple tokens matching one
   substring or regex no longer stand in for a missing condition. A single token
   can still match several conditions (#468).

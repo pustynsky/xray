@@ -71,24 +71,23 @@ Tests for MCP server protocol, async startup, graceful shutdown, LZ4 compression
 
 ---
 
-### T39d: `serve` — MCP initialize instructions contain intent-first tool-selection sections (INTENT → TOOL MAPPING, MANDATORY PRE-FLIGHT CHECK, COST REALITY)
+### T39d: `serve` — MCP initialize instructions route by intent
 
-**Goal:** Validate that the rendered `XRAY_POLICY` in MCP `initialize.result.instructions` contains the three positive-framing sections that shortcut intent-first models to xray tools before NEVER-rules.
+**Goal:** With a source parser active, verify that `initialize.result.instructions` routes directly to Xray without a compulsory overview or help call.
 
 **Expected:**
 
 - `result.instructions` contains `INTENT -> TOOL MAPPING` section with at least these pairs:
   - `xray_grep showLines=true` (context-around-match intent)
-  - `xray_definitions name='X' includeBody=true` (read source intent)
+  - `xray_definitions name=["X"] includeBody=true` (read source intent)
   - `containsLine=N` (stack-trace intent)
   - `xray_edit with multiple edits` (replace-in-files intent)
-  - `xray_fast pattern='*' dir='<path>' dirsOnly=true` (list-dir intent)
-- `result.instructions` contains `MANDATORY PRE-FLIGHT CHECK` with `Q1:`, `Q2:`, and the word `UNJUSTIFIED`
-- `result.instructions` contains `COST REALITY` with `3-24x cheaper` and `2 built-in calls in a row on the same file`
-- Section order: `INTENT -> TOOL MAPPING` appears BEFORE `MANDATORY PRE-FLIGHT CHECK`, which appears BEFORE `COST REALITY`, which appears BEFORE `NEVER READ` and `ANTI-PATTERNS` (positive triggers first, negative rules after)
+  - `xray_fast pattern=["*"] dir='<path>' dirsOnly=true` (list-dir intent)
+- Read identified targets directly. Batch compatible names, not versioned targets, continuations or distinct scopes.
+- `INTENT -> TOOL MAPPING` precedes `MANDATORY PRE-FLIGHT CHECK`, then `NEVER READ` and `ANTI-PATTERNS`.
 - `STRATEGY RECIPES` contains an on-demand `xray_help` reference and conditional steps, prioritizing necessary evidence over a fixed call quota. Individual recipe bracket-labels are not inlined.
 
-**Unit tests:** `test_instructions_has_intent_mapping`, `test_instructions_has_preflight_check`, `test_instructions_has_cost_reality`, `test_instructions_section_order`, `test_instructions_strategy_recipes_trimmed`
+**Unit tests:** `test_instructions_has_intent_mapping`, `test_instructions_has_preflight_check`, `test_instructions_prioritize_evidence_over_call_counts`, `test_instructions_section_order`, `test_instructions_strategy_recipes_trimmed`, `test_guidance_keeps_known_reads_direct_and_help_optional`
 
 **Status:** ✅ Implemented (unit test coverage)
 
@@ -118,17 +117,17 @@ Tests for MCP server protocol, async startup, graceful shutdown, LZ4 compression
 
 ### T39f: `serve` — MCP initialize instructions contain v3 read/search/edit symmetry (TERMS block, tool-name-agnostic edit rule, MISCONCEPTION ALERT, Q3 pre-flight, EXCEPTIONS)
 
-**Goal:** Validate that the rendered `XRAY_POLICY` symmetrically enforces read/search/edit at the same severity, uses tool-name-agnostic formulations for edit, and provides explicit misconception-alert / exceptions / self-audit hooks for edit-tool drift (user story `todo_approved_2026-04-17_xray-edit-policy-symmetry.md`).
+**Goal:** Verify that `XRAY_POLICY` gives read, search and edit rules equal priority, identifies exceptions and explains how to recover from using the wrong tool.
 
 **Expected:**
 
 - `result.instructions` contains a `=== TERMS ===` definitions block that:
-  - defines `"xray tools"` and `"your built-in tools"`
+  - defines `"xray tools"` and `"built-in tools"`
   - explicitly notes that built-in tool names differ per LLM host
   - appears BEFORE the `CRITICALLY IMPORTANT` (CRITICAL OVERRIDE) section
 - The edit rule is **tool-name-agnostic**:
-  - headline reads `NEVER USE your built-in edit tools for EDITING existing text files. ALWAYS use xray_edit — regardless of file extension.`
-  - explicitly says `xray_edit works on ALL text files, NOT only on indexed extensions`
+  - headline reads `NEVER USE your built-in edit tools for EDITING existing text files, regardless of file extension.`
+  - explicitly says `xray_edit works on ALL text files (UTF-8), NOT only on indexed extensions`
   - explains `xray_edit operates on BYTES, not on AST` (or equivalent)
 - The edit rule contains a `MISCONCEPTION ALERT` block that:
   - quotes the exact wrong pattern (`"this file is not indexed"`)
@@ -137,14 +136,9 @@ Tests for MCP server protocol, async startup, graceful shutdown, LZ4 compression
   - CREATING new files — built-in whole-file-write tool acceptable
   - FULL FILE REWRITE >200 lines — built-in whole-file-write tool acceptable
   - BINARY files / byte-exact preservation — built-in tool with justification
-- `MANDATORY PRE-FLIGHT CHECK` has a `Q3 (justification)` question (not just Q1/Q2) that:
-  - enumerates valid reasons (a)-(e)
-  - explicitly marks `"habit"` / `"familiarity"` as `UNJUSTIFIED`
-  - addresses READ, SEARCH, EDIT operations separately inside Q2
-- The pre-flight block contains an `ENFORCEMENT` clause stating `omitting the <thinking> block before a built-in call is itself a violation`
-- The pre-flight block contains a `SELF-AUDIT HOOK` for post-call recovery
+- `MANDATORY PRE-FLIGHT CHECK` covers intent (Q1), READ/SEARCH/EDIT scope (Q2) and justification (Q3). Small edits alone are `UNJUSTIFIED`; habit and familiarity do not qualify. Switch back to Xray after a misstep.
+- For both content-only and mixed profiles, check that a permitted exact raw read is limited to context or edit ranges unavailable through structural tools and scoped content search (`test_guidance_raw_read_exception_covers_content_only_files`).
 - `xray_edit` instructions explain that editing is independent of indexed extensions and batches are best effort. Check destinations, reported committed paths and retained backups before retrying.
-- `ANTI-PATTERNS` contains the extension-based edit-tool entry: `NEVER choose a built-in edit tool based on file extension`
 - All three operation rules (READ / SEARCH / EDIT) continue to use `NEVER` at symmetric severity:
   - READ: `NEVER READ .{ext} FILES DIRECTLY`
   - EDIT: `NEVER USE your built-in edit tools for EDITING`

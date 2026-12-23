@@ -2230,7 +2230,7 @@ fn test_callers_next_step_hint_generic_fallback_for_normal_call_tree() {
     let hint = v["summary"]["nextStepHint"].as_str().unwrap();
 
     assert!(v["summary"].get("templateNavigation").is_none());
-    assert_eq!(hint, "Next: if more evidence is needed, use xray_definitions for selected source or xray_grep for text references.");
+    assert_eq!(hint, "Next: if needed, xray_definitions for selected source or xray_grep for text references.");
 }
 
 
@@ -4940,27 +4940,29 @@ fn test_callees_offset_pages_top_level_roots() {
 
 #[test]
 fn test_large_call_tree_byte_cap_returns_recoverable_root_page() {
-    let mut ctx = build_callers_fixture_with_n_callers(30);
+    // Exceed the byte cap even without guidance, but not the traversal cap.
+    let caller_count = 60;
+    let mut ctx = build_callers_fixture_with_n_callers(caller_count);
     ctx.max_response_bytes = 5_000;
     let result = super::super::dispatch_tool(&ctx, "xray_callers", &json!({
         "method": ["process"],
         "class": "OrderService",
         "depth": 1,
-        "maxCallersPerLevel": 40,
+        "maxCallersPerLevel": caller_count + 1,
     }));
     assert!(!result.is_error, "{}", result.content[0].text);
     assert!(result.content[0].text.len() <= 5_000);
     let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
     let roots = output["callTree"].as_array().unwrap();
-    assert!(!roots.is_empty() && roots.len() < 30, "{output:#}");
+    assert!(!roots.is_empty() && roots.len() < caller_count, "{output:#}");
     assert_eq!(output["resultStatus"]["page"]["returned"], roots.len());
     assert_eq!(output["resultStatus"]["page"]["nextOffset"], roots.len());
     assert!(output["resultStatus"]["page"]["continuationToken"].as_str().is_some());
     assert_eq!(output["resultStatus"]["shown"]["nodes"], roots.len());
     assert_eq!(output["resultStatus"]["totalKnown"], true);
     assert_eq!(output["resultStatus"]["page"]["totalKnown"], true);
-    assert_eq!(output["resultStatus"]["total"]["nodes"], 30);
-    assert_eq!(output["resultStatus"]["omitted"]["nodes"], 30 - roots.len());
+    assert_eq!(output["resultStatus"]["total"]["nodes"], caller_count);
+    assert_eq!(output["resultStatus"]["omitted"]["nodes"], caller_count - roots.len());
 }
 
 

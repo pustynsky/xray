@@ -1428,9 +1428,7 @@ const MAX_MATCHED_TOKENS: usize = 20;
 ///
 /// When `indexed_ext` is non-empty, appends a VIOLATION clause that explicitly
 /// lists the configured indexed extensions and names the required xray tool for
-/// each operation (read/search/edit). This is designed to close rationalization
-/// lanes ("habit", "familiarity", "just this once") that tolerate built-in tool
-/// fallback.
+/// each operation (read/search/edit).
 ///
 /// The wording is covered by `test_build_policy_reminder_is_imperative` which
 /// guards against regression to passive phrasing.
@@ -1439,16 +1437,14 @@ fn build_policy_reminder(indexed_ext: &str) -> String {
         String::new()
     } else {
         format!(
-            " VIOLATION = calling built-in read_file/search_files/apply_diff on files with extensions [{}]. REQUIRED: xray_definitions (read), xray_grep (search), xray_edit (edit).",
+            " VIOLATION = calling built-in equivalents for [{}]: use xray_definitions (read), xray_grep (search), xray_edit (edit).",
             indexed_ext
         )
     };
     format!(
         "=== XRAY_POLICY - ENFORCEMENT === \
-         REQUIRED: use xray_* MCP tools for all read/search/edit operations on indexed files. \
-         NO EXCEPTIONS for 'familiarity', 'habit', 'quick check', or 'just this once'. \
-         If about to call a built-in on an indexed file -> STOP, use the xray equivalent. \
-         Built-in calls when xray covers the case = protocol error.{} \
+         REQUIRED: use xray_* for indexed reads, searches and edits. NO EXCEPTIONS for habit or quick checks. \
+         STOP: using a built-in when Xray covers the case is a protocol error.{} \
          INTENT->TOOL: context-around-match->xray_grep showLines | read-method-body->xray_definitions includeBody | stack-trace (file:line)->xray_definitions containsLine | replace-in-files->xray_edit | list-dir->xray_fast dirsOnly | find-callers->xray_callers. \
          ================================",
         ext_line
@@ -1469,14 +1465,14 @@ fn next_step_hint(context: &ResponseGuidanceContext<'_>) -> Option<String> {
     }
     match context.tool_name {
         "xray_grep" => grep_or_fast_next_step(context, "grep")
-            .or_else(|| Some("Next: if more evidence is needed, narrow xray_grep filters or read an identified parser-active target with xray_definitions.".to_string())),
+            .or_else(|| Some("Next: if needed, narrow xray_grep filters or read known parser-active targets with xray_definitions.".to_string())),
         "xray_fast" => grep_or_fast_next_step(context, "fast")
-            .or_else(|| Some("Next: if more evidence is needed, inspect parser-active targets with xray_definitions, or use xray_grep for content.".to_string())),
-        "xray_definitions" => Some("Next: if more evidence is needed, use xray_callers for call relationships or xray_grep for text/configuration references.".to_string()),
-        "xray_callers" => Some("Next: if more evidence is needed, use xray_definitions for selected source or xray_grep for text references.".to_string()),
-        "xray_edit" => Some("Next: if verification is needed, use xray_definitions for selected source or xray_grep for related references.".to_string()),
+            .or_else(|| Some("Next: if needed, xray_definitions for parser-active targets or xray_grep for content.".to_string())),
+        "xray_definitions" => Some("Next: if needed, xray_callers for calls or xray_grep for text/config references.".to_string()),
+        "xray_callers" => Some("Next: if needed, xray_definitions for selected source or xray_grep for text references.".to_string()),
+        "xray_edit" => Some("Next: if verifying, xray_definitions for selected source or xray_grep for related references.".to_string()),
         "xray_git_history" | "xray_git_diff" | "xray_git_authors" | "xray_git_activity" | "xray_git_blame" | "xray_branch_status" => {
-            Some("Next: if more evidence is needed, use xray_definitions for selected source or xray_callers for call impact.".to_string())
+            Some("Next: if needed, xray_definitions for selected source or xray_callers for impact.".to_string())
         }
         _ => None,
     }
@@ -1531,7 +1527,7 @@ fn grep_or_fast_next_step(context: &ResponseGuidanceContext<'_>, _source: &str) 
     let path = top_result_path(context.output)?;
     match selected_file_symbol_query(context) {
         Ok(Some(_)) => Some(format!(
-            "Next: optional summary.nextStepQuery maps '{}'; use if relevant and the target is unknown. Identified targets can be read directly.",
+            "Next: optional summary.nextStepQuery maps '{}' for unknown targets. Identified targets can be read directly.",
             workspace_relative_hint_path(path, context.handler_ctx),
         )),
         Ok(None) => None,
