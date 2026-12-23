@@ -1871,7 +1871,7 @@ Get commit history for a specific existing or deleted file. The default sub-mill
 
 Get commit history with full diff/patch for a specific file. Same as `xray_git_history` but includes added/removed lines for each commit. Patches are truncated to ~200 lines per commit to manage output size.
 
-> **Note:** Always uses CLI (`git log -p`) — never uses the in-memory cache, because diff data is too large and variable to cache.
+> **Note:** Always uses the Git CLI, not the cache. Xray requests each patch using the path Git followed at that commit, even when a filter excludes the rename or copy. An unchanged rename or copy can show just the transition without a text hunk.
 
 ```json
 // Request

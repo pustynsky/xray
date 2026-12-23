@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Show patches under historical filenames.** `xray_git_diff` now returns
+  earlier edits across renames and copies recognized by Git, even when filters
+  hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).
+
 - **Check C# static method owners even for exact argument matches.** `xray_callers`
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).
