@@ -32,6 +32,22 @@ The release profile performs seven independent cold definition-index builds per 
 
 A standalone run has `budgetEvaluation.status = "baselineRecorded"`. It is not evidence that the D20 performance budgets pass. Comparative claims require matching corpus hash, `Cargo.lock`, Rust toolchain, release profile, hardware, and Defender/indexing policy.
 
+## Homogeneous MCP grep comparison
+
+Build the base and candidate with `cargo build --locked --offline --release --bin xray`
+using the same toolchain and preserve both binaries. Run:
+
+```powershell
+python benches\compare_grep_mcp.py <baseline-xray.exe> <candidate-xray.exe>
+```
+
+The standard-library harness runs private MCP servers on identical copies of a
+deterministic 600-file fixture. It compares execution modes, counts and returned files for
+substring, explicit phrase and automatic phrase queries in list, count and preview
+forms. Each condition uses 20 warmups and 100 alternating samples per binary.
+The maximum allowed increase is 5% for the median and 10% for p95, each with a
+0.5 ms absolute noise floor. Startup and cache construction are not timed.
+
 ## Test environments
 
 Benchmarks were measured on two machines to show hardware-dependent variability:
