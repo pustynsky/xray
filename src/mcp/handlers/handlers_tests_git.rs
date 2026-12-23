@@ -286,6 +286,68 @@ fn test_git_history_cached_direct_path_contract() {
 
 
 #[test]
+fn test_git_history_and_diff_filter_after_following_rename() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    run_fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    let commit = |when: &str, name: &str, subject: &str, body: &str| {
+        run_fixture_git(&repo, &["add", "-A"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_COMMITTER_DATE", when)
+            .env("GIT_AUTHOR_DATE", "2023-12-15T12:00:00Z")
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", format!("{name}@example.com"))
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
+            .args(["commit", "-q", "-m", subject, "-m", body])
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    std::fs::write(repo.join("old.txt"), "original\n").unwrap();
+    commit("2024-01-01T00:00:00Z", "Alice", "create", "shared [original]");
+    run_fixture_git(&repo, &["mv", "old.txt", "new.txt"]);
+    commit("2024-01-03T12:00:00Z", "Bob", "rename", "transition");
+    std::fs::write(repo.join("new.txt"), "original\nedited\n").unwrap();
+    commit("2024-01-06T01:59:59+02:00", "Carol", "edit", "shared change");
+
+    let ctx = make_fixture_ctx(&repo);
+    let query = |tool: &str, mut args: Value| {
+        args["repo"] = json!(repo.to_string_lossy());
+        args["file"] = json!("new.txt");
+        if tool == "xray_git_history" { args["noCache"] = json!(true); }
+        dispatch_git_json(&ctx, tool, args)
+    };
+    let all = query("xray_git_history", json!({"maxResults": 0}));
+    assert_eq!(history_messages(&all), ["edit", "rename", "create"]);
+    let hashes = history_hashes(&all);
+    for tool in ["xray_git_history", "xray_git_diff"] {
+        for (args, expected, total) in [
+            (json!({"to": "2024-01-02"}), vec![2], 1),
+            (json!({"date": "2024-01-01"}), vec![2], 1),
+            (json!({"author": "ALICE@"}), vec![2], 1),
+            (json!({"message": "[ORIGINAL]"}), vec![2], 1),
+            (json!({"author": "alice", "message": "shared", "to": "2024-01-02", "maxResults": 1}), vec![2], 1),
+            (json!({"to": "2024-01-03"}), vec![1, 2], 2),
+            (json!({"from": "2024-01-03", "to": "2024-01-05"}), vec![0, 1], 2),
+            (json!({"date": "2024-01-02"}), vec![], 0),
+            (json!({"author": "Alice", "message": "transition"}), vec![], 0),
+            (json!({"message": "shared", "maxResults": 1}), vec![0], 2),
+        ] {
+            let result = query(tool, args.clone());
+            let wanted: Vec<_> = expected.into_iter().map(|i: usize| hashes[i].clone()).collect();
+            assert_eq!(history_hashes(&result), wanted, "{tool} {args}: {result}");
+            assert_followed_history_contract(&result);
+            let summary = &result["summary"];
+            assert_eq!(summary["returned"], wanted.len());
+            assert_eq!(summary["totalCommits"], total);
+            assert_eq!(summary["totalCommitsExact"], true);
+            assert_eq!(summary["hasMoreCommits"], total > wanted.len());
+        }
+    }
+}
+
+#[test]
 fn test_git_history_rename_direct_path_and_follow_contracts() {
     let (_temp, repo) = make_rename_history_repo();
     let ctx = make_fixture_ctx(&repo);

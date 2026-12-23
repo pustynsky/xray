@@ -17,7 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::git;
+use crate::git::{self, date_str_to_timestamp_start, date_str_to_timestamp_end};
 use crate::git::cache::{validate_git_ref, GitHistoryCache};
 use crate::mcp::protocol::ToolCallResult;
 
@@ -340,56 +340,6 @@ fn parse_bounded_usize(
     }
 }
 
-/// Convert YYYY-MM-DD to Unix timestamp (start of day, 00:00:00 UTC).
-///
-/// Uses Howard Hinnant's `days_from_civil` algorithm for correct date math.
-fn date_str_to_timestamp_start(date: &str) -> Result<i64, String> {
-    let parts: Vec<&str> = date.split('-').collect();
-    if parts.len() != 3 {
-        return Err(format!("Invalid date format '{}': expected YYYY-MM-DD", date));
-    }
-    let y: i64 = parts[0].parse().map_err(|_| format!("Invalid year in '{}'", date))?;
-    let m: i64 = parts[1].parse().map_err(|_| format!("Invalid month in '{}'", date))?;
-    let d: i64 = parts[2].parse().map_err(|_| format!("Invalid day in '{}'", date))?;
-
-    // GIT-003: validate calendar ranges. Without this the Howard Hinnant
-    // arithmetic happily accepts e.g. `2026-99-99` and produces a wild
-    // timestamp; the date filter then "matches" zero commits and the user
-    // sees an empty result with no idea why. Validate month, day, and
-    // day-of-month against month length (handles Feb-29 correctly).
-    if !(1..=12).contains(&m) {
-        return Err(format!("Invalid month {} in '{}': expected 1..=12", m, date));
-    }
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let days_in_month: i64 = match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if leap { 29 } else { 28 },
-        _ => unreachable!(),
-    };
-    if d < 1 || d > days_in_month {
-        return Err(format!(
-            "Invalid day {} in '{}': month {} has {} days",
-            d, date, m, days_in_month
-        ));
-    }
-
-    // Howard Hinnant's civil_from_days (days since 1970-01-01)
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = (y_adj - era * 400) as u32;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u32 + 2) / 5 + d as u32 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe as i64 - 719468;
-
-    Ok(days * 86400)
-}
-
-/// Convert YYYY-MM-DD to Unix timestamp (end of day, 23:59:59 UTC).
-fn date_str_to_timestamp_end(date: &str) -> Result<i64, String> {
-    date_str_to_timestamp_start(date).map(|ts| ts + 86399)
-}
-
 /// Parse from/to/date strings into Option<i64> timestamps for cache queries.
 /// `date` overrides `from`/`to` (single-day filter).
 /// Returns error if `from` date is after `to` date (BUG-4).
@@ -644,45 +594,12 @@ fn handle_git_history(ctx: &HandlerContext, args: &Value, include_diff: bool) ->
     };
 
     let start = Instant::now();
-    let post_filter_lineage = !include_diff && (author_filter.is_some() || message_filter.is_some());
-    let query_max_results = if post_filter_lineage { 0 } else { max_results };
-    let query_author = if post_filter_lineage { None } else { author_filter };
-    let query_message = if post_filter_lineage { None } else { message_filter };
-
-    let history = if !include_diff && message_filter.is_some() {
-        git::file_history_with_full_messages(repo, file, &filter)
-    } else {
-        git::file_history(
-            repo,
-            file,
-            &filter,
-            include_diff,
-            query_max_results,
-            query_author,
-            query_message,
-        )
-    };
+    let history = git::file_history(
+        repo, file, &filter, include_diff, max_results, author_filter, message_filter,
+    );
 
     match history {
-        Ok((mut commits, mut total_count)) => {
-            if post_filter_lineage {
-                let author_pattern = author_filter.map(str::to_lowercase);
-                let message_pattern = message_filter.map(str::to_lowercase);
-                commits.retain(|commit| {
-                    let author_matches = author_pattern.as_ref().is_none_or(|pattern| {
-                        commit.author_name.to_lowercase().contains(pattern)
-                            || commit.author_email.to_lowercase().contains(pattern)
-                    });
-                    let message_matches = message_pattern.as_ref().is_none_or(|pattern| {
-                        commit.full_message.to_lowercase().contains(pattern)
-                    });
-                    author_matches && message_matches
-                });
-                total_count = commits.len();
-                if max_results > 0 {
-                    commits.truncate(max_results);
-                }
-            }
+        Ok((commits, total_count)) => {
             let elapsed = start.elapsed();
 
             let commits_json: Vec<Value> = commits.iter().map(|c| {
@@ -701,7 +618,8 @@ fn handle_git_history(ctx: &HandlerContext, args: &Value, include_diff: bool) ->
 
             let tool_name = if include_diff { "xray_git_diff" } else { "xray_git_history" };
             let has_more_commits = total_count > commits_json.len();
-            let total_commits_exact = post_filter_lineage || !has_more_commits;
+            let total_commits_exact = !has_more_commits
+                || git::history_has_filters(&filter, author_filter, message_filter);
 
             let mut output = json!({
                 "commits": commits_json,
