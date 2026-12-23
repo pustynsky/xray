@@ -2,7 +2,8 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -145,6 +146,11 @@ fn score_lexical_term(
 
 #[path = "grep_literal_extract.rs"]
 mod grep_literal_extract;
+// Mounted here because the benchmark compiles `grep_literal_extract.rs` alone.
+#[cfg(test)]
+#[path = "grep_literal_extract_tests.rs"]
+mod grep_literal_extract_tests;
+use grep_literal_extract::FragmentQuery;
 
 /// Closed enum of accepted `mode` values for `xray_grep`.
 ///
@@ -1178,25 +1184,86 @@ const LINE_REGEX_PERF_HINT_PLACEHOLDER: &str = "__xray_line_regex_perf_hint_plac
 /// set). The actual count of files read depends on file/ext/dir filters and
 /// is not threaded through here, so the message uses upper-bound phrasing
 /// ("index of N files") rather than implying every file was read.
-/// Look up the file_id set whose tokens contain `term` as a substring.
-/// Wraps the existing trigram-intersection helper with the file_id
-/// projection that [`compute_literal_prefilter`] needs.
-fn files_containing_substring(
-    term: &str,
-    trigram_idx: &crate::TrigramIndex,
-    inverted: &HashMap<String, Vec<crate::Posting>>,
-) -> HashSet<u32> {
-    let mut out = HashSet::new();
-    for token in find_matching_tokens_for_term(term, trigram_idx) {
-        if let Some(postings) = inverted.get(token) {
-            for p in postings {
-                out.insert(p.file_id);
-            }
+/// Set of indexed file IDs, one bit per file. Common words have hundreds of
+/// thousands of postings, and hashing each file ID would dominate the lookup.
+#[derive(Clone)]
+struct FileSet(Vec<u64>);
+
+impl FileSet {
+    fn empty(index: &ContentIndex) -> Self {
+        Self(vec![0; index.files.len().div_ceil(64)])
+    }
+
+    fn insert(&mut self, file_id: u32) {
+        if let Some(word) = self.0.get_mut(file_id as usize / 64) {
+            *word |= 1 << (file_id % 64);
         }
     }
-    out
+
+    fn union_with(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word |= other;
+        }
+    }
+
+    fn intersect_with(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word &= other;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&word| word == 0)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().enumerate().flat_map(|(position, &word)| {
+            (0..64).filter(move |bit| word >> bit & 1 == 1)
+                .map(move |bit| position as u32 * 64 + bit)
+        })
+    }
 }
 
+/// Tokens per thread in [`files_containing_substring`]. Smaller lookups finish
+/// faster than a thread starts.
+const LOOKUP_TOKENS_PER_THREAD: usize = 4_096;
+
+/// Files with a token that contains `term` as a substring.
+fn files_containing_substring(term: &str, index: &ContentIndex) -> FileSet {
+    let collect = |tokens: &[&str]| {
+        let mut files = FileSet::empty(index);
+        for &token in tokens {
+            for posting in index.index.get(token).into_iter().flatten() {
+                files.insert(posting.file_id);
+            }
+        }
+        files
+    };
+    let tokens = find_matching_tokens_for_term(term, &index.trigram);
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get())
+        .min(LINE_REGEX_PARALLEL_SCAN_MAX_THREADS)
+        .min(tokens.len() / LOOKUP_TOKENS_PER_THREAD);
+    if threads < 2 {
+        return collect(&tokens);
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = tokens.chunks(tokens.len().div_ceil(threads))
+            .map(|chunk| scope.spawn(|| collect(chunk)))
+            .collect();
+        let mut files = FileSet::empty(index);
+        for worker in workers {
+            match worker.join() {
+                Ok(found) => files.union_with(&found),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        files
+    })
+}
 
 /// Information about an attempted literal-trigram prefilter pass for
 /// `lineRegex` mode. Populated by [`compute_literal_prefilter`] and exposed
@@ -1215,12 +1282,10 @@ struct LiteralPrefilterInfo {
     candidate_files: usize,
     /// `index.files.len()` snapshot at the time the prefilter ran.
     total_files: usize,
-    /// Word-shaped literal *fragments* fed into the trigram lookup, after
-    /// extraction + non-word splitting + lowercasing + dedup. NOT identical
-    /// to the raw literals returned by `regex-syntax` (e.g. `"pub fn"` becomes
-    /// the single fragment `["pub"]` because `"fn"` falls below the trigram
-    /// floor). Capped at 5 entries when serialised; full list kept here for
-    /// debug logging.
+    /// Lowercased word fragments required by the patterns, e.g. `["pub"]` for
+    /// `pub fn` because `fn` is too short for a trigram. Which of them must
+    /// occur together is not shown. Capped at 5 entries when serialised; full
+    /// list kept here for debug logging.
     extracted_fragments: Vec<String>,
     /// True iff the candidate ratio exceeded
     /// [`LITERAL_PREFILTER_MAX_RATIO`] and we fell back to the full scan.
@@ -1564,7 +1629,7 @@ fn line_regex_phase_hint(
     } else if let Some(reason) = prefilter_reason {
         format!(
             "The literal-trigram prefilter was attempted but did not narrow the search \
-             (literalPrefilter.reason: \"{}\").",
+             (execution.reason: \"{}\").",
             reason
         )
     } else {
@@ -1573,7 +1638,7 @@ fn line_regex_phase_hint(
 
     let phase_context = match classify_line_regex_bottleneck(telemetry) {
         LineRegexBottleneck::FileRead => "Measured telemetry shows file reads dominate the scan; narrow scope with dir=/file=/ext= or use a literal terms=[\"...\"] query when possible.",
-        LineRegexBottleneck::WholeFilePrecheck => "Measured telemetry shows whole-file regex prechecks dominate; simplify the regex or add a more selective literal prefix if possible.",
+        LineRegexBottleneck::WholeFilePrecheck => "Measured telemetry shows whole-file regex prechecks dominate; simplify the regex or require a distinctive word of 3+ characters anywhere in it (in every alternative).",
         LineRegexBottleneck::LineEvaluation => "Measured telemetry shows per-line regex evaluation is the dominant phase; simplify lookarounds, unicode classes, and nested quantifiers.",
         LineRegexBottleneck::Filtering => "Measured telemetry shows candidate/scope filtering dominates; narrow dir=/file=/ext= filters or use more selective file filters.",
         LineRegexBottleneck::MatchBookkeeping => "Measured telemetry shows match bookkeeping dominates; reduce showLines/context work or narrow the match set.",
@@ -1681,26 +1746,115 @@ fn final_line_regex_perf_hint(
 /// an empirically chosen midpoint; refine after AC-4 measurements land.
 const LITERAL_PREFILTER_MAX_RATIO: f64 = 0.5;
 
-/// Compute the candidate file set for `handle_line_regex_search` using the
-/// required-prefix literals extracted from each compiled regex pattern.
+/// Limit on the index tokens that the prefilter checks per file in scope. On a
+/// 180k-file index a token costs about 0.5 us and a file scan about 65 us, so
+/// the lookup stays below a tenth of the scan it tries to avoid.
+const PREFILTER_LOOKUP_TOKENS_PER_FILE: usize = 12;
+/// Lookups below this size take at most about 20 ms and are always allowed.
+const PREFILTER_LOOKUP_MIN_TOKENS: usize = 32_768;
+
+/// Evaluates a [`FragmentQuery`] against the trigram index. Each distinct
+/// fragment is looked up once per request. Fragments that would exceed
+/// `token_budget` are treated as [`FragmentQuery::Any`].
+struct FragmentFiles<'a> {
+    index: &'a ContentIndex,
+    cache: HashMap<String, Rc<FileSet>>,
+    token_budget: usize,
+}
+
+impl<'a> FragmentFiles<'a> {
+    fn new(index: &'a ContentIndex, files_in_scope: usize) -> Self {
+        Self {
+            index,
+            cache: HashMap::new(),
+            token_budget: files_in_scope
+                .saturating_mul(PREFILTER_LOOKUP_TOKENS_PER_FILE)
+                .max(PREFILTER_LOOKUP_MIN_TOKENS),
+        }
+    }
+
+    /// Upper bound on the tokens to check for `query`: a token with the
+    /// fragment is listed under each of its trigrams, so the rarest one counts.
+    fn lookup_tokens(&self, query: &FragmentQuery) -> usize {
+        match query {
+            FragmentQuery::Any => 0,
+            FragmentQuery::Fragment(text) if self.cache.contains_key(text) => 0,
+            FragmentQuery::Fragment(text) => {
+                utils::ordered_trigram_posting_lists(text, &self.index.trigram)
+                    .map_or(0, |posting_lists| posting_lists[0].len())
+            }
+            FragmentQuery::And(parts) | FragmentQuery::Or(parts) => {
+                parts.iter().map(|part| self.lookup_tokens(part)).sum()
+            }
+        }
+    }
+
+    /// Files that satisfy `query`, or `None` when it does not constrain them.
+    fn matching(&mut self, query: &FragmentQuery) -> Option<Rc<FileSet>> {
+        match query {
+            FragmentQuery::Any => None,
+            FragmentQuery::Fragment(text) => {
+                if let Some(files) = self.cache.get(text) {
+                    return Some(Rc::clone(files));
+                }
+                self.token_budget = self.token_budget.checked_sub(self.lookup_tokens(query))?;
+                let files = Rc::new(files_containing_substring(text, self.index));
+                self.cache.insert(text.clone(), Rc::clone(&files));
+                Some(files)
+            }
+            FragmentQuery::And(parts) => {
+                // Rare words first: they narrow the most and cost the least.
+                let mut parts: Vec<_> = parts.iter().collect();
+                parts.sort_by_cached_key(|part| self.lookup_tokens(part));
+                let mut common: Option<Rc<FileSet>> = None;
+                for part in parts {
+                    let Some(files) = self.matching(part) else { continue };
+                    match &mut common {
+                        None => common = Some(files),
+                        Some(common) => Rc::make_mut(common).intersect_with(&files),
+                    }
+                    if common.as_ref().is_some_and(|files| files.is_empty()) {
+                        break;
+                    }
+                }
+                common
+            }
+            FragmentQuery::Or(parts) => {
+                // One skipped alternative makes the other lookups useless.
+                if self.lookup_tokens(query) > self.token_budget {
+                    return None;
+                }
+                let mut union = FileSet::empty(self.index);
+                for part in parts {
+                    union.union_with(&*self.matching(part)?);
+                }
+                Some(Rc::new(union))
+            }
+        }
+    }
+}
+
+/// Compute the candidate file set for `handle_line_regex_search` from the
+/// word fragments that each regex pattern requires.
 ///
 /// Returns `(Some(set), info)` when the prefilter narrowed the search and
 /// `(None, info)` when callers must fall back to scanning every file.
 /// Fallback triggers: the index has no files, every pattern is
 /// unprefilterable, an OR-mode batch contains an unprefilterable pattern
-/// (because OR with a missing constraint is unconstrained), or the candidate
-/// ratio exceeded [`LITERAL_PREFILTER_MAX_RATIO`].
+/// (because OR with a missing constraint is unconstrained), the lookup would
+/// cost more than it can save on `files_in_scope`, or the candidate ratio
+/// exceeded [`LITERAL_PREFILTER_MAX_RATIO`].
 ///
-/// Correctness: the extractor returns `Kind::Prefix` literals — every regex
-/// match starts with one of them. Literals are lowercased and looked up in
-/// the (lowercased) trigram index, so the prefilter overestimates candidates
-/// (case-folded match) but never underestimates. The per-line regex remains
-/// the final arbiter on every surviving file, so false positives are dropped
-/// silently and case-sensitive patterns stay correct.
+/// Correctness: every file with a match satisfies the pattern's
+/// [`FragmentQuery`], so the prefilter may overestimate the candidates but
+/// never drops one. The per-line regex remains the final arbiter on every
+/// surviving file, so extra candidates are harmless and case-sensitive
+/// patterns stay correct.
 fn compute_literal_prefilter(
     index: &ContentIndex,
     patterns: &[String],
     mode_and: bool,
+    files_in_scope: usize,
 ) -> (Option<HashSet<u32>>, LiteralPrefilterInfo) {
     let total_files = index.files.len();
     let mut info = LiteralPrefilterInfo {
@@ -1713,146 +1867,34 @@ fn compute_literal_prefilter(
         return (None, info);
     }
 
-    // Phase 1: per-pattern literal extraction. `None` = unprefilterable.
-    let per_pattern_literals: Vec<Option<Vec<String>>> = patterns
+    let queries: Vec<FragmentQuery> = patterns
         .iter()
-        .map(|p| {
-            grep_literal_extract::extract_required_literals(p)
-                .filter(|e| e.usable)
-                .map(|e| e.literals)
-        })
+        .map(|pattern| grep_literal_extract::required_fragments(pattern))
         .collect();
 
-    let any_unprefilterable = per_pattern_literals.iter().any(|p| p.is_none());
-    let all_unprefilterable = per_pattern_literals.iter().all(|p| p.is_none());
+    let all_unprefilterable = queries.iter().all(|query| *query == FragmentQuery::Any);
+    // AND mode ignores patterns without a constraint: the remaining ones still
+    // cover every file that can match all patterns. In OR mode one such pattern
+    // leaves the whole batch unconstrained.
+    let batch = if mode_and { FragmentQuery::and(queries) } else { FragmentQuery::or(queries) };
 
-    if all_unprefilterable {
-        info.reason = Some("no pattern has extractable literals".into());
+    let mut fragments = BTreeSet::new();
+    batch.collect_fragments(&mut fragments);
+    info.extracted_fragments = fragments.into_iter().collect();
+    // `(?i)` adds rare non-ASCII case variants (`cla\u{17F}s`). The summary
+    // shows only the first few fragments, so list the plain ones first.
+    info.extracted_fragments.sort_by_key(|text| !text.is_ascii());
+
+    let Some(candidate_set) = FragmentFiles::new(index, files_in_scope).matching(&batch) else {
+        info.reason = Some(if all_unprefilterable {
+            "no pattern has extractable literals".into()
+        } else if batch == FragmentQuery::Any {
+            "OR mode contains an unprefilterable pattern".into()
+        } else {
+            format!(
+                "required words are too common to look up for {files_in_scope} files in scope")
+        });
         return (None, info);
-    }
-    if !mode_and && any_unprefilterable {
-        // OR with any unprefilterable term = unconstrained candidate set.
-        info.reason =
-            Some("OR mode contains an unprefilterable pattern".into());
-        return (None, info);
-    }
-
-    // Phase 2: per-pattern candidate file_id sets. Each Kind::Prefix literal
-    // is split into word-shaped fragments (alphanumeric/underscore runs of
-    // length ≥ MIN_LITERAL_LEN) because the trigram index is built from
-    // tokenised content — a literal containing whitespace or punctuation
-    // (`"## "`, `"pub fn"`, `"GET /api"`) cannot be looked up directly.
-    // Per-literal: INTERSECT fragment file sets (every fragment must be
-    // present in any file matching the regex via that alternative). If a
-    // literal yields zero usable fragments (e.g. "## " alone), the whole
-    // pattern becomes unprefilterable — we cannot rule out files via that
-    // alternative, so the OR-with-unprefilterable rule kicks in. Per-pattern:
-    // UNION across literal alternatives. Per-batch: AND/OR via `mode_and`.
-    let mut combined: Option<HashSet<u32>> = None;
-    let mut all_fragments_seen: Vec<String> = Vec::new();
-
-    for pat_literals in &per_pattern_literals {
-        let pat_set: Option<HashSet<u32>> = match pat_literals {
-            None => None, // unprefilterable from extraction
-            Some(literals) => {
-                let mut union: HashSet<u32> = HashSet::new();
-                let mut all_alternatives_fragmentable = true;
-                for lit in literals {
-                    let fragments: Vec<&str> = lit
-                        .split(|c: char| !c.is_alphanumeric() && c != '_')
-                        // Length in CHARACTERS (Unicode scalars), not bytes.
-                        // `generate_trigrams` slides over chars for non-ASCII
-                        // input, so a 2-char Cyrillic fragment like "яб"
-                        // produces zero trigrams — lookup would silently
-                        // return an empty file set (false negative).
-                        .filter(|s| s.chars().count() >= grep_literal_extract::MIN_LITERAL_LEN)
-                        .collect();
-                    if fragments.is_empty() {
-                        // This alternative cannot be constrained via the
-                        // trigram index; the whole literal-disjunction is
-                        // therefore unconstrained.
-                        all_alternatives_fragmentable = false;
-                        break;
-                    }
-                    // Per-literal: INTERSECT file sets across fragments
-                    // (regex match implies every fragment present).
-                    let mut alt_set: Option<HashSet<u32>> = None;
-                    for frag in &fragments {
-                        all_fragments_seen.push((*frag).to_string());
-                        let frag_files = files_containing_substring(
-                            frag,
-                            &index.trigram,
-                            &index.index,
-                        );
-                        alt_set = Some(match alt_set.take() {
-                            None => frag_files,
-                            Some(prev) => prev
-                                .intersection(&frag_files)
-                                .copied()
-                                .collect(),
-                        });
-                    }
-                    if let Some(s) = alt_set {
-                        union.extend(s);
-                    }
-                }
-                if all_alternatives_fragmentable {
-                    Some(union)
-                } else {
-                    None
-                }
-            }
-        };
-
-        // Re-evaluate the AND/OR composition rules after potentially
-        // demoting a pattern to unprefilterable above. OR with any
-        // unprefilterable pattern means the candidate set is unconstrained.
-        if !mode_and && pat_set.is_none() {
-            info.reason = Some(
-                "OR mode contains a literal whose word fragments are too short"
-                    .into(),
-            );
-            return (None, info);
-        }
-
-        combined = match (combined.take(), pat_set, mode_and) {
-            // First constrained pattern seeds the candidate set.
-            (None, Some(set), _) => Some(set),
-            // Leading unprefilterable patterns: stay unconstrained for now.
-            (None, None, _) => None,
-            // AND: intersect when both sides are constrained.
-            (Some(prev), Some(set), true) => {
-                Some(prev.intersection(&set).copied().collect())
-            }
-            // AND with an unprefilterable later pattern: that pattern adds
-            // no constraint, so the existing prev set still over-approximates
-            // matching files.
-            (Some(prev), None, true) => Some(prev),
-            // OR with both constrained: union the file sets.
-            (Some(prev), Some(set), false) => {
-                Some(prev.union(&set).copied().collect())
-            }
-            // OR with unprefilterable already bailed at the guard above.
-            (Some(_), None, false) => unreachable!(
-                "OR with unprefilterable pattern should have bailed earlier"
-            ),
-        };
-    }
-
-    all_fragments_seen.sort();
-    all_fragments_seen.dedup();
-    info.extracted_fragments = all_fragments_seen;
-
-    let candidate_set = match combined {
-        Some(s) => s,
-        None => {
-            // Reachable in AND mode when every pattern's literal-disjunction
-            // turned out to have only unfragmentable alternatives — then
-            // every pat_set above was None and `combined` never seeded.
-            info.reason =
-                Some("all patterns lacked word-shaped literal fragments".into());
-            return (None, info);
-        }
     };
 
     let candidate_count = candidate_set.len();
@@ -1881,7 +1923,7 @@ fn compute_literal_prefilter(
         total_files,
         ratio * 100.0
     );
-    (Some(candidate_set), info)
+    (Some(candidate_set.iter().collect()), info)
 }
 
 fn line_regex_perf_hint(
@@ -1922,7 +1964,7 @@ fn line_regex_perf_hint(
         "lineRegex took {}ms over an index of {} files (literal-trigram prefilter could not narrow the search). \
          Inspect `summary.lineRegexScan` for readMs/wholeFilePrecheckMs/lineEvalMs and related phase timings before choosing a mitigation. \
          If the pattern reduces to a fixed substring, drop lineRegex and use terms=[\"...\"] (~1000x faster). \
-         To stay in regex: narrow scope with dir=/file=/ext=, anchor with ^ or $ + a literal prefix (e.g. `^pub fn`), \
+         To stay in regex: narrow scope with dir=/file=/ext=, require a distinctive word of 3+ characters anywhere in the pattern (in every alternative), \
          or split into a substring prefilter plus a regex client-side filter. See `xray_help tool=\"xray_grep\"` for full guidance.",
         search_elapsed_ms, index_files
     ))
@@ -1994,9 +2036,9 @@ fn apply_literal_prefilter_summary(
     //   2. `info.used == false` AND we have a `reason`  → attempted-but-
     //      discarded copy that points the user at `summary.literalPrefilter`
     //      so they understand why narrowing failed (short-circuit, OR-bail,
-    //      fragments-too-short). Without this override, the default copy
+    //      words too common). Without this override, the default copy
     //      installed by `build_grep_base_summary` would falsely claim the
-    //      regex has no extractable required-substring prefix.
+    //      regex requires no word that could narrow the search.
     //   3. `info.used == false` AND no `reason`  → by construction the
     //      prefilter wasn't even attempted (non-lineRegex caller); leave
     //      the default copy untouched.
@@ -5458,8 +5500,8 @@ fn handle_line_regex_search_inner(
     }
     scan_telemetry.compile_duration = compile_start.elapsed();
 
-    // AC-4: literal-trigram prefilter. When enabled and the regex pattern
-    // exposes a fixed substring prefix (e.g. `App\s*=\s*\d+` -> `app`), shrink
+    // AC-4: literal-trigram prefilter. When enabled and every match needs some
+    // word (e.g. `//\s*(TODO|FIXME)` -> `todo` or `fixme`), shrink
     // the file iteration to the trigram-derived candidate set. `None` means
     // "no prefilter" (extraction failed, OR-mode unprefilterable, or short-
     // circuit) — fall back to scanning every file. `_prefilter_info` is
@@ -5467,7 +5509,7 @@ fn handle_line_regex_search_inner(
     let literal_prefilter_start = Instant::now();
     let (candidate_file_ids, mut prefilter_info): (Option<HashSet<u32>>, LiteralPrefilterInfo) =
         if prefilter_enabled {
-            compute_literal_prefilter(index, &patterns, params.mode_and)
+            compute_literal_prefilter(index, &patterns, params.mode_and, scope.len())
         } else {
             (
                 None,

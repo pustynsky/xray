@@ -924,28 +924,28 @@ fn bench_resolve_parent_substring(c: &mut Criterion) {
 
 // ─── AC-4 line-regex literal extraction (2026-04-26) ────────────────
 //
-// Tracks the cost of `regex_syntax::ParserBuilder + Extractor`, which is the
-// dominant primitive inside `extract_required_literals` (see
-// `src/mcp/handlers/grep_literal_extract.rs`). We replay the same call
-// surface here directly because the production helper lives in the binary
-// crate (under `mcp::handlers::grep_literal_extract`) and is not reachable
-// from the lib-only bench harness. End-to-end perf is validated separately
-// by `scripts/measure-ac4-shared.ps1` against the 66k-file Shared repo.
+// Tracks the cost of `required_fragments`, which parses the pattern and works
+// out which words a matching file must contain. The module belongs to the
+// binary crate, so it is compiled into the bench directly. End-to-end perf is
+// validated separately by `scripts/measure-ac4-shared.ps1`.
 //
 // What we measure here:
-//   * cold compile + extraction for the canonical patterns from the user
-//     story (constant-name lookup, anchored regex, OR alternation).
-//   * an unprefilterable pattern (`\d+`) so a future change that makes
-//     the extractor faster on the "give up" path shows up.
+//   * extraction for the canonical patterns from the user story
+//     (constant-name lookup, anchored regex, OR alternation).
+//   * a word after the start of the pattern, and nested groups that reach the
+//     size limits.
+//   * an unprefilterable pattern (`\d+`) for the "give up" path.
 // What we DO NOT measure: trigram lookup, file iteration, per-line regex.
-// Those are covered by `bench_substring_search` / `bench_regex_scan`.
-fn bench_line_regex_literal_extraction(c: &mut Criterion) {
-    use regex_syntax::hir::literal::Extractor;
-    use regex_syntax::ParserBuilder;
+#[path = "../src/mcp/handlers/grep_literal_extract.rs"]
+mod grep_literal_extract;
 
+fn bench_line_regex_literal_extraction(c: &mut Criterion) {
+    let nested_groups = format!("{}abc{}", "(x?".repeat(100), ")".repeat(100));
     let patterns = [
         ("constant_name", r"OrgAppTypeId\s*=\s*\d+"),
         ("anchored_word", r"^\s*pub\s+fn\s+\w+"),
+        ("word_after_start", r"(?i)//\s*(TODO|HACK|FIXME)\b"),
+        ("nested_groups", nested_groups.as_str()),
         ("or_alternation", r"AlphaBeta|GammaDelta|EpsilonZeta"),
         ("unprefilterable", r"\d+"),
         ("long_or_chain", r"App\w+|Service\w+|Repository\w+|Factory\w+|Adapter\w+"),
@@ -957,14 +957,7 @@ fn bench_line_regex_literal_extraction(c: &mut Criterion) {
             BenchmarkId::new("parse_and_extract", label),
             *pat,
             |b, pattern| {
-                b.iter(|| {
-                    let hir = ParserBuilder::new()
-                        .build()
-                        .parse(black_box(pattern))
-                        .expect("bench patterns must parse");
-                    let seq = Extractor::new().extract(&hir);
-                    black_box(seq);
-                })
+                b.iter(|| black_box(grep_literal_extract::required_fragments(black_box(pattern))))
             },
         );
     }

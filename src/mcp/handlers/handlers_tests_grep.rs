@@ -5489,6 +5489,148 @@ fn test_xray_grep_line_regex_omits_metrics_by_default() {
 }
 
 
+/// Indexes `files`, runs each `lineRegex` pattern with and without the
+/// prefilter, and checks both totals against a plain per-line regex. Returns
+/// the summaries of the prefiltered runs.
+fn line_regex_summaries_match_plain_scan(files: &[(String, String)], patterns: &[&str]) -> Vec<Value> {
+    let tmp_holder = tempfile::tempdir().unwrap();
+    let tmp_dir = crate::canonicalize_test_root(tmp_holder.path());
+    for (name, body) in files {
+        std::fs::write(tmp_dir.join(name), body).unwrap();
+    }
+    let content_index = crate::build_content_index(&crate::ContentIndexArgs {
+        dir: tmp_dir.to_string_lossy().to_string(),
+        threads: 4,
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(content_index.files.len(), files.len());
+    let ctx = HandlerContextBuilder::new()
+        .with_content_index(content_index)
+        .with_server_dir(tmp_dir.to_string_lossy().to_string())
+        .with_index_base(tmp_dir.join(".index"))
+        .with_metrics(true)
+        .build();
+    let run = |pattern: &str, disabled: bool| -> Value {
+        super::grep::set_line_regex_prefilter_disabled_for_test(disabled);
+        let result = dispatch_tool(&ctx, "xray_grep", &json!({
+            "terms": [pattern], "regex": true, "lineRegex": true, "countOnly": true,
+        }));
+        super::grep::set_line_regex_prefilter_disabled_for_test(false);
+        assert!(!result.is_error, "{pattern}: {}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        output["summary"].clone()
+    };
+
+    patterns.iter().map(|&pattern| {
+        let regex = regex::RegexBuilder::new(pattern).multi_line(true).crlf(true).build().unwrap();
+        let matches: Vec<usize> = files.iter()
+            .map(|(_, body)| body.lines().filter(|line| regex.is_match(line)).count())
+            .filter(|&count| count > 0)
+            .collect();
+        assert!(!matches.is_empty(), "{pattern} must match something");
+        for disabled in [true, false] {
+            let summary = run(pattern, disabled);
+            assert_eq!(
+                (summary["totalFiles"].as_u64(), summary["totalOccurrences"].as_u64()),
+                (Some(matches.len() as u64), Some(matches.iter().sum::<usize>() as u64)),
+                "{pattern}, prefilter disabled: {disabled}, summary: {summary}");
+            if !disabled {
+                return summary;
+            }
+        }
+        unreachable!()
+    }).collect()
+}
+
+#[test]
+fn test_line_regex_prefilter_uses_words_after_the_start_of_the_pattern() {
+    let mut files: Vec<(String, String)> = [
+        "x(); // TODO: a", "//hack b", "//\tFixMe", "var todo = 1;", "// TODOS",
+    ].iter().enumerate().map(|(i, line)| (format!("case{i}.cs"), format!("{line}\r\n"))).collect();
+    files.extend((0..15).map(|i| (format!("noise{i}.cs"), "// nothing here\r\n".to_string())));
+
+    let summary = &line_regex_summaries_match_plain_scan(
+        &files, &[r"(?i)//\s*(TODO|HACK|FIXME)\b"])[0];
+
+    assert_eq!(summary["totalFiles"], 3);
+    assert_eq!(summary["literalPrefilter"]["used"], true, "{summary}");
+    assert_eq!(summary["literalPrefilter"]["candidateFiles"], 5);
+    assert_eq!(summary["lineRegexScan"]["filesRead"], 5);
+}
+
+/// Each pair is a pattern and a line it matches, chosen so that a plausible
+/// extraction mistake (treating an optional part as required, joining words
+/// across a separator, missing a case variant, ...) would skip that file.
+#[test]
+fn test_line_regex_prefilter_never_drops_a_match() {
+    let many_words = (0..400).map(|i| format!("many{i:03}")).collect::<Vec<_>>().join("|");
+    let cases: Vec<(&str, &str)> = vec![
+        (r"(TODO)?\s*=\s*5", "= 5"),
+        (r"//\s*(TODO|HACK|\W+)$", "// !!!"),
+        (r"@(TODO|FI)\b", "@FI"),
+        (r"foo\s*bar", "foobar"),
+        (r"foo\s*bar", "foo bar"),
+        (r"=fo(?:o|-)bar", "=fo-bar"),
+        (r"=pre[a-z-]fix", "=pre-fix"),
+        (r"(?i)=kelvin", "=\u{212A}elvin"),
+        (r"(?i)=task", "=ta\u{17F}k"),
+        ("\u{130}stanbul", "\u{130}stanbul"),
+        ("(?i)\u{B5}sec", "\u{3BC}SEC"),
+        ("(?i)=\u{432}\u{43E}\u{434}\u{430}", "=\u{1C80}\u{43E}\u{434}\u{430}"),
+        ("cafe\u{301}s", "cafe\u{301}s"),
+        (r"zed\wbar", "zed\u{301}bar"),
+        (r"(?-i)=(?i)Foo(?-i)BAR", "=fOOBAR"),
+        (r"(?i-u)=task", "=TASK"),
+        (r"(?x) = TO DO # HACK", "=TODO"),
+        (r"num\b", "num\u{B2}"),
+        (r"crlfword$", "x crlfword"),
+        ("\u{39F}\u{394}\u{39F}\u{3A3}", "\u{39F}\u{394}\u{39F}\u{3A3}"),
+        ("\u{39F}\u{394}\u{39F}\u{3A3}", "\u{39F}\u{394}\u{39F}\u{3A3}\u{391}"),
+        (&many_words, "many399"),
+    ];
+    let mut files: Vec<(String, String)> = cases.iter().enumerate()
+        .map(|(i, (_, line))| (format!("case{i}.cs"), format!("// header\r\n{line}\r\n")))
+        .collect();
+    files.extend((0..30).map(|i| (format!("noise{i}.cs"), "// nothing here\r\n".to_string())));
+    let patterns: Vec<&str> = cases.iter().map(|(pattern, _)| *pattern).collect();
+
+    let summaries = line_regex_summaries_match_plain_scan(&files, &patterns);
+
+    // Otherwise the comparison would mostly be of two full scans.
+    let used = summaries.iter()
+        .filter(|summary| summary["literalPrefilter"]["used"] == true).count();
+    assert!(used * 2 > cases.len(), "prefilter ran for only {used} of {} patterns", cases.len());
+}
+
+#[test]
+fn test_line_regex_prefilter_skips_words_that_cost_more_than_the_scan() {
+    let words = |prefix: &str, file: usize, count: usize| -> String {
+        (0..count).map(|i| format!("{prefix}{file}x{i}\n")).collect()
+    };
+    let mut files: Vec<(String, String)> = (0..4)
+        .map(|i| (format!("common{i}.cs"), words("get", i, 9_000) + &words("zed", i, 2_500)))
+        .collect();
+    files.push(("rare.cs".to_string(), "getItem scanplan\n".to_string()));
+    files.extend((0..10).map(|i| (format!("noise{i}.cs"), "// nothing here\n".to_string())));
+
+    let summaries = line_regex_summaries_match_plain_scan(
+        &files, &[r"^get\w+", r"^get\w+\s+scanplan", r"^zed\w+", r"scanplan|get\w+"]);
+    let prefilter = |i: usize| &summaries[i]["literalPrefilter"];
+
+    // 36,000 tokens contain `get`, which is over the limit for 15 files.
+    assert_eq!(prefilter(0)["used"], false, "{}", prefilter(0));
+    assert_eq!(prefilter(0)["reason"],
+        "required words are too common to look up for 15 files in scope");
+    // The rare word alone still narrows the search.
+    assert_eq!(prefilter(1)["used"], true, "{}", prefilter(1));
+    assert_eq!(prefilter(1)["candidateFiles"], 1);
+    // 10,000 tokens fit the limit and are looked up on several threads.
+    assert_eq!(prefilter(2)["used"], true, "{}", prefilter(2));
+    assert_eq!(prefilter(2)["candidateFiles"], 4);
+    // Looking up only the rare alternative would lose the files with `get`.
+    assert_eq!(prefilter(3)["used"], false, "{}", prefilter(3));
+}
+
 /// Distributivity proof: prefilter candidate set is identical between
 /// `terms=["A|B"]` (single OR'd regex) and `terms=["A", "B"]` (split,
 /// OR mode). This pins the structural property that PR #222's
@@ -5496,7 +5638,7 @@ fn test_xray_grep_line_regex_omits_metrics_by_default() {
 /// `compute_literal_prefilter` is *distributive* over top-level OR.
 ///
 /// For one term "A|B":
-///   `extract_required_literals` returns `["a", "b"]`,
+///   `required_fragments` returns `a OR b`,
 ///   pattern_set = posting(a) UNION posting(b).
 ///
 /// For two terms `["A", "B"]` in OR mode:
@@ -5621,9 +5763,9 @@ fn test_xray_grep_prefilter_distributive_over_top_level_or_pure_literal() {
 
 /// Same distributivity property for `.*`-bearing alternations
 /// (the canonical "OrgApp.*TypeId|App.*TypeId\\s*=\\s*\\d" shape from
-/// the live Shared cross-validation, miniaturised). The literal
-/// extractor stops at `.*`, so both forms collapse to the same
-/// short-prefix literal set — and the candidate set is again equal.
+/// the live Shared cross-validation, miniaturised). Each branch keeps
+/// the words on both sides of `.*`, in either form, so the candidate set
+/// is again equal.
 /// This second test pins the *measured* root cause of why the
 /// advisory's "~45x" promise materialised only when the user
 /// non-semantically-equivalent rewrite dropped `.*` from one branch.
@@ -5637,7 +5779,7 @@ fn test_xray_grep_prefilter_distributive_over_top_level_or_dotstar_blocked() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
-    // Files that contain the prefixes `app` and `orgapp` (the literals
+    // Files that contain `app` or `orgapp` together with `typeid` (the words
     // the extractor derives for `App.*TypeId` / `OrgApp.*TypeId`),
     // plus noise that should be filtered out.
     for (i, body) in [
@@ -5710,8 +5852,8 @@ fn test_xray_grep_prefilter_distributive_over_top_level_or_dotstar_blocked() {
     let mut fb = fragments_b.clone(); fb.sort();
     assert_eq!(
         fa, fb,
-        "extractedFragments must be identical: extractor stops at `.*` for \
-         both forms. A={:?} B={:?}",
+        "extractedFragments must be identical: both forms require the \
+         same words around `.*`. A={:?} B={:?}",
         fragments_a, fragments_b,
     );
 

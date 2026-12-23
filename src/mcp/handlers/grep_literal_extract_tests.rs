@@ -1,263 +1,218 @@
-//! Unit tests for `extract_required_literals` (AC-4 literal extraction).
+//! Unit tests for `required_fragments` (AC-4 literal extraction).
 //!
-//! These tests pin the contract that `handle_line_regex_search` relies on
-//! when deciding whether to apply a trigram prefilter. **Each `usable: true`
-//! case is also a correctness assertion**: the listed literals MUST cover
-//! every possible match of the source regex (no false negatives possible).
-//!
-//! When `regex-syntax`'s extractor changes behaviour across versions and a
-//! test here breaks, the fix is *not* to weaken the assertion — re-evaluate
-//! whether the new extractor output still preserves the correctness
-//! invariant before updating the expected literals.
+//! `compute_literal_prefilter` skips every file that does not satisfy the
+//! query, so **each expected query is also a correctness assertion**: every
+//! possible match of the regex must satisfy it. If a test breaks, check that
+//! the new query still covers all matches before changing the expectation.
 
-use super::{extract_required_literals, ExtractedLiterals, MIN_LITERAL_LEN};
+use std::collections::BTreeSet;
 
-fn usable(literals: &[&str]) -> ExtractedLiterals {
-    let mut owned: Vec<String> = literals.iter().map(|s| s.to_string()).collect();
-    owned.sort();
-    owned.dedup();
-    ExtractedLiterals { literals: owned, usable: true }
+use proptest::prelude::*;
+
+use super::grep_literal_extract::{required_fragments, FragmentQuery, MAX_FRAGMENTS, MAX_STRING_BYTES};
+
+fn word(text: &str) -> FragmentQuery {
+    FragmentQuery::Fragment(text.to_string())
 }
 
-fn unusable() -> ExtractedLiterals {
-    ExtractedLiterals { literals: Vec::new(), usable: false }
+fn all(parts: &[FragmentQuery]) -> FragmentQuery {
+    FragmentQuery::and(parts.iter().cloned())
 }
 
-#[test]
-fn extracts_simple_prefix_literal() {
-    // `App\s*=\s*\d+` — the canonical AC-4 motivating case. Extractor
-    // sees "App" as the required prefix; everything after is variable.
-    let got = extract_required_literals(r"App\s*=\s*\d+").unwrap();
-    assert_eq!(got, usable(&["app"]));
+fn any(words: &[&str]) -> FragmentQuery {
+    FragmentQuery::or(words.iter().map(|text| word(text)))
 }
 
-#[test]
-fn extracts_literal_with_internal_whitespace() {
-    // `^pub fn` — anchor + literal containing space. Anchors do not
-    // change required-literal semantics; the literal is still "pub fn".
-    let got = extract_required_literals(r"^pub fn").unwrap();
-    assert_eq!(got, usable(&["pub fn"]));
-}
-
-#[test]
-fn extracts_alternation_branches() {
-    // `(foo|bar)` — both branches must be present in the literal set;
-    // neither alone covers all matches.
-    let got = extract_required_literals(r"(foo|bar)").unwrap();
-    assert_eq!(got, usable(&["bar", "foo"]));
-}
-
-#[test]
-fn case_insensitive_flag_lowercases_literal() {
-    // `(?i)App` — case-insensitive flag. The extractor expands this to
-    // multiple cased literals; after lowercasing + dedup we should get a
-    // single "app". Whatever the extractor returns, the contract is
-    // "lowercased and dedup'd" — the test pins that contract.
-    let got = extract_required_literals(r"(?i)Application").unwrap();
-    assert!(got.usable, "case-insensitive literal must remain usable");
-    assert!(
-        got.literals.iter().all(|s| s.chars().all(|c| !c.is_uppercase())),
-        "all literals must be lowercased, got: {:?}",
-        got.literals
-    );
-    // Each lowercased literal must be a prefix of "application" -- this is
-    // the correctness invariant: regardless of how the extractor truncates
-    // the case-expansion combinatorics, every match of `(?i)Application`
-    // starts with one of the returned (lowercased) prefixes, so the
-    // trigram prefilter on those prefixes will not cause false negatives.
-    assert!(
-        got.literals.iter().all(|s| "application".starts_with(s.as_str())),
-        "every literal must be a prefix of 'application'; got: {:?}",
-        got.literals
-    );
-}
-
-#[test]
-fn rejects_unbounded_quantifier_only() {
-    // `.*` -- matches anything. No required literal. Must fall back.
-    let got = extract_required_literals(r".*").unwrap();
-    assert_eq!(got, unusable());
-}
-
-#[test]
-fn rejects_word_quantifier_only() {
-    // `\w+` — no fixed substring. Must fall back.
-    let got = extract_required_literals(r"\w+").unwrap();
-    assert_eq!(got, unusable());
-}
-
-#[test]
-fn rejects_pattern_with_no_required_prefix() {
-    // `\w+_\d+` — alternation of character classes; no required literal.
-    let got = extract_required_literals(r"\w+_\d+").unwrap();
-    assert_eq!(got, unusable());
-}
-
-#[test]
-fn rejects_short_literal_below_trigram_width() {
-    // `^=` — a literal of length 1, well below MIN_LITERAL_LEN. Even
-    // though "=" is a perfectly valid required literal, we cannot
-    // trigram-filter on it, so the pattern is unusable for prefilter.
-    let got = extract_required_literals(r"^=").unwrap();
-    assert_eq!(got, unusable());
-    // Sanity: confirm the constant is still 3 (trigram width).
-    assert_eq!(MIN_LITERAL_LEN, 3);
-}
-
-#[test]
-fn rejects_alternation_when_one_branch_too_short() {
-    // `(foo|=)` — one branch is fine ("foo"), the other ("=") is too
-    // short. We cannot drop the short branch (it would cause false
-    // negatives on inputs that match only via "="), so the entire
-    // pattern is unprefilterable.
-    let got = extract_required_literals(r"(foo|=)").unwrap();
-    assert_eq!(got, unusable());
-}
-
-#[test]
-fn anchored_literal_still_extracted() {
-    // `^foo$` — both anchors. Required literal is still "foo".
-    let got = extract_required_literals(r"^foo$").unwrap();
-    assert_eq!(got, usable(&["foo"]));
-}
-
-#[test]
-fn deduplicates_repeated_literal() {
-    // `(foo|foo|foo)` — extractor may produce duplicates; we dedup.
-    let got = extract_required_literals(r"(foo|foo|foo)").unwrap();
-    assert_eq!(got, usable(&["foo"]));
-}
-
-#[test]
-fn handles_unicode_literal() {
-    // Cyrillic literal — must stay usable, lowercased correctly.
-    // `Привет` lowercased is `привет`; both are 12 bytes (>= 3).
-    let got = extract_required_literals(r"Привет").unwrap();
-    assert_eq!(got, usable(&["привет"]));
-}
-
-#[test]
-fn rejects_two_char_cyrillic_literal_as_too_short() {
-    // Regression for AC-4 review finding: `ЯБ` is 4 bytes but only 2
-    // CHARACTERS, and `generate_trigrams` slides over chars for non-ASCII
-    // input (no trigrams produced for <3 chars). If the extractor used
-    // `len()` (bytes), it would mark this usable, the trigram lookup
-    // would silently return an empty file set, and `lineRegex=ЯБ` would
-    // produce false negatives. Char-count gating prevents that.
-    let got = extract_required_literals(r"ЯБ").unwrap();
-    assert!(!got.usable, "2-char Cyrillic literal must be unprefilterable");
-}
-
-#[test]
-fn accepts_three_char_cyrillic_literal() {
-    // Companion to the rejection test: 3 chars (6 bytes) IS the trigram
-    // floor; lookup will produce one trigram and the prefilter is safe.
-    let got = extract_required_literals(r"ЯБВ").unwrap();
-    assert_eq!(got, usable(&["ябв"]));
-}
-
-
-#[test]
-fn rejects_lookahead_only_pattern() {
-    // `(?=foo)` — lookaround. `regex-syntax` rejects pure lookarounds
-    // in standard mode (returns parse error), so we expect `None`.
-    // The caller treats `None` identically to `Some(unusable)`.
-    let got = extract_required_literals(r"(?=foo)");
-    assert!(
-        got.is_none() || got == Some(unusable()),
-        "lookaround must either fail to parse (None) or be marked unusable, got: {:?}",
-        got
-    );
-}
-
-#[test]
-fn invalid_regex_returns_none_gracefully() {
-    // Unbalanced bracket — regex-syntax parse error. Must return None,
-    // not panic. Caller falls back to full scan (and the regex crate
-    // itself will surface the error to the user via existing path).
-    let got = extract_required_literals(r"[unbalanced");
-    assert_eq!(got, None);
-}
-
-#[test]
-fn empty_pattern_falls_back() {
-    // Empty pattern parses to empty Hir → empty Seq → unusable.
-    let got = extract_required_literals(r"").unwrap();
-    assert_eq!(got, unusable());
-}
-
-#[test]
-fn char_class_at_start_extracts_when_branches_long_enough() {
-    // `[Aa]pp` — character class at start is equivalent to alternation
-    // `(?:Aapp|app)` after lowercasing. Both branches "app" after
-    // lowercasing+dedup → single literal "app".
-    let got = extract_required_literals(r"[Aa]pplication").unwrap();
-    assert!(got.usable, "char-class start must produce usable extraction");
-    assert!(
-        got.literals.iter().any(|s| s == "application"),
-        "expected 'application' literal, got: {:?}",
-        got.literals
-    );
-}
-
-#[test]
-fn rejects_pattern_starting_with_optional_group() {
-    // `(?:foo)?bar` — leading group is optional, so prefix literal
-    // extraction yields just "bar" (not "foobar"). Still usable.
-    let got = extract_required_literals(r"(?:foo)?bar").unwrap();
-    assert!(got.usable);
-    assert!(
-        got.literals.iter().any(|s| s == "bar"),
-        "expected at least 'bar' literal, got: {:?}",
-        got.literals
-    );
-}
-
-#[test]
-fn long_alternation_stays_usable_or_falls_back_safely() {
-    // 26-branch alternation — extractor has internal caps. We only
-    // assert the result is *safe* (either usable with all branches OR
-    // explicitly unusable) — never a partial usable set, which would be
-    // a correctness bug.
-    let pat = r"(alpha|bravo|charlie|delta|echo|foxtrot|golf|hotel|india|juliet|kilo|lima|mike|november|oscar|papa|quebec|romeo|sierra|tango|uniform|victor|whiskey|xray|yankee|zulu)";
-    let got = extract_required_literals(pat).unwrap();
-    if got.usable {
-        // If extractor kept the full set, all 26 branches must be present.
-        assert_eq!(
-            got.literals.len(),
-            26,
-            "usable result must list all branches; truncation would cause false negatives"
-        );
+/// Evaluates a query against text the way the index does.
+fn satisfies(text: &str, query: &FragmentQuery) -> bool {
+    fn check(tokens: &[String], query: &FragmentQuery) -> bool {
+        match query {
+            FragmentQuery::Any => true,
+            FragmentQuery::Fragment(text) => tokens.iter().any(|token| token.contains(text.as_str())),
+            FragmentQuery::And(parts) => parts.iter().all(|part| check(tokens, part)),
+            FragmentQuery::Or(parts) => parts.iter().any(|part| check(tokens, part)),
+        }
     }
-    // Otherwise unusable is fine — we just fall back to full scan.
+    check(&crate::tokenize(text, crate::DEFAULT_MIN_TOKEN_LEN), query)
 }
 
 #[test]
-fn rejects_pattern_with_only_anchors() {
-    // `^$` — empty line matcher. No literal at all.
-    let got = extract_required_literals(r"^$").unwrap();
-    assert_eq!(got, unusable());
+fn extracts_required_words() {
+    for (pattern, expected) in [
+        (r"App\s*=\s*\d+", word("app")),
+        // `fn` is too short to look up, so only `pub` constrains the file.
+        (r"^pub fn", word("pub")),
+        (r"^foo$", word("foo")),
+        (r"(foo|bar)", any(&["bar", "foo"])),
+        (r"(foo|foo|foo)", word("foo")),
+        (r"(?i)Application", any(&["application"])),
+        (r"[Aa]pplication", word("application")),
+        ("Привет", word("привет")),
+        // Length is counted in characters, as trigrams are.
+        ("ЯБВ", word("ябв")),
+    ] {
+        assert_eq!(required_fragments(pattern), expected, "{pattern}");
+    }
 }
 
 #[test]
-fn extracts_concatenation_of_literals() {
-    // `foo[a-z]+bar` — `Kind::Prefix` extractor only sees the prefix
-    // "foo" (anything past the variable middle is not a *required*
-    // prefix). We accept whatever the extractor returns as long as it
-    // is a non-empty subset of the required substrings; pin "foo" as
-    // the bare-minimum expectation.
-    let got = extract_required_literals(r"foo[a-z]+bar").unwrap();
-    assert!(got.usable, "fixed prefix should yield usable extraction");
-    assert!(
-        got.literals.iter().any(|s| s == "foo"),
-        "expected 'foo' literal in {:?}",
-        got.literals
-    );
+fn extracts_words_after_the_start_of_the_pattern() {
+    for (pattern, expected) in [
+        (r"//\s*(TODO|HACK|FIXME)\b", any(&["todo", "hack", "fixme"])),
+        // `(?i)k` also matches the Kelvin sign, which lowercases to `k`.
+        (r"(?i)//\s*(TODO|HACK|FIXME)\b", any(&["todo", "hack", "fixme"])),
+        (r"foo[a-z]+bar", all(&[word("foo"), word("bar")])),
+        (r"^\s*public\s+class\b", all(&[word("public"), word("class")])),
+        (r"\w+Service\(", word("service")),
+        (r"\bfoo\W+bar", all(&[word("foo"), word("bar")])),
+        // Neighbouring parts join into one longer fragment.
+        (r"pre(foo|bar)post", any(&["prefoopost", "prebarpost"])),
+        (r"Get(User)?Name", any(&["getname", "getusername"])),
+        (r"(ab){2}c", word("ababc")),
+        // Each branch keeps all of its own words.
+        (r"Org.*TypeId|App.*Name", FragmentQuery::or([
+            all(&[word("org"), word("typeid")]),
+            all(&[word("app"), word("name")]),
+        ])),
+    ] {
+        assert_eq!(required_fragments(pattern), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn falls_back_to_full_scan_without_required_words() {
+    for pattern in [
+        "", "^$", ".*", r"\w+", r"\w+_\d+", r"[a-z]+\d+", "^=", "ЯБ",
+        // One branch without a word leaves the whole pattern unconstrained.
+        "(foo|=)", r"(foo|\d+)", "foo|",
+        // Optional parts may be absent.
+        "(foo)?", "(foo)*", r"(foo\d*)?", "(foo){0,3}",
+        // A word split across tokens is not one fragment.
+        "a-b-c", r"ab\s+cd",
+        // Unparsable patterns.
+        "[unbalanced", "(?=foo)",
+    ] {
+        assert_eq!(required_fragments(pattern), FragmentQuery::Any, "{pattern}");
+    }
+}
+
+#[test]
+fn optional_and_repeated_parts_do_not_overconstrain() {
+    for (pattern, expected) in [
+        (r"(?:foo)?bar", word("bar")),
+        (r"(?:foo)*bar", word("bar")),
+        (r"(?:foo)+bar", word("foobar")),
+        (r"(?:foo\d*)+bar", all(&[word("foo"), word("bar")])),
+        // `xa{2,}y` also matches `xaaay`, so `xaay` must not be required.
+        (r"xa{2,}y", all(&[word("xaa"), word("aay")])),
+    ] {
+        assert_eq!(required_fragments(pattern), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn capital_sigma_covers_both_lowercase_forms() {
+    // Token lowercasing picks the word-final form by context.
+    let query = required_fragments("ΟΔΟΣ");
+    assert!(satisfies("ΟΔΟΣ", &query), "{query:?}");
+    assert!(satisfies("ΟΔΟΣΑ", &query), "{query:?}");
+}
+
+#[test]
+fn large_alternations_keep_every_branch_or_fall_back() {
+    let words = |count: usize| (0..count).map(|i| format!("word{i:04}")).collect::<Vec<_>>();
+    let fitting = words(MAX_FRAGMENTS);
+    let expected: Vec<&str> = fitting.iter().map(String::as_str).collect();
+    assert_eq!(required_fragments(&fitting.join("|")), any(&expected));
+    assert_eq!(required_fragments(&words(MAX_FRAGMENTS + 1).join("|")), FragmentQuery::Any);
+}
+
+#[test]
+fn large_patterns_stay_bounded() {
+    // Each of these would explode without the size limits.
+    for pattern in [
+        "(?i)(sk){40}".to_string(),
+        "(((abc){50}){50}){4}".to_string(),
+        "[ab][cd]".repeat(100),
+        format!("({})", vec!["(aaa|bbb)x*"; 60].join("")),
+        "a".repeat(5_000),
+    ] {
+        let mut fragments = BTreeSet::new();
+        required_fragments(&pattern).collect_fragments(&mut fragments);
+        assert!(!fragments.is_empty() && fragments.len() <= MAX_FRAGMENTS,
+            "{} fragments", fragments.len());
+        assert!(fragments.iter().all(|text| text.len() <= MAX_STRING_BYTES));
+    }
+}
+
+/// Regexes built from the constructs the extractor treats specially.
+fn regex_strategy() -> impl Strategy<Value = String> {
+    let leaf = prop::sample::select(vec![
+        "foo", "Bar", "a", "_", "todo", "Σ", "ſ", "İ", "é", "e\u{301}", " ", "//", "-", "=",
+        r"\s", r"\d", r"\w", ".", "[ab]", "[a-z]", "[^a]", "[-x]", r"\b", "^", "$", "",
+        "(?i:task)", "(?i:Σ)", r"\W",
+    ]).prop_map(str::to_string);
+    leaf.prop_recursive(5, 40, 5, |inner| prop_oneof![
+        4 => prop::collection::vec(inner.clone(), 1..5).prop_map(|parts| parts.concat()),
+        2 => prop::collection::vec(inner.clone(), 1..4)
+            .prop_map(|parts| format!("({})", parts.join("|"))),
+        2 => (inner, prop::sample::select(vec!["?", "*", "+", "{2}", "{1,3}", "{2,}", "{0,2}"]))
+            .prop_map(|(part, count)| format!("(?:{part}){count}")),
+    ])
+}
+
+/// A pattern together with text that it can generate, so that most cases match.
+fn pattern_and_match() -> impl Strategy<Value = (String, String)> {
+    regex_strategy().prop_flat_map(|pattern| {
+        let hir = regex_syntax::ParserBuilder::new().build().parse(&pattern).unwrap();
+        // The generator does not support assertions; drop them for the text only.
+        let text = proptest::string::string_regex(&without_assertions(&hir).to_string())
+            .map(|strategy| strategy.boxed())
+            .unwrap_or_else(|_| Just(String::new()).boxed());
+        (Just(pattern), text)
+    })
+}
+
+fn without_assertions(hir: &regex_syntax::hir::Hir) -> regex_syntax::hir::Hir {
+    use regex_syntax::hir::{Hir, HirKind, Repetition};
+    match hir.kind() {
+        HirKind::Look(_) => Hir::empty(),
+        HirKind::Capture(capture) => without_assertions(&capture.sub),
+        HirKind::Concat(parts) => Hir::concat(parts.iter().map(without_assertions).collect()),
+        HirKind::Alternation(parts) => {
+            Hir::alternation(parts.iter().map(without_assertions).collect())
+        }
+        HirKind::Repetition(repetition) => Hir::repetition(Repetition {
+            sub: Box::new(without_assertions(&repetition.sub)),
+            ..repetition.clone()
+        }),
+        _ => hir.clone(),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    /// The contract behind the prefilter: no matching text is ever rejected.
+    #[test]
+    fn matching_text_always_satisfies_the_query(
+        (pattern, matched) in pattern_and_match(),
+        before in "[a-zΣ_ /-]{0,3}",
+        after in "[a-zΣ_ /-]{0,3}",
+    ) {
+        let regex = regex::RegexBuilder::new(&pattern)
+            .multi_line(true).crlf(true).build().unwrap();
+        let query = required_fragments(&pattern);
+        for text in [format!("{before}{matched}{after}"), matched] {
+            prop_assert!(!regex.is_match(&text) || satisfies(&text, &query),
+                "{pattern:?} matches {text:?}, but the query is {query:?}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod top_level_alternation_tests {
-    use super::super::regex_has_top_level_alternation;
+    use super::super::grep_literal_extract::regex_has_top_level_alternation;
 
     #[test]
     fn pure_alternation_is_detected() {

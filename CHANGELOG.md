@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Speed up `xray_grep` `lineRegex` searches that contain a word anywhere.**
+  Xray now skips files that lack the words a pattern requires, even when the
+  pattern starts with something else. For example, `//\s*(TODO|FIXME)` reads
+  only files with `todo` or `fixme`; previously it read every file in scope.
+  Results are unchanged for indexes built with the default `--min-token-len`,
+  and no reindex is needed. Patterns with `Σ` no longer miss words where it
+  lowercases differently (`ς` at the end of a word). Every alternative of a `|`
+  needs a word of at least 3 characters. Patterns that need more than 256
+  different words read every file in scope. Very common words are ignored in
+  small scopes, where looking them up would take longer than reading the files.
 - **Find C# calls through fields declared in another partial class file.**
   `xray_callers` now follows direct field calls across indexed parts of the same
   top-level, non-generic class without a primary constructor. Conflicts and

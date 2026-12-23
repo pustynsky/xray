@@ -72,9 +72,9 @@ pwsh scripts/measure-ac4-shared.ps1 -Repo C:\path\to\Shared `
 ## Microbench (per-call primitive cost)
 
 `benches/search_benchmarks.rs::bench_line_regex_literal_extraction`
-measures the dominant new per-call cost in isolation: the
-`regex-syntax::ParserBuilder` parse + `hir::literal::Extractor` walk on
-the user's pattern. Five patterns probe the cost spectrum:
+measures the dominant new per-call cost in isolation: parsing the user's
+pattern and working out its required words. The patterns probe the cost
+spectrum; the main ones are:
 
 | Pattern                      | Expected outcome                                              |
 |------------------------------|---------------------------------------------------------------|
@@ -84,10 +84,10 @@ the user's pattern. Five patterns probe the cost spectrum:
 | `\d+`                        | No extractable literal, exits early                           |
 | `(foo|bar|baz|...)*`         | Long OR chain, worst-case literal-set walk                    |
 
-Runtime budget: each pattern should parse + extract in `< 50 µs` on a
-modern CI runner. If a future regression pushes any pattern over `1 ms`
-the prefilter becomes a net loss for small repos and the gating
-threshold needs to be re-tuned.
+Extraction takes tens to a few hundred microseconds for typical patterns. Extreme ones,
+such as 100 nested groups or thousands of alternatives, take milliseconds.
+Size limits in the extractor keep that cost bounded. Investigate if a
+typical pattern exceeds `1 ms`.
 
 ## Provenance
 
@@ -117,6 +117,9 @@ Cross-session validation by an external MCP-agent against `C:\Repos\Shared`
 - For the no-literal case the round-3 `perfHint` `"attempted but did not narrow"` text fires correctly with `reason` quoted inline.
 
 ### Alternation-split impact (UX gap, motivates follow-up story)
+
+> Historical: since December 2026 the extractor analyses the whole pattern,
+> so this alternation needs both words of each branch without being split.
 
 Same underlying intent as the OR pattern above, restructured by the
 agent during exploration:
@@ -159,3 +162,23 @@ Future work (separate stories) should focus on extractor heuristics and
 on-the-fly UX hints (e.g., "split this OR" advisory) rather than on
 the prefilter machinery itself, which is operating as designed.
 
+## Required words from the whole pattern (December 2026)
+
+Warm medians on a large C# repository, searching one directory with `ext=cs`
+(24,383 files in scope). Totals matched a scan without the prefilter for
+every pattern.
+
+One release-mode test binary, called in-process, prefilter on and off:
+
+| Pattern | On (ms) | Off (ms) | Files read (on) |
+|---|---|---|---|
+| `(?i)//\s*(TODO\|HACK\|FIXME)\b` | 398 | 1861 | 1,367 |
+| `App\s*=\s*[0-9]+` | 769 | 1750 | 7,779 |
+| `^\s*public\s+class\b` | 1509 | 2002 | 20,433 |
+| `//\s*(get\|set\|new)\b` | 1663 | 1668 | 21,807 |
+| `\w+_\d+` (no required word) | 1834 | 1812 | 24,383 |
+
+The normal release build over MCP took 101 ms for the first pattern and
+605 ms for the last one, which reads every file. Compare rows within one
+setup only. Patterns that need more than 256 different words are not
+narrowed: 3,000 alternatives took 612 ms.

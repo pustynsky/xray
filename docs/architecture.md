@@ -756,7 +756,7 @@ src/
         ├── xml_on_demand.rs  # XML/.csproj/.config on-demand parser (no persisted index)
         ├── arg_validation.rs # Shared MCP-tool argument validation helpers
         ├── advisory_hints.rs # Hint generation for empty/ambiguous tool responses
-        ├── grep_literal_extract.rs # Literal-fragment extraction from regex for prefilter
+        ├── grep_literal_extract.rs # Words that a regex requires, for the prefilter
         ├── token_regex.rs    # Token-regex expansion planner (global vs scoped strategy)
         ├── file_scope.rs     # Shared dir/file/ext scope resolution for grep and definitions
         ├── utils.rs          # validate_search_dir, sorted_intersect, metrics helpers,
