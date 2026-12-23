@@ -246,22 +246,22 @@ pub(crate) fn parse_csharp_definitions_with_semantics(
         code_stats_entries.push((def_local_idx, stats));
     }
 
-    // Build extension method map: detect static classes with `this` parameter methods
-    let extension_methods = build_extension_method_map(&defs);
+    let extension_methods = build_extension_method_map(&defs, &csharp_semantics.callables);
     csharp_semantics.extension_methods = extension_methods.clone();
 
     (defs, call_sites, code_stats_entries, extension_methods, csharp_semantics)
 }
 
 /// Build a map of extension method names to the static classes that define them.
-/// An extension method is a static method in a static class whose first parameter
-/// has the `this` modifier (detected via signature pattern `(this `).
-fn build_extension_method_map(defs: &[DefinitionEntry]) -> HashMap<String, Vec<String>> {
+/// The AST-derived extension flag identifies the `this` modifier on the first parameter.
+fn build_extension_method_map(
+    defs: &[DefinitionEntry],
+    callables: &[CSharpLocalCallable],
+) -> HashMap<String, Vec<String>> {
     use std::collections::HashSet;
 
     let mut extension_methods: HashMap<String, Vec<String>> = HashMap::new();
 
-    // Step 1: Find all static classes
     let static_classes: HashSet<&str> = defs.iter()
         .filter(|d| matches!(d.kind, DefinitionKind::Class | DefinitionKind::Struct))
         .filter(|d| d.modifiers.iter().any(|m| m == "static"))
@@ -272,8 +272,8 @@ fn build_extension_method_map(defs: &[DefinitionEntry]) -> HashMap<String, Vec<S
         return extension_methods;
     }
 
-    // Step 2: For each method in a static class, check if the signature contains `(this `
-    for def in defs {
+    for callable in callables.iter().filter(|callable| callable.extension.is_some()) {
+        let def = &defs[callable.local_def_idx];
         if def.kind != DefinitionKind::Method {
             continue;
         }
@@ -284,14 +284,10 @@ fn build_extension_method_map(defs: &[DefinitionEntry]) -> HashMap<String, Vec<S
         if !static_classes.contains(parent) {
             continue;
         }
-        // Check if the method signature has `(this ` indicating an extension method
-        if let Some(ref sig) = def.signature
-            && sig.contains("(this ") {
-                extension_methods
-                    .entry(def.name.clone())
-                    .or_default()
-                    .push(parent.to_string());
-            }
+        extension_methods
+            .entry(def.name.clone())
+            .or_default()
+            .push(parent.to_string());
     }
 
     extension_methods
