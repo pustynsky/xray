@@ -261,6 +261,43 @@ fn test_protocol_trace_uses_raw_tools_call_before_validation() {
 }
 
 #[test]
+fn test_run_server_with_io_recovers_after_json_rpc_errors() {
+    let run = |lines: &[&str]| -> Vec<Value> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = make_ctx();
+        ctx.index_base = tmp.path().to_path_buf();
+        let mut reader = std::io::Cursor::new(lines.join("\n") + "\n");
+        let mut output = Vec::new();
+        run_server_with_io(ctx, &mut reader, &mut output, false);
+        String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let ping = r#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#;
+    let pong = json!({"jsonrpc": "2.0", "id": 77, "result": {}});
+    assert_eq!(run(&[notification, ping]), std::slice::from_ref(&pong));
+
+    let responses = run(&[
+        r#"{"jsonrpc":"2.0","id":"#,
+        notification,
+        r#"{"jsonrpc":"1.0","id":7,"method":"ping"}"#,
+        ping,
+    ]);
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    let parse = &responses[0];
+    assert_eq!(parse["jsonrpc"], "2.0");
+    assert_eq!(parse.get("id"), Some(&Value::Null));
+    assert_eq!(parse["error"]["code"], -32700);
+    assert!(parse["error"]["message"].as_str().unwrap().starts_with("Parse error:"));
+    assert!(parse.get("result").is_none());
+    assert_eq!(responses[1], json!({
+        "jsonrpc": "2.0", "id": 7,
+        "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be \"2.0\", got \"1.0\""}
+    }));
+    assert_eq!(responses[2], pong);
+}
+
+#[test]
 fn test_run_server_with_io_stdout_is_json_rpc_only() {
     let tmp = tempfile::tempdir().unwrap();
     let mut ctx = make_ctx();
