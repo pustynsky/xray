@@ -31,6 +31,210 @@ fn workspace_scope_fixture() -> (tempfile::TempDir, [String; 2], crate::mcp::han
     (tmp, roots, ctx)
 }
 
+#[cfg(feature = "lang-rust")]
+thread_local! {
+    static CHANGE_BEFORE_VALIDATION: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "lang-rust")]
+pub(super) fn change_prepared_input(paths: &[PathBuf]) {
+    if let Some(path) = CHANGE_BEFORE_VALIDATION.take() {
+        assert!(paths.iter().any(|p| crate::path_identity_key(p) == crate::path_identity_key(&path)),
+            "expected {path:?} among {paths:?}");
+        std::fs::write(path, "fn stablefinal() {}\n").unwrap();
+    }
+}
+
+#[cfg(feature = "lang-rust")]
+mod convergence {
+    use super::*;
+    use crate::mcp::handlers::{HandlerContext, dispatch_tool};
+    use notify::event::{CreateKind, Flag, ModifyKind, RemoveKind};
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        dir: String,
+        ctx: HandlerContext,
+        scope: code_xray::IndexMutationScope,
+        extensions: Vec<String>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (_tmp, [dir, _], mut ctx) = workspace_scope_fixture();
+            ctx.workspace.write().unwrap().set_dir(dir.clone());
+            ctx.server_ext = "rs".into();
+            ctx.def_extensions = vec!["rs".into()];
+            let scope = code_xray::IndexMutationScope::for_root(&dir);
+            Self { _tmp, dir, ctx, scope, extensions: vec!["rs".into()] }
+        }
+
+        fn path(&self) -> PathBuf {
+            PathBuf::from(&self.dir).join("probe.rs")
+        }
+
+        fn flush(&self, batch: &mut WatcherBatch) -> bool {
+            process_watcher_batch_with_scope(
+                &self.ctx.index, &self.ctx.def_index, &mut batch.dirty, &mut batch.removed,
+                &self.dir, &self.extensions, &self.extensions, false, &self.ctx.trigram_build_gate,
+                &self.scope,
+            ).healthy
+        }
+
+        fn receive(&self, batch: &mut WatcherBatch, event: Event, now: Instant) -> Option<bool> {
+            batch.receive(
+                &event, &self.ctx.watcher_stats, &self.ctx.file_index_dirty, &self.ctx.def_index,
+                &self.dir, &self.extensions, &self.extensions, false, &self.scope, || now,
+                |batch| self.flush(batch),
+            )
+        }
+
+        fn tick(&self) -> Option<RescanOutcome> {
+            let ctx = &self.ctx;
+            periodic_rescan_interval(ctx.periodic_rescan_enabled, ctx.rescan_interval_sec).map(|_| {
+                periodic_rescan_once(
+                    &ctx.index, &ctx.def_index, &ctx.file_index, &ctx.file_index_dirty, &self.dir,
+                    &self.extensions, &self.extensions, &ctx.watcher_stats, false,
+                    &ctx.autosave_dirty, &ctx.trigram_build_gate,
+                )
+            })
+        }
+
+        fn assert_symbol(&self, name: &str, present: bool) {
+            let query = |tool, args| {
+                let result = dispatch_tool(&self.ctx, tool, &args);
+                assert!(!result.is_error, "{}", result.content[0].text);
+                serde_json::from_str::<Value>(&result.content[0].text).unwrap()
+            };
+            let grep = query("xray_grep", json!({"terms":[name], "substring":false}));
+            let defs = query("xray_definitions", json!({"name":[name], "exactNameOnly":true}));
+            assert_eq!(grep["summary"]["totalFiles"], usize::from(present), "{name}: {grep}");
+            assert_eq!(defs["summary"]["totalResults"], usize::from(present), "{name}: {defs}");
+            if present {
+                assert_eq!(defs["definitions"][0]["name"], name);
+                for path in [&grep["files"][0]["path"], &defs["definitions"][0]["file"]] {
+                    assert_eq!(Path::new(path.as_str().unwrap()), self.path());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn separate_events_follow_final_disk_state() {
+        let f = Fixture::new();
+        let mut batch = WatcherBatch::default();
+        let start = Instant::now();
+        let path = f.path();
+        let create = Event::new(EventKind::Create(CreateKind::File)).add_path(path.clone());
+        let remove = Event::new(EventKind::Remove(RemoveKind::File)).add_path(path.clone());
+        f.assert_symbol("marker_a", true);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(f.receive(&mut batch, remove.clone(), start), None);
+        std::fs::write(&path, "fn replacement() {}\n").unwrap();
+        assert_eq!(f.receive(&mut batch, create.clone(), start), None);
+        assert!(batch.removed.is_empty());
+        assert!(f.flush(&mut batch));
+        f.assert_symbol("marker_a", false);
+        f.assert_symbol("replacement", true);
+
+        let mut batch = WatcherBatch::default();
+        std::fs::write(&path, "fn transient() {}\n").unwrap();
+        assert_eq!(f.receive(&mut batch, create, start), None);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(f.receive(&mut batch, remove, start), None);
+        assert!(batch.dirty.is_empty());
+        assert!(f.flush(&mut batch));
+        f.assert_symbol("replacement", false);
+        f.assert_symbol("transient", false);
+    }
+
+    #[test]
+    fn continuous_events_flush_before_idle_and_reset_deadline() {
+        let f = Fixture::new();
+        let mut batch = WatcherBatch::default();
+        let start = Instant::now();
+        let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(f.path());
+        std::fs::write(f.path(), "fn intermediate() {}\n").unwrap();
+        for ms in (0..3000).step_by(100).chain([2999]) {
+            assert_eq!(f.receive(&mut batch, event.clone(), start + Duration::from_millis(ms)), None);
+        }
+        f.assert_symbol("marker_a", true);
+        std::fs::write(f.path(), "fn published() {}\n").unwrap();
+        assert_eq!(f.receive(&mut batch, event.clone(), start + Duration::from_secs(3)), Some(true));
+        f.assert_symbol("published", true);
+        f.assert_symbol("intermediate", false);
+        f.assert_symbol("marker_a", false);
+        assert_eq!(f.receive(&mut batch, event, start + Duration::from_millis(3100)), None);
+        std::fs::remove_file(f.path()).unwrap();
+        let remove = Event::new(EventKind::Remove(RemoveKind::File)).add_path(f.path());
+        assert_eq!(f.receive(&mut batch, remove, start + Duration::from_millis(3200)), None);
+        assert!(f.flush(&mut batch));
+        f.assert_symbol("published", false);
+    }
+
+    #[test]
+    fn pathless_rescan_needs_periodic_reconciliation() {
+        let mut f = Fixture::new();
+        let mut batch = WatcherBatch::default();
+        std::fs::write(f.path(), "fn recovered() {}\n").unwrap();
+        let modified = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(f.path()).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        f.ctx.periodic_rescan_enabled = false;
+        let signal = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert_eq!(f.receive(&mut batch, signal.clone(), Instant::now()), None);
+        assert!(batch.dirty.is_empty() && batch.removed.is_empty());
+        assert!(f.tick().is_none());
+        f.assert_symbol("marker_a", true);
+        f.assert_symbol("recovered", false);
+
+        f.ctx.periodic_rescan_enabled = true;
+        assert_eq!(f.receive(&mut batch, signal, Instant::now()), None);
+        assert_eq!(f.ctx.watcher_stats.events_empty_paths.load(Ordering::Relaxed), 2);
+        f.assert_symbol("recovered", false);
+        assert!(f.tick().unwrap().index_changed);
+        f.assert_symbol("recovered", true);
+        f.assert_symbol("marker_a", false);
+        let ignore = PathBuf::from(&f.dir).join(".ignore");
+        std::fs::write(&ignore, "probe.rs\n").unwrap();
+        assert!(f.tick().unwrap().index_changed);
+        f.assert_symbol("recovered", false);
+        std::fs::remove_file(ignore).unwrap();
+        assert!(f.tick().unwrap().index_changed);
+        f.assert_symbol("recovered", true);
+    }
+
+    #[test]
+    fn unstable_definition_is_deferred_then_converges() {
+        let f = Fixture::new();
+        let path = f.path();
+        let defs = f.ctx.def_index.as_ref().unwrap();
+        let generation = defs.read().unwrap().definition_generation;
+        std::fs::write(&path, "fn partialsymbol() {}\n").unwrap();
+        let mut batch = WatcherBatch::default();
+        batch.dirty.insert(path.clone());
+        CHANGE_BEFORE_VALIDATION.set(Some(path.clone()));
+        assert!(f.flush(&mut batch));
+        assert_eq!(batch.dirty.len(), 1);
+        assert_eq!(crate::path_identity_key(batch.dirty.iter().next().unwrap()), crate::path_identity_key(&path));
+        {
+            let index = defs.read().unwrap();
+            assert_eq!(index.definition_generation, generation);
+            assert!(index.name_index.contains_key("marker_a"));
+            assert!(!index.name_index.contains_key("partialsymbol"));
+            assert!(!index.name_index.contains_key("stablefinal"));
+        }
+        assert!(f.flush(&mut batch));
+        assert!(batch.dirty.is_empty() && batch.removed.is_empty());
+        f.assert_symbol("marker_a", false);
+        f.assert_symbol("partialsymbol", false);
+        f.assert_symbol("stablefinal", true);
+        let (_, clean) = workspace_scope_indexes(&f.dir);
+        let names = |index: &DefinitionIndex| index.name_index.keys().cloned().collect::<HashSet<_>>();
+        assert_eq!(names(&defs.read().unwrap()), names(&clean));
+    }
+}
+
 #[test]
 #[cfg(feature = "lang-rust")]
 fn definition_freshness_is_visible_until_atomic_publish() {

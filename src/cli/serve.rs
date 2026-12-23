@@ -318,7 +318,7 @@ fn build_context_with_index_dir(args: ServeArgs, idx_base: PathBuf) -> mcp::hand
         // Catches filesystem events that the OS-level `notify` watcher
         // dropped (best-effort on every platform — see
         // `docs/bug-reports/bug-2026-04-21-watcher-misses-new-files-both-indexes.md`).
-        if !args.no_periodic_rescan {
+        if let Some(interval) = mcp::watcher::periodic_rescan_interval(!args.no_periodic_rescan, args.rescan_interval_sec) {
             mcp::watcher::start_periodic_rescan(
                 Arc::clone(&index),
                 def_index.as_ref().map(Arc::clone),
@@ -327,7 +327,7 @@ fn build_context_with_index_dir(args: ServeArgs, idx_base: PathBuf) -> mcp::hand
                 watch_dir,
                 content_extensions,
                 definition_reconcile_extensions,
-                args.rescan_interval_sec,
+                interval,
                 Arc::clone(&watcher_generation),
                 0,
                 Arc::clone(&index_epoch),
