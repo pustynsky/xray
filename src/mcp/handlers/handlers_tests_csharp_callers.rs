@@ -2803,6 +2803,97 @@ fn test_csharp_exact_receiver_preserves_static_and_value_targets() {
 }
 
 #[test]
+fn test_csharp_unknown_argument_keeps_converting_overload_in_both_directions() {
+    let source = "class Text {} class Note {}
+class Sender {
+    public void Send(Text text, int count) {}
+    public void Send(Note note, long count) {}
+    public void Send(Note note, bool flag) {}
+}
+class B { public void Go(Sender s, External e) { s.Send(e.Note, 1); } }";
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Sender.cs", source);
+    let first = d20_symbol_id(&context, "Send", "Text text");
+    let second = d20_symbol_id(&context, "Send", "long count");
+    assert_ne!(first, second);
+    for (args, kind) in [
+        (json!({"class":"B", "method":["Go"], "direction":"down", "depth":2}), "ambiguousCall"),
+        (json!({"targets":[{"symbolId":first}], "direction":"up"}), "ambiguousCaller"),
+        (json!({"targets":[{"symbolId":second}], "direction":"up"}), "ambiguousCaller"),
+    ] {
+        let result = dispatch_tool(&context, "xray_callers", &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        let nodes = output["callTree"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1, "{output}");
+        assert_eq!(nodes[0]["nodeKind"], kind, "{output}");
+        let resolution = &nodes[0]["resolution"];
+        assert_eq!(resolution["totalCandidates"], 2, "{output}");
+        let candidates = resolution["candidates"].as_array().unwrap();
+        for id in [&first, &second] {
+            assert!(candidates.iter().any(|candidate| candidate["symbolId"] == *id), "{output}");
+        }
+        assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false, "{output}");
+    }
+}
+
+#[test]
+fn test_csharp_unknown_argument_conversion_controls() {
+    for (other, args, resolved, ambiguous) in [
+        ("Note value, long count", "count: 1, value: e.Note", vec![], vec![3, 4]),
+        ("long count, Note value", "count: 1, value: e.Note", vec![], vec![3, 4]),
+        ("long count, Text value", "count: 1, value: e.Note", vec![3], vec![]),
+        ("Note value, long count", "e.Note, 1L", vec![4], vec![]),
+        ("Note value, long count", "new Text(), 1", vec![3], vec![]),
+        ("Text value, long count", "e.Note, 1", vec![3], vec![]),
+        ("Note value, bool flag", "e.Note, 1", vec![3], vec![]),
+    ] {
+        let source = format!("class Text {{}} class Note {{}}
+class Sender {{
+    public void Target(Text value, int count) {{}}
+    public void Target({other}) {{}}
+}}
+class Binder {{ public void Caller(Sender s, External e) {{ s.Target({args}); }} }}");
+        let safe = ambiguous.is_empty();
+        assert_eq!(csharp_caller_targets(&source), (resolved, ambiguous, safe), "{source}");
+    }
+    let source = "class Text {} class Note {} class Sender {}
+static class Extensions {
+    public static void Target(this Sender s, Text value, int count) {}
+    public static void Target(this Sender s, Note value, long count) {}
+}
+class Binder { public void Caller(Sender s, External e) { s.Target(e.Note, 1); } }";
+    assert_eq!(csharp_caller_targets(source), (vec![], vec![3, 4], false));
+    let source = "class Text {} class Note {}
+class Sender {
+    public void Target(int count, params Text[] values) {}
+    public void Target(long count, params Note[] values) {}
+}
+class Binder { public void Caller(Sender s, External e) { s.Target(1, e.First, e.Second); } }";
+    assert_eq!(csharp_caller_targets(source), (vec![], vec![3, 4], false));
+}
+
+#[test]
+fn test_csharp_unknown_argument_requires_viable_params_conversion() {
+    for (element, resolved, ambiguous) in [
+        ("bool", vec![3], vec![]),
+        ("long", vec![], vec![3, 4]),
+    ] {
+        for (extra, suffix) in [("", ""), (", int second", ", 2")] {
+            let source = format!("class Text {{}} class Note {{}}
+class Sender {{
+    public void Target(Text text, int first{extra}) {{}}
+    public void Target(Note note, params {element}[] values) {{}}
+}}
+class Binder {{ public void Caller(Sender s, External e) {{ s.Target(e.Note, 1{suffix}); }} }}");
+            let safe = ambiguous.is_empty();
+            assert_eq!(csharp_caller_targets(&source), (resolved.clone(), ambiguous.clone(), safe), "{source}");
+        }
+    }
+}
+
+#[test]
 fn test_csharp_converted_argument_overload_selection() {
     type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a str, &'a [u64], &'a [u64]);
     let cases: [Case; 23] = [
