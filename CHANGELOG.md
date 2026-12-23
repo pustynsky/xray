@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Find C# calls on method declaration lines.** Upward `xray_callers` queries
+  now find `Run() => Run(1)` when searching for `Run(int)`, without treating
+  the declaration itself as a call (#605).
+
 - **Keep possible C# overloads when an argument type is unknown.** `xray_callers`
   no longer confirms a call based on one exact argument when another argument
   could select an overload that requires a conversion (#585).

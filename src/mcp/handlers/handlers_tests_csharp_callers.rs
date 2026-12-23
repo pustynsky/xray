@@ -1892,6 +1892,8 @@ fn test_csharp_exact_root_keeps_callers_of_a_calling_overload() {
     // `Direct` calls the target itself, so it must not appear under the overload.
     let main = ("Main.cs", "class Main {\n  void Go() { new Worker().Run(); }\n  void Direct() { new Worker().Run(1); }\n}\n");
     for (overloads, caller_line) in [
+        ("  public void Run() => Run(1);\n  public void Run(int target) {}\n", 2),
+        ("  public void Run(int target) {}\n  public void Run() { Run(1); }\n", 3),
         ("  public void Run(int target) {}\n  public void Run() {\n    Run(1);\n  }\n", 3),
         ("  public void Run() {\n    Run(1);\n  }\n  public void Run(int target) {}\n", 2),
     ] {
@@ -1901,6 +1903,41 @@ fn test_csharp_exact_root_keeps_callers_of_a_calling_overload() {
             let direct = tree.iter().position(|line| line == "Main.cs:3").unwrap_or_else(|| panic!("{tree:?}"));
             tree.remove(direct);
             assert_eq!(tree, [format!("Worker.cs:{caller_line}"), "  Main.cs:2".to_string()]);
+        }
+    }
+}
+
+#[test]
+fn test_csharp_declaration_line_requires_a_real_call() {
+    let source = "class Worker {
+  public void Run() => Run(1);
+  public void Run(int target) {}
+  public void Run(bool flag) { Run(); }
+  public void Run(string text) { /* Run(1); */ var label = \"Run(1)\"; }
+  public void Repeat() => Repeat();
+}";
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Worker.cs", source);
+    let id = d20_symbol_id(&context, "Run", "int target");
+    for (args, expected) in [
+        (json!({"targets": [{"symbolId": id}], "depth": 1}), vec![2]),
+        (json!({"method": ["Run"], "ambiguityPolicy": "legacy", "depth": 1}), vec![2, 4]),
+        (json!({"method": ["Repeat"], "class": "Worker", "depth": 5}), vec![6]),
+    ] {
+        let result = dispatch_tool(&context, "xray_callers", &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        let mut lines: Vec<_> = output["callTree"].as_array().unwrap().iter().map(|node| {
+            assert_eq!(node["nodeKind"], "caller", "{output}");
+            assert_eq!(node["callSite"], node["line"], "{output}");
+            assert!(node["callers"].as_array().is_none_or(Vec::is_empty), "{output}");
+            node["line"].as_u64().unwrap()
+        }).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "{output}");
+        if args.get("targets").is_some() {
+            assert_eq!(output["resultStatus"]["complete"], true, "{output}");
         }
     }
 }
