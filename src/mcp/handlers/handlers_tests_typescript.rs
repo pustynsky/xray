@@ -31,6 +31,7 @@ impl Callers394Fixture {
         };
         for (name, source) in files {
             let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, source).unwrap();
             let path = PathBuf::from(crate::clean_path(&path.to_string_lossy()));
             crate::definitions::update_file_definitions(&mut definitions, &path);
@@ -78,6 +79,29 @@ fn callers_394_assert_clean(output: &Value) {
 }
 
 const CALLERS_394_TARGETS: &str = "export class Target {\n run(): void {}\n touch(): void {}\n}\nexport class Other {\n run(): void {}\n}\n";
+
+#[test]
+fn typescript_functions_with_the_same_name_and_line_keep_their_own_callers() {
+    let module = |name: &str| format!(
+        "import {{ Target }} from '../target';\nexport function helper(target: Target): void {{ target.execute(); }}\nexport function {name}Start(target: Target): void {{ helper(target); }}\n"
+    );
+    let (first, second) = (module("first"), module("second"));
+    let fixture = Callers394Fixture::new(&[
+        ("target.ts", "export class Target {\n execute(): void {}\n}\n"),
+        ("a/module.ts", &first),
+        ("b/module.ts", &second),
+    ]);
+    let output = fixture.query(json!({"method":["execute"],"class":"Target","depth":2}));
+    let mut callers: Vec<_> = output["callTree"].as_array().unwrap().iter()
+        .map(|node| {
+            assert_eq!(node["method"], "helper", "{output}");
+            assert_eq!(node["callers"].as_array().map_or(0, Vec::len), 1, "{output}");
+            node["callers"][0]["method"].as_str().unwrap()
+        })
+        .collect();
+    callers.sort();
+    assert_eq!(callers, ["firstStart", "secondStart"], "{output}");
+}
 
 #[test]
 fn callers_394_unknown_member_up_zero_edges() {

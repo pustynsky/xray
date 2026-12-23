@@ -1747,6 +1747,95 @@ fn test_csharp_ambiguous_candidates_are_ordered_by_distance_from_the_caller() {
     }
 }
 
+#[test]
+fn test_csharp_callers_with_the_same_name_and_line_stay_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, &[
+        ("Target.cs", "namespace Lib;\npublic class Target { public void Do() {} }\n"),
+        ("a/Worker.cs", "namespace A;\nclass Worker {\n  public void Run() {\n    new Lib.Target().Do();\n  }\n}\n"),
+        ("b/Worker.cs", "namespace B;\nclass Worker {\n  public void Run() {\n    int x = 1;\n    new Lib.Target().Do();\n    new Lib.Target().Do();\n  }\n}\n"),
+    ]);
+    let symbol_id = d20_symbol_id(&context, "Do", "Do()");
+    let query = |arguments: Value| {
+        let result = dispatch_tool(&context, "xray_callers", &arguments);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        serde_json::from_str::<Value>(&result.content[0].text).unwrap()
+    };
+    let call_lines = |tree: &Value| {
+        let mut lines: Vec<_> = tree.as_array().unwrap().iter()
+            .map(|node| {
+                assert_eq!(node["method"], "Run", "{node}");
+                node.get("callSites").cloned().unwrap_or_else(|| json!([node["callSite"]])).to_string()
+            })
+            .collect();
+        lines.sort();
+        lines
+    };
+    for arguments in [
+        json!({ "method": ["Do"], "class": "Target", "depth": 1 }),
+        json!({ "method": ["Do"], "class": "Target", "depth": 1, "resolveInterfaces": false }),
+        json!({ "targets": [{ "symbolId": symbol_id }], "depth": 1 }),
+    ] {
+        let output = query(arguments);
+        assert_eq!(call_lines(&output["callTree"]), ["[4]", "[5,6]"], "{output}");
+        assert_eq!(output["resultStatus"]["complete"], true, "{output}");
+    }
+
+    let batch = query(json!({ "method": ["Do", "Missing"], "class": "Target", "depth": 1 }));
+    assert_eq!(call_lines(&batch["results"][0]["callTree"]), ["[4]", "[5,6]"], "{batch}");
+
+    let page = query(json!({ "method": ["Do"], "class": "Target", "depth": 1, "maxResults": 1 }));
+    assert_eq!(page["callTree"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["resultStatus"]["page"]["total"], 2, "{page}");
+
+    let limited = query(json!({ "method": ["Do"], "class": "Target", "depth": 1, "maxCallersPerLevel": 1 }));
+    assert_eq!(limited["callTree"].as_array().unwrap().len(), 1, "{limited}");
+    assert_eq!(limited["resultStatus"]["complete"], false, "{limited}");
+}
+
+#[test]
+fn test_csharp_caller_found_through_several_implementations_is_listed_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, &[
+        ("Work.cs", "interface IWork { void Do(); }\nclass First : IWork { public void Do() {} }\nclass Second : IWork { public void Do() {} }\n"),
+        ("Caller.cs", "class Caller {\n  void Run(IWork work) { work.Do(); }\n}\n"),
+    ]);
+    for class in ["IWork", "First"] {
+        let result = dispatch_tool(
+            &context,
+            "xray_callers",
+            &json!({ "method": ["Do"], "class": class, "depth": 1 }),
+        );
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["callTree"].as_array().unwrap().len(), 1, "{output}");
+        assert_eq!(output["resultStatus"]["page"]["total"], 1, "{output}");
+    }
+}
+
+#[test]
+fn test_csharp_callees_with_the_same_name_and_line_stay_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, &[
+        ("a/Worker.cs", "namespace A;\npublic class Worker {\n  public void Run() { First(); }\n  void First() {}\n}\n"),
+        ("b/Worker.cs", "namespace B;\npublic class Worker {\n  public void Run(int x) { Second(); }\n  void Second() {}\n}\n"),
+        ("Main.cs", "class Main { void Go() { new A.Worker().Run(); new B.Worker().Run(1); } }\n"),
+    ]);
+    let result = dispatch_tool(
+        &context,
+        "xray_callers",
+        &json!({ "method": ["Go"], "class": "Main", "direction": "down", "depth": 2 }),
+    );
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    let nested: Vec<_> = output["callTree"].as_array().unwrap().iter()
+        .filter(|node| node["method"] == "Run")
+        .map(|node| node["callees"][0]["method"].as_str().unwrap_or("none"))
+        .collect();
+    assert_eq!(nested, ["First", "Second"], "{output}");
+}
+
 /// Extension methods start on line 2. `types` follow them on one line.
 fn csharp_extension_source(methods: &[&str], types: &str, parameters: &str, call: &str) -> String {
     format!(
