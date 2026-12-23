@@ -247,6 +247,16 @@ fn test_collect_substring_file_ids_short_term() {
 }
 
 #[test]
+fn test_collect_substring_file_ids_delta_only() {
+    let mut index = crate::ContentIndex::default();
+    index.index.insert("m_storagemanager".into(), vec![crate::Posting { file_id: 7, lines: vec![1] }]);
+    index.trigram.update_membership("m_storagemanager", true);
+    let mut files = HashSet::new();
+    collect_substring_file_ids("storage", &index, &mut files);
+    assert_eq!(files, HashSet::from([7]));
+}
+
+#[test]
 fn test_collect_substring_file_ids_empty_trigram_index() {
     // When trigram index has empty tokens list, should be no-op
     use crate::ContentIndex;
@@ -289,7 +299,7 @@ fn test_collect_substring_file_ids_finds_substrings() {
         root: ".".to_string(),
         files: vec!["storage.cs".to_string(), "log.cs".to_string()],
         index: inverted,
-        trigram: TrigramIndex { tokens, trigram_map },
+        trigram: TrigramIndex { tokens, trigram_map, ..Default::default() },
         ..Default::default()
     };
 
@@ -320,7 +330,7 @@ fn test_collect_substring_file_ids_excludes_exact_match() {
         root: ".".to_string(),
         files: vec!["f.cs".to_string()],
         index: inverted,
-        trigram: TrigramIndex { tokens, trigram_map },
+        trigram: TrigramIndex { tokens, trigram_map, ..Default::default() },
         ..Default::default()
     };
 
@@ -349,7 +359,7 @@ fn test_collect_substring_file_ids_no_trigram_match() {
         root: ".".to_string(),
         files: vec!["f.cs".to_string()],
         index: inverted,
-        trigram: TrigramIndex { tokens, trigram_map },
+        trigram: TrigramIndex { tokens, trigram_map, ..Default::default() },
         ..Default::default()
     };
 

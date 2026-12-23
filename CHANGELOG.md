@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Avoid full substring-index rebuilds after small saves.** Watcher updates and
+  `xray_edit` keep the index ready when only occurrences change. Small vocabulary
+  changes are searchable immediately, including by `lineRegex`. Substring searches
+  merge new matches without re-sorting the full result set. Larger batches
+  still use the background rebuild. Existing caches remain compatible
+  ([#567](https://github.com/pustynsky/xray/issues/567)).
+
 - **Find C# calls whose arguments need a conversion.** `xray_callers` with
   `direction=down` returned no callee for `Log("text")` when the method was
   `Log(object value)`, and claimed the answer was complete. The same happened

@@ -673,28 +673,14 @@ fn expand_substring_terms(
 ) -> Vec<String> {
     let mut expanded = Vec::new();
     for term in raw_terms {
-        let matched_tokens: Vec<String> = if term.chars().count() < 3 {
-            // Linear scan for very short terms (no trigrams possible)
-            trigram_idx.tokens.iter()
-                .filter(|tok| tok.contains(term.as_str()))
-                .cloned()
-                .collect()
-        } else {
-            crate::mcp::handlers::utils::intersect_trigram_postings(term, trigram_idx)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|idx| trigram_idx.tokens.get(idx as usize))
-                .filter(|tok| tok.contains(term.as_str()))
-                .cloned()
-                .collect()
-        };
+        let matched_tokens = crate::mcp::handlers::utils::find_matching_tokens_for_term(term, trigram_idx);
         if matched_tokens.is_empty() {
             eprintln!("Warning: substring '{}' matched 0 tokens", term);
         } else {
             eprintln!("Substring '{}' matched {} tokens: {}", term, matched_tokens.len(),
                 matched_tokens.iter().take(10).cloned().collect::<Vec<_>>().join(", "));
         }
-        expanded.extend(matched_tokens);
+        expanded.extend(matched_tokens.into_iter().map(str::to_owned));
     }
     expanded
 }

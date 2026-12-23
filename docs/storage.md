@@ -263,7 +263,7 @@ struct ContentIndex {
     total_tokens: u64,                           // Total tokens indexed
     extensions: Vec<String>,                     // Extensions indexed
     file_token_counts: Vec<u32>,                 // file_id → token count (TF denom)
-    trigram: TrigramIndex,                       // Substring search (rebuilt lazily)
+    trigram: TrigramIndex,                       // Sorted token base + trigram postings
     trigram_dirty: bool,
     file_tokens: Vec<Vec<String>>,               // file_id → tokens (watch mode; #[serde(skip)])
     file_tokens_authoritative: bool,             // True only when file_tokens is maintained
@@ -279,6 +279,11 @@ struct Posting {
     lines: Vec<u32>,        // Line numbers where token appears
 }
 ```
+
+Checkpoints merge small in-memory vocabulary changes into the existing version 5
+layout. The writer remaps posting IDs while copying the base and generates
+trigrams only for additions. A dirty snapshot stays dirty on disk so startup
+can rebuild from current content after an interrupted or superseded build.
 
 **Watch mode fields:** `file_tokens` and `path_to_id` are only populated when the MCP server starts with `--watch`. Both are marked `#[serde(skip)]` so they are not written to disk — they are rebuilt on demand when watch mode enters. `file_tokens` (the reverse `file_id → token-names` map) is only authoritative when `file_tokens_authoritative=true`; sync-reindex paths skip building it to save memory.
 
