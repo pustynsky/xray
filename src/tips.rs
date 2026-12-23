@@ -623,11 +623,16 @@ pub fn tool_priority(def_extensions: &[String]) -> Vec<ToolPriority> {
         ToolPriority { rank: 3, tool: "xray_grep", description: "content: exact/OR/AND, substring, phrase, regex (any language)".into() },
         ToolPriority { rank: 4, tool: "xray_fast", description: "file name lookup (~35ms, any file)".into() },
         ToolPriority { rank: 5, tool: "xray_branch_status", description: "call first when investigating production bugs".into() },
-        ToolPriority { rank: 6, tool: "xray_edit", description: "reliable file editing -- line-range or text-match, atomic, no whitespace issues. Supports multi-file (paths), insert after/before, expectedContext. Sync reindex after write -- xray_grep / xray_definitions / xray_callers / xray_fast see new content immediately, no 500ms wait".into() },
+        ToolPriority { rank: 6, tool: "xray_edit", description: "reliable file editing -- line-range or text-match, no whitespace issues. Supports best-effort multi-file edits (paths), insert after/before, expectedContext. Sync reindex after write -- xray_grep / xray_definitions / xray_callers / xray_fast see new content immediately, no 500ms wait".into() },
     ]
 }
 
 // ─── Parameter examples (moved from inline tool descriptions) ───────
+
+pub(crate) const EDIT_BATCH_GUIDANCE: &str =
+    "Batches are best effort: Xray stages changes, then replaces one file at a time. \
+     An error can leave files changed. Check destinations, any reported committed paths \
+     and any retained backup before retrying.";
 
 /// Examples for tool parameters, organized by tool.
 /// Displayed via xray_help so LLMs can look up usage patterns on demand,
@@ -730,7 +735,7 @@ pub fn parameter_examples(def_extensions: &[String]) -> Value {
         },
         "xray_edit": {
             "path": "File path — absolute or relative to server --dir. Works on any text file, not limited to indexed extensions. Mutually exclusive with 'paths'",
-            "paths": "Array of file paths for multi-file editing. Same edits/operations applied to ALL files. Transactional on input validation, content edits, and per-file write (temp+rename with backup-swap on Windows). In the rare event a rename fails mid-batch, earlier files in the batch may remain committed and are listed in the error response (use `git restore` to roll back). Max 20 files. Response has 'results' array + 'summary'. Example: paths=['file1.cs', 'file2.cs', 'file3.cs']",
+            "paths": format!("Apply the same edits/operations to up to 20 files. {EDIT_BATCH_GUIDANCE} Success returns 'results' and 'summary'. Example: paths=['file1.cs', 'file2.cs', 'file3.cs']"),
             "operations": "Mode A (line-range): [{startLine: 5, endLine: 5, content: 'new line'}] — replace line 5. [{startLine: 3, endLine: 2, content: 'inserted'}] — insert before line 3 (endLine < startLine). [{startLine: 2, endLine: 4, content: ''}] — delete lines 2-4. Append to end: [{startLine: N+1, endLine: N, content: 'appended'}] where N = line count. Multiple ops applied bottom-up (no offset cascade). EMPTY FILE (incl. auto-created / nonexistent) = 0 lines: REPLACE/DELETE error with hint; only INSERT (startLine: 1, endLine: 0) is valid",
             "edits": "Mode B (text-match): [{search: 'old', replace: 'new'}] — replace all. [{search: 'old', replace: 'new', occurrence: 2}] — 2nd only. Insert after: [{insertAfter: 'using X;', content: 'using Y;'}]. Insert before: [{insertBefore: 'class Foo', content: '// comment'}]",
             "_responseFields_syncReindex": "After a non-dryRun request, response includes: writeStatus ('committed' | 'unchanged'; unchanged means final bytes matched and no write occurred), reindexStatus ('completed' | 'skipped'), reindexSkipReason (string: 'contentUnchanged' | 'outsideServerDir' | 'extensionNotIndexed' | 'insideGitDir' | 'ignoredByIndexRules'; contentUnchanged means no write or index update occurred, while other skip reasons mean the file was written but index update was out of scope), contentIndexUpdated (bool), defIndexUpdated (bool), fileListInvalidated (bool — true on file creation), reindexElapsedMs (string, e.g. '0.42'), reindexWarning (only set on lock poisoning — FS watcher reconciles within 500ms), fileCreated: true (on new files), skippedReason (DEPRECATED alias of reindexSkipReason — use reindexStatus + reindexSkipReason instead). dryRun: true OMITS all reindex fields. Multi-file: per-file reindex outcome + summary.reindexElapsedMs (one batched call).",
@@ -1114,7 +1119,7 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
     out.push_str("  \"validate/fact-check whether a term exists in code\"  -> xray_grep terms=[\"...\"] countOnly=true\n");
     out.push_str("  \"quick yes/no: does X appear anywhere\"           -> xray_grep countOnly=true\n");
     out.push_str("  \"confirm absence of pattern before editing\"      -> xray_grep terms=[\"...\"] countOnly=true\n");
-    out.push_str("  \"replace similar patterns in one or more files\"  -> xray_edit with multiple edits (atomic, batch)\n");
+    out.push_str("  \"replace similar patterns in one or more files\"  -> xray_edit with multiple edits\n");
     out.push_str("  \"rewrite entire file\"                            -> xray_edit Mode A [{startLine:1, endLine:<total>, content:<new>}]\n");
     out.push_str("  \"INSERT lines (no replace)\"                      -> xray_edit Mode A empty range: startLine:N,endLine:N-1 | startLine:lineCount+1,endLine:lineCount\n");
     out.push_str("  \"create a new file\"                              -> xray_edit (auto-creates — Mode A with endLine:0)\n");
@@ -1196,7 +1201,9 @@ pub fn render_instructions_for_profile(profile: &LanguageProfile) -> String {
     out.push_str("NEVER USE your built-in edit tools for EDITING existing text files. ALWAYS use xray_edit — regardless of file extension. xray_edit works on ALL text files, NOT only on indexed extensions. The indexed-extensions list (from --ext CLI) governs what xray_definitions / xray_grep can PARSE — it does NOT limit xray_edit. xray_edit operates on BYTES, not on AST.\n");
     out.push_str("   MISCONCEPTION ALERT: 'this file is not indexed (not in --ext) — I'll use my built-in edit tool' — WRONG. xray_edit has NO extension filter. It edits ANY text file.\n");
     out.push_str("   DECISION TRIGGER: before calling ANY built-in edit tool (apply_diff, search_and_replace, insert_content, patch/diff tools, line-insert tools, or write_to_file for edits) for an EXISTING file — STOP. Use xray_edit instead.\n");
-    out.push_str("   xray_edit advantages: atomic (all-or-nothing rollback), no whitespace fragility, multi-file transactional batch, dryRun preview, works on any file extension.\n");
+    out.push_str("   xray_edit: dryRun preview, no whitespace fragility, works on any file extension. ");
+    out.push_str(EDIT_BATCH_GUIDANCE);
+    out.push('\n');
     out.push_str("   xray_edit auto-creates new files (treats as empty — use Mode A: operations [{startLine:1, endLine:0, content:'...'}]). For small new files this avoids switching tools.\n");
     out.push_str("   EXCEPTION — CREATING new files: your built-in whole-file-write tool is acceptable for creating new files (xray_edit Mode A also works but may be verbose for large new files). For EDITING existing files — always xray_edit.\n");
     out.push_str("   EXCEPTION — FULL FILE REWRITE >200 lines: your built-in whole-file-write tool is acceptable to avoid noisy diff output. For rewrites <=200 lines — xray_edit Mode A.\n");

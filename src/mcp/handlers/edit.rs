@@ -2807,7 +2807,7 @@ fn handle_single_file_edit(
     ToolCallResult::success(json_to_string(&response))
 }
 
-/// Handle multi-file edit with transactional semantics (all-or-nothing).
+/// Stage the batch before replacing files individually. A commit failure can leave partial writes.
 fn handle_multi_file_edit(
     ctx: &HandlerContext,
     paths_array: &[Value],
@@ -2898,7 +2898,7 @@ fn handle_multi_file_edit(
         }
     }
 
-    // Phase 3: Write all (only if !dry_run) — atomic multi-file via temp+rename
+    // Phase 3: Stage all changes, then commit one file at a time.
     if !dry_run {
         #[cfg(test)]
         run_before_write_validation_hook();
