@@ -1876,6 +1876,165 @@ fn test_csharp_exact_root_keeps_nested_calls_it_cannot_resolve() {
 }
 
 #[test]
+fn test_csharp_interface_walk_keeps_exact_overload_and_unknown_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Work.cs", r#"interface IWork {
+    void Run(int number);
+    void Run(string text);
+}
+class Worker : IWork {
+    public void Run(int value) {}
+    public void Run(string value) {}
+}
+class Other { public void Run(int value) {} }
+class Main {
+    void ByInt(IWork w) { w.Run(1); }
+    void ByText(IWork w, Other other) { w.Run("a"); other.Run(1); }
+    void Concrete(Worker w) { w.Run("a"); }
+    void Unknown(IWork w, dynamic x) { w.Run(x); }
+}"#);
+    for (signature, expected) in [
+        ("int number", vec!["ByInt", "Unknown"]),
+        ("string text", vec!["ByText", "Concrete", "Unknown"]),
+        ("int value", vec!["ByInt", "Unknown"]),
+        ("string value", vec!["ByText", "Concrete", "Unknown"]),
+    ] {
+        let symbol_id = d20_symbol_id(&context, "Run", signature);
+        let result = dispatch_tool(&context, "xray_callers", &json!({
+            "targets": [{ "symbolId": symbol_id }], "depth": 1
+        }));
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        let mut names: Vec<_> = output["callTree"].as_array().unwrap().iter()
+            .map(|node| node["method"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{signature}: {output:#}");
+    }
+}
+
+#[test]
+fn test_csharp_interface_walk_reaches_second_interface_at_depth_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Bridge.cs", r#"interface ILeft { void Run(); }
+interface IRight { void Run(); }
+class First : ILeft { public void Run() {} }
+class Bridge : ILeft, IRight { public void Run() {} }
+class Last : IRight { public void Run() {} }
+class Main {
+    void Go(Last last) { last.Run(); }
+}"#);
+    for expand in [true, false] {
+        let result = dispatch_tool(&context, "xray_callers", &json!({
+            "method": ["Run"], "class": "First", "depth": 1, "resolveInterfaces": expand
+        }));
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["callTree"].as_array().unwrap().len(), usize::from(expand), "{output:#}");
+        if expand { assert_eq!(output["callTree"][0]["method"], "Go"); }
+    }
+}
+
+#[test]
+fn test_csharp_interface_walk_finds_last_of_many_implementations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let mut source = String::from("interface IJob { void Run(); }\n");
+    for i in 0..500 {
+        source.push_str(&format!("class C{i} : IJob {{ public void Run() {{}} }}\n"));
+    }
+    source.push_str("class Main {\n    void Go(C499 job) { job.Run(); }\n}\n");
+    let context = d20_callers_context(&root, "Jobs.cs", &source);
+    let result = dispatch_tool(&context, "xray_callers", &json!({
+        "method": ["Run"], "class": "C0", "depth": 1
+    }));
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    assert_eq!(output["callTree"].as_array().unwrap().len(), 1, "{output:#}");
+    assert_eq!(output["callTree"][0]["method"], "Go");
+    assert_eq!(output["resultStatus"]["complete"], true);
+}
+
+#[test]
+fn test_csharp_interface_walk_keeps_constructed_generic_implementation() {
+    let tree = csharp_exact_caller_tree(&[("Jobs.cs", r#"interface IJob<T> {
+    void Run(T item);
+}
+class Job : IJob<int> {
+    public void Run(int number) {}
+}
+class Main {
+    void Go(Job job) { job.Run(1); }
+}"#)], "Run(T item");
+    assert_eq!(tree, ["Jobs.cs:8"]);
+}
+
+#[test]
+fn test_csharp_interface_walk_separates_constructed_interfaces() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context(&root, "Handlers.cs", r#"interface IHandler<T> { void Run(T item); }
+class Foo {}
+class Bar {}
+class FooHandler : IHandler<Foo> { public void Run(Foo target) {} }
+class Another : IHandler<Foo> { public void Run(Foo item) {} }
+class BarHandler : IHandler<Bar> { public void Run(Bar item) {} }
+class Both : IHandler<Foo>, IHandler<Bar> {
+    public void Run(Foo item) {}
+    public void Run(Bar item) {}
+}
+class Main {
+    void GoFoo(Another h) { h.Run(new Foo()); }
+    void GoBar(BarHandler h) { h.Run(new Bar()); }
+}"#);
+    let id = d20_symbol_id(&context, "Run", "Foo target");
+    let open = d20_symbol_id(&context, "Run", "T item");
+    for (query, expected) in [
+        (json!({ "method": ["Run"], "class": "FooHandler", "depth": 1 }), vec!["GoFoo"]),
+        (json!({ "targets": [{ "symbolId": id }], "depth": 1 }), vec!["GoFoo"]),
+        (json!({ "targets": [{ "symbolId": open }], "depth": 1 }), vec!["GoBar", "GoFoo"]),
+    ] {
+        let result = dispatch_tool(&context, "xray_callers", &query);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        let mut names: Vec<_> = output["callTree"].as_array().unwrap().iter()
+            .map(|node| node["method"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{query}");
+    }
+}
+
+#[test]
+fn test_csharp_interface_walk_skips_explicit_base_dispatch() {
+    let tree = csharp_exact_caller_tree(&[("Work.cs", r#"interface IWork { void Run(int x); }
+class Base { public virtual void Run(int x) {} }
+class Worker : Base, IWork {
+    public override void Run(int target) {
+        base.Run(target);
+    }
+}
+class Main {
+    void Dispatch(Base b) { b.Run(1); }
+}"#)], "Run(int target");
+    assert_eq!(tree, ["Work.cs:9"]);
+}
+
+#[test]
+fn test_csharp_interface_walk_skips_hidden_base_method() {
+    let tree = csharp_exact_caller_tree(&[("Work.cs", r#"interface IWork { void Run(int x); }
+class Base { public void Run(int x) {} }
+class Worker : Base, IWork {
+    public new void Run(int target) {}
+}
+class Main {
+    void Dispatch(Base b) { b.Run(1); }
+    void Contract(IWork w) { w.Run(1); }
+}"#)], "Run(int target");
+    assert_eq!(tree, ["Work.cs:8"]);
+}
+
+#[test]
 fn test_csharp_exact_root_keeps_overloads_behind_an_interface_apart() {
     let main = ("Main.cs", "class Main {\n  void Go() { new Worker().Run(); }\n  void Direct() { new Worker().Run(1); }\n  void DirectInterface(IWorker w) { w.Run(1); }\n  void UseOther(Other o) { o.Run(1); }\n}\n");
     let go_interface = ("Interface.cs", "class ByInterface {\n  void Go(IWorker w) { w.Run(); }\n}\n");

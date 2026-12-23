@@ -2873,7 +2873,7 @@ impl VisitedMethods {
     }
 }
 
-/// A caller below the exact C# root with the same class and method name as the root.
+/// The exact C# root or a caller below it with the same class and method name.
 struct CSharpNamesake {
     definition: u32,
     /// Other methods with this name in the same type.
@@ -3208,7 +3208,7 @@ struct CallerTreeBuilder<'a> {
     root_total_candidates: usize,
     /// Per-class cache of `interfaces_declaring_method` results. Keyed by
     /// `(class_lower, method_lower)`. Mid-tree interface expansion calls this
-    /// once per (class, method) node to gate `expand_interface_callers`; the
+    /// once per (class, method) node to gate interface expansion; the
     /// cache keeps cost O(unique pairs) instead of O(nodes).
     interface_lookup_cache: HashMap<(String, String), Vec<String>>,
     unresolved_call_reasons: std::collections::BTreeMap<String, usize>,
@@ -3217,10 +3217,10 @@ struct CallerTreeBuilder<'a> {
 
 impl CallerTreeBuilder<'_> {
     /// Cached lookup over `interfaces_declaring_method`. Used by mid-tree
-    /// interface expansion to gate `expand_interface_callers` per node — the
+    /// interface expansion to gate the implementation walk per node — the
     /// helper itself is cheap, but skipping the call when the gate would be
     /// empty avoids the heavier work of scanning `name_index[method_lower]`
-    /// inside `expand_interface_callers` for popular method names.
+    /// for popular method names.
     fn cached_interfaces_declaring(
         &mut self,
         class: &str,
@@ -3233,23 +3233,69 @@ impl CallerTreeBuilder<'_> {
         }
         &self.interface_lookup_cache[&key]
     }
+}
 
-    fn expand_interface_callers(
+/// Sibling searches share a visible depth, but not their caller limits or ordering.
+#[derive(Default)]
+struct InterfaceWalk {
+    pending: Vec<u32>,
+    interfaces: Option<HashMap<String, usize>>,
+    definition_locations: Option<HashSet<(u32, u32)>>,
+    definition_files: HashMap<u32, Option<u32>>,
+    overload: Option<CSharpNamesake>,
+    excluded_calls: HashMap<(u32, usize), bool>,
+    containing_methods: HashMap<(u32, u32), Option<u32>>,
+}
+
+impl InterfaceWalk {
+    fn declaring_interfaces(def_idx: &DefinitionIndex, method_lower: &str) -> HashMap<String, usize> {
+        let mut interfaces = HashMap::new();
+        let mut generic = HashMap::new();
+        for (order, &di) in def_idx.name_index.get(method_lower).into_iter().flatten().enumerate() {
+            let Some(def) = def_idx.definitions.get(di as usize) else { continue };
+            if !matches!(def.kind, DefinitionKind::Method | DefinitionKind::Constructor
+                | DefinitionKind::Function | DefinitionKind::StoredProcedure | DefinitionKind::SqlFunction)
+            {
+                continue;
+            }
+            let Some(parent) = &def.parent else { continue };
+            let name = parent.to_lowercase();
+            if interfaces.contains_key(&name) { continue; }
+            for &index in def_idx.name_index.get(&name).into_iter().flatten() {
+                let Some(owner) = def_idx.definitions.get(index as usize) else { continue };
+                if owner.kind != DefinitionKind::Interface { continue; }
+                interfaces.insert(name.clone(), order);
+                if csharp_type_definition_is_generic(owner) {
+                    generic.insert(name.clone(), order);
+                }
+            }
+        }
+        // Keep constructed bases distinct. Only an open interface query spans all
+        // type arguments; a concrete class reaches just the bases it declares.
+        if !generic.is_empty() {
+            for base in def_idx.base_type_index.keys() {
+                if let Some((owner, _)) = base.split_once('<')
+                    && let Some(&order) = generic.get(owner)
+                {
+                    interfaces.insert(base.clone(), order);
+                }
+            }
+        }
+        interfaces
+    }
+
+    fn schedule(
         &mut self,
-        method_name: &str,
+        def_idx: &DefinitionIndex,
         method_lower: &str,
         parent_class: Option<&str>,
-        current_depth: usize,
-        call_chain: &[String],
-    ) -> Vec<Value> {
-        let def_idx = self.ctx.def_idx;
-        let name_indices = match def_idx.name_index.get(method_lower) {
-            Some(indices) => indices,
-            None => return Vec::new(),
-        };
+    ) {
+        // Consume each interface once even if several implementations lead back to it.
+        let interfaces = self.interfaces.get_or_insert_with(|| Self::declaring_interfaces(def_idx, method_lower));
+        if interfaces.is_empty() { return; }
 
         // Pre-compute which interfaces are related to the target class
-        let related_interfaces: HashSet<String> = if let Some(pc) = parent_class {
+        let mut next = if let Some(pc) = parent_class {
             let pc_lower = pc.to_lowercase();
             let mut related = HashSet::new();
             // I-prefix variant: Foo → IFoo
@@ -3263,81 +3309,48 @@ impl CallerTreeBuilder<'_> {
                 for &idx in indices {
                     if let Some(d) = def_idx.definitions.get(idx as usize)
                         && matches!(d.kind, DefinitionKind::Class | DefinitionKind::Struct | DefinitionKind::Record) {
-                            for bt in &d.base_types {
-                                related.insert(bt.to_lowercase());
-                            }
+                            related.extend(d.base_types.iter().map(|bt| bt.to_lowercase()));
                         }
                 }
             }
             // Find implementations of the target class via base_type_index
-            let impls = find_implementations_of_interface(def_idx, &pc_lower);
-            for impl_name in &impls {
-                related.insert(impl_name.clone());
-            }
+            related.extend(find_implementations_of_interface(def_idx, &pc_lower));
             // Also find implementations of I{ClassName}
             let iface_name = format!("i{}", pc_lower);
-            let impls_iface = find_implementations_of_interface(def_idx, &iface_name);
-            for impl_name in &impls_iface {
-                related.insert(impl_name.clone());
-            }
+            related.extend(find_implementations_of_interface(def_idx, &iface_name));
             // Also include the target class itself (it could be an interface)
+            if interfaces.contains_key(&pc_lower) {
+                related.extend(interfaces.keys().filter(|name| {
+                    name.split_once('<').is_some_and(|(owner, _)| owner == pc_lower)
+                }).cloned());
+            }
             related.insert(pc_lower);
-            related
+            related.into_iter().filter_map(|name| {
+                interfaces.remove(&name).map(|order| (name, order))
+            }).collect::<Vec<_>>()
         } else {
-            HashSet::new() // no filter when no parent_class
+            interfaces.drain().collect()
         };
 
-        let mut callers: Vec<Value> = Vec::new();
-
-        for &di in name_indices {
-            if self.total_limit_hit { break; }
-            if let Some(def) = def_idx.definitions.get(di as usize)
-                // A1 fix: Only expand interface callers for method-like definitions.
-                // Without this filter, properties/fields/enum members with the same name
-                // as the target method would be included, creating false callers.
-                && matches!(def.kind, DefinitionKind::Method | DefinitionKind::Constructor
-                    | DefinitionKind::Function | DefinitionKind::StoredProcedure | DefinitionKind::SqlFunction)
-                && let Some(ref parent_class_name) = def.parent {
-                    let parent_lower = parent_class_name.to_lowercase();
-
-                    // Skip interfaces that are NOT related to the target class
-                    if parent_class.is_some() && !related_interfaces.contains(&parent_lower) {
-                        continue;
-                    }
-
-                    if let Some(parent_indices) = def_idx.name_index.get(&parent_lower) {
-                        for &pi in parent_indices {
-                            if let Some(parent_def) = def_idx.definitions.get(pi as usize)
-                                && parent_def.kind == DefinitionKind::Interface
-                                    && let Some(impl_indices) = def_idx.base_type_index.get(&parent_lower) {
-                                        for &ii in impl_indices {
-                                            if let Some(impl_def) = def_idx.definitions.get(ii as usize)
-                                                && (impl_def.kind == DefinitionKind::Class || impl_def.kind == DefinitionKind::Struct) {
-                                                    // Recurse at `current_depth` (NOT +1): the
-                                                    // interface walk produces a *sibling* search
-                                                    // ("callers of `method` on the OTHER impl
-                                                    // class") whose returned nodes are appended
-                                                    // to the same list as direct callers, i.e.
-                                                    // at the same visible tree level. Passing
-                                                    // `current_depth + 1` would consume an extra
-                                                    // depth level and silently drop nodes when
-                                                    // the visible level equals `max_depth`.
-                                                    let impl_callers = self.build(
-                                                                        method_name,
-                                                                        Some(&impl_def.name),
-                                                                        current_depth,
-                                                                        call_chain,
-                                                                    );
-                                                    callers.extend(impl_callers);
-                                                }
-                                        }
-                                    }
-                        }
-                    }
-                }
+        // All constructions share their declaration's order. A later implementation
+        // of both IHandler<Foo> and IHandler<Bar> must not bridge Foo to Bar.
+        let selected_generics: HashSet<_> = next.iter()
+            .filter_map(|(name, order)| name.contains('<').then_some(*order))
+            .collect();
+        if !selected_generics.is_empty() {
+            interfaces.retain(|name, order| !name.contains('<') || !selected_generics.contains(order));
         }
 
-        callers
+        // Reverse pushes preserve depth-first order for pagination.
+        next.sort_unstable_by(|(a, i), (b, j)| i.cmp(j).then_with(|| a.cmp(b)));
+        for (name, _) in next.into_iter().rev() {
+            let Some(implementations) = def_idx.base_type_index.get(&name) else { continue };
+            self.pending.extend(implementations.iter().rev().copied().filter(|&di| {
+                def_idx.definitions.get(di as usize).is_some_and(|def| {
+                    matches!(def.kind, DefinitionKind::Class | DefinitionKind::Struct)
+                })
+            }));
+        }
     }
 }
 
@@ -3438,7 +3451,7 @@ fn verify_call_site_target(
         call_line,
         method_name,
         target_class,
-        None,
+        |_, _| true,
         false,
         extension_methods_lower,
         ResolutionPolicy::ExpandInterfaceImplementations,
@@ -3452,7 +3465,7 @@ fn verify_call_site_target_with_policy(
     call_line: u32,
     method_name: &str,
     target_class: Option<&str>,
-    exact_target_definition: Option<u32>,
+    mut accepts_call: impl FnMut(usize, &CallSite) -> bool,
     production_only: bool,
     // CALL-V-001: optional pre-computed lowercase lookup
     // (`method_lower → [class_lower, ...]`) for `def_idx.extension_methods`.
@@ -3471,9 +3484,10 @@ fn verify_call_site_target_with_policy(
 
     // Find call sites on the specified line with the matching method name
     let method_name_lower = method_name.to_lowercase();
-    let matching_calls: Vec<&CallSite> = call_sites
+    let matching_calls: Vec<_> = call_sites
         .iter()
-        .filter(|cs| cs.line == call_line && cs.method_name.to_lowercase() == method_name_lower)
+        .enumerate()
+        .filter(|(_, cs)| cs.line == call_line && cs.method_name.to_lowercase() == method_name_lower)
         .collect();
 
     // If no call-site data found on this line, the content index matched a
@@ -3482,28 +3496,13 @@ fn verify_call_site_target_with_policy(
         return false;
     }
 
-    if let Some(target_definition) = exact_target_definition {
-        return matches!(
-            resolve_exact_target_reference(
-                def_idx,
-                caller_di,
-                call_line,
-                method_name,
-                target_definition,
-                policy,
-                production_only,
-            ),
-            ExactTargetReferenceResolution::Exact
-        );
-    }
-
     // Unscoped TypeScript queries still require a parser-resolved target.
     // This rejects imported, dynamic, unresolved-local, and unknown-global
     // bare calls even when no matching root definition exists.
     let target_class = match target_class {
         Some(target_class) => target_class,
         None => {
-            let typed_typescript_call = matching_calls.iter().any(|call| {
+            let typed_typescript_call = matching_calls.iter().any(|(_, call)| {
                 matches!(
                     call.call_kind,
                     CallSiteKind::TypeScriptSameFile { .. }
@@ -3523,13 +3522,7 @@ fn verify_call_site_target_with_policy(
                 .definitions
                 .get(caller_di as usize)
                 .and_then(|definition| definition.parent.as_deref());
-            return call_sites
-                .iter()
-                .enumerate()
-                .filter(|(_, call)| {
-                    call.line == call_line
-                        && call.method_name.to_lowercase() == method_name_lower
-                })
+            return matching_calls.into_iter()
                 .any(|(ordinal, call)| {
                     matches!(
                         resolve_call_site_for_graph(
@@ -3588,25 +3581,16 @@ fn verify_call_site_target_with_policy(
     // supplies one — that turns the per-call-site check from O(N) over every
     // extension method in the index into O(1). Tests can still call with
     // `None` and pay the linear scan to keep their fixtures small.
-    let method_name_lower_for_ext = method_name.to_lowercase();
-    let target_lower_for_ext = target_class.to_lowercase();
-    if let Some(lookup) = extension_methods_lower {
-        if let Some(ext_classes) = lookup.get(&method_name_lower_for_ext)
-            && ext_classes.iter().any(|c| c == &target_lower_for_ext)
-        {
-            return true;
-        }
+    let extension = if let Some(lookup) = extension_methods_lower {
+        lookup.get(&method_name_lower).is_some_and(|classes| classes.contains(&target_lower))
     } else {
-        for (ext_method, ext_classes) in &def_idx.extension_methods {
-            if ext_method.eq_ignore_ascii_case(method_name)
-                && ext_classes.iter().any(|c| c.eq_ignore_ascii_case(target_class)) {
-                    return true;
-                }
-        }
-    }
+        def_idx.extension_methods.iter().any(|(ext_method, ext_classes)| {
+            ext_method.eq_ignore_ascii_case(method_name)
+                && ext_classes.iter().any(|c| c.eq_ignore_ascii_case(target_class))
+        })
+    };
 
-    // Check if ANY matching call-site passes verification
-    for cs in &matching_calls {
+    let receiver_matches = |cs: &CallSite| {
         match &cs.receiver_type {
             Some(rt) => {
                 let (rt_owner, _) = csharp_type_owner_name(rt);
@@ -3621,7 +3605,7 @@ fn verify_call_site_target_with_policy(
                 if !policy.expands_interface_implementations()
                     && target_is_interface != is_interface_type(def_idx, &rt_lower)
                 {
-                    continue;
+                    return false;
                 }
                 // Interface match: receiver is IFoo, target is Foo
                 if rt_lower == target_interface {
@@ -3661,7 +3645,7 @@ fn verify_call_site_target_with_policy(
                         return true;
                     }
                     if !policy.expands_interface_implementations() && target_is_interface {
-                        continue;
+                        return false;
                     }
                     // Check if caller's class inherits from target
                     let caller_inherits = def_idx
@@ -3693,9 +3677,13 @@ fn verify_call_site_target_with_policy(
                 // No receiver + different class + no inheritance → false positive
             }
         }
-    }
-
-    false
+        false
+    };
+    // Resolve overloads only for a matching receiver, and on that same call even
+    // when the line contains several invocations of the method.
+    matching_calls.into_iter().any(|(ordinal, call)| {
+        (extension || receiver_matches(call)) && accepts_call(ordinal, call)
+    })
 }
 
 /// Build a JSON object describing the root method (the method being searched for).
@@ -4352,6 +4340,21 @@ impl CallerTreeBuilder<'_> {
     ) -> bool {
         let def_idx = self.ctx.def_idx;
         let Some(call_sites) = def_idx.method_calls.get(&caller_di) else { return false; };
+        call_sites.iter().enumerate()
+            .filter(|(_, call)| {
+                call.line == call_line && call.method_name.to_lowercase() == method_lower
+            })
+            .all(|(ordinal, call)| self.calls_other_overload(caller_di, ordinal, call, namesake))
+    }
+
+    fn calls_other_overload(
+        &self,
+        caller_di: u32,
+        ordinal: usize,
+        call: &CallSite,
+        namesake: &CSharpNamesake,
+    ) -> bool {
+        let def_idx = self.ctx.def_idx;
         let caller_parent = def_idx.definitions.get(caller_di as usize)
             .and_then(|definition| definition.parent.as_deref());
         let callable = |index: u32| def_idx.csharp_semantics.callable_for_definition(index);
@@ -4369,32 +4372,20 @@ impl CallerTreeBuilder<'_> {
                         || namesake.other_overloads.iter()
                             .any(|&other| csharp_callable_matches_candidate(def_idx, other, called))))
         };
-        call_sites.iter().enumerate()
-            .filter(|(_, call)| {
-                call.line == call_line && call.method_name.to_lowercase() == method_lower
-            })
-            .all(|(ordinal, call)| {
-                let resolution = resolve_call_site_for_graph(
-                    call,
-                    def_idx,
-                    caller_di,
-                    ordinal,
-                    caller_parent,
-                    self.ctx.resolution_policy,
-                    self.ctx.production_only,
-                );
-                let is_resolved = matches!(resolution, CSharpCallResolution::Resolved(_));
-                let (CSharpCallResolution::Resolved(candidates)
-                | CSharpCallResolution::Ambiguous(candidates)) = resolution;
-                if candidates.is_empty() || candidates.contains(&namesake.definition) {
-                    return false;
-                }
-                // A call through an interface resolves to its method and the implementations.
-                (is_resolved
-                    && candidates.iter().any(|index| namesake.other_overloads.contains(index)))
-                    || candidates.iter().all(|&index| {
-                        is_for_other_overload(index) || self.shares_name_with_exact_root(index)
-                    })
+        let resolution = resolve_call_site_for_graph(
+            call, def_idx, caller_di, ordinal, caller_parent,
+            self.ctx.resolution_policy, self.ctx.production_only,
+        );
+        let is_resolved = matches!(resolution, CSharpCallResolution::Resolved(_));
+        let (CSharpCallResolution::Resolved(candidates)
+        | CSharpCallResolution::Ambiguous(candidates)) = resolution;
+        if candidates.is_empty() || candidates.contains(&namesake.definition) {
+            return false;
+        }
+        // A call through an interface resolves to its method and the implementations.
+        (is_resolved && candidates.iter().any(|index| namesake.other_overloads.contains(index)))
+            || candidates.iter().all(|&index| {
+                is_for_other_overload(index) || self.shares_name_with_exact_root(index)
             })
     }
 
@@ -4497,10 +4488,38 @@ impl CallerTreeBuilder<'_> {
             self.record_rust_analysis_gaps();
         }
 
+        let mut walk = InterfaceWalk::default();
+        let mut callers = self.build_for_target(
+            &method_lower, parent_class, current_depth, call_chain, root_definition, &mut walk,
+        );
+        if !walk.pending.is_empty() && current_depth == 0 {
+            walk.overload = self.visited.exact_csharp_root.map(|definition| {
+                self.describe_csharp_namesake(definition, &method_lower, parent_class)
+            });
+        }
+        while let Some(di) = walk.pending.pop() {
+            if self.total_limit_hit { break; }
+            let class = &self.ctx.def_idx.definitions[di as usize].name;
+            callers.extend(self.build_for_target(
+                &method_lower, Some(class), current_depth, call_chain, None, &mut walk,
+            ));
+        }
+        callers
+    }
+
+    fn build_for_target(
+        &mut self,
+        method_lower: &str,
+        parent_class: Option<&str>,
+        current_depth: usize,
+        call_chain: &[String],
+        root_definition: Option<u32>,
+        walk: &mut InterfaceWalk,
+    ) -> Vec<Value> {
         let target_line = root_definition
             .and_then(|definition| self.ctx.def_idx.definitions.get(definition as usize))
             .map(|definition| definition.line_start)
-            .or_else(|| find_target_line(self.ctx.def_idx, &method_lower, parent_class));
+            .or_else(|| find_target_line(self.ctx.def_idx, method_lower, parent_class));
 
         // Keep root discovery independent from recursive traversal state.
         let visited_key = if let Some(cls) = parent_class {
@@ -4517,7 +4536,10 @@ impl CallerTreeBuilder<'_> {
             .filter(|_| current_depth > 0 && visited_definition.is_none());
         let first_visit = if current_depth == 0 {
             self.visited.insert(visited_key.clone(), visited_definition);
-            self.visited.insert(format!("root:{visited_key}"), None)
+            // The exact lookup can miss ambiguous interface calls. Allow one
+            // receiver-based search even when the selected overload is first.
+            let prefix = if walk.overload.is_some() { "implementation" } else { "root" };
+            self.visited.insert(format!("{prefix}:{visited_key}"), None)
         } else if let Some(definition) = csharp_namesake {
             self.visited.exact_csharp_root != Some(definition)
                 && self.visited.insert(format!("definition:{definition}"), None)
@@ -4529,10 +4551,10 @@ impl CallerTreeBuilder<'_> {
         }
 
         let fallback_postings;
-        let postings = match self.ctx.content_index.index.get(&method_lower) {
+        let postings = match self.ctx.content_index.index.get(method_lower) {
             Some(postings) => postings.as_slice(),
-            None if is_sql_routine_query(self.ctx.def_idx, &method_lower, parent_class) => {
-                fallback_postings = collect_sql_call_site_postings(self.ctx, &method_lower);
+            None if is_sql_routine_query(self.ctx.def_idx, method_lower, parent_class) => {
+                fallback_postings = collect_sql_call_site_postings(self.ctx, method_lower);
                 if fallback_postings.is_empty() {
                     return Vec::new();
                 }
@@ -4545,7 +4567,10 @@ impl CallerTreeBuilder<'_> {
             resolve_parent_file_ids(cls, self.ctx)
         });
         let namesake = csharp_namesake.map(|definition| {
-            self.describe_csharp_namesake(definition, &method_lower, parent_class)
+            self.describe_csharp_namesake(definition, method_lower, parent_class)
+        });
+        let revisiting_exact_class = walk.overload.as_ref().is_some_and(|overload| {
+            self.ctx.def_idx.definitions[overload.definition as usize].parent.as_deref() == parent_class
         });
         if let (Some(file_ids), Some(namesake)) = (&mut parent_file_ids, &namesake) {
             for postings in namesake.reaching_types.iter()
@@ -4554,8 +4579,6 @@ impl CallerTreeBuilder<'_> {
                 file_ids.extend(postings.iter().map(|posting| posting.file_id));
             }
         }
-
-        let definition_locations = collect_definition_locations(self.ctx.def_idx, &method_lower);
 
         // Two-phase approach: first collect all call sites per caller, then build nodes.
         // This allows us to gather ALL call site lines for a single caller method.
@@ -4584,6 +4607,9 @@ impl CallerTreeBuilder<'_> {
         }
         .max(1);
 
+        let definition_locations = walk.definition_locations.get_or_insert_with(|| {
+            collect_definition_locations(self.ctx.def_idx, method_lower)
+        });
         let mut collection_capped = false;
         for posting in postings {
             if caller_map.len() >= collection_limit { collection_capped = true; break; }
@@ -4603,25 +4629,31 @@ impl CallerTreeBuilder<'_> {
             let is_rust = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("rs"));
             if !parent_file_matches && !is_typescript { continue; }
 
-            if !self.ctx.passes_file_filters(file_path) {
-                continue;
-            }
-
-            let def_fid = match self.ctx.def_idx.path_to_id.get(&crate::path_identity_key(std::path::Path::new(file_path))).copied() {
-                Some(id) => id,
-                None => continue,
+            let find_file = || {
+                if !self.ctx.passes_file_filters(file_path) { return None; }
+                self.ctx.def_idx.path_to_id.get(&crate::path_identity_key(Path::new(file_path))).copied()
             };
+            let def_fid = if walk.interfaces.is_some() {
+                *walk.definition_files.entry(posting.file_id).or_insert_with(find_file)
+            } else {
+                find_file()
+            };
+            let Some(def_fid) = def_fid else { continue };
 
             for &line in &posting.lines {
                 if caller_map.len() >= collection_limit { break; }
 
                 if definition_locations.contains(&(def_fid, line)) { continue; }
 
-                let (caller_name, caller_parent, caller_line, caller_di) =
-                    match find_containing_method(self.ctx.def_idx, def_fid, line) {
-                        Some(v) => v,
-                        None => continue,
-                    };
+                let find_caller = || find_containing_method(self.ctx.def_idx, def_fid, line)
+                    .map(|(_, _, _, di)| di);
+                let caller_di = if walk.interfaces.is_some() {
+                    *walk.containing_methods.entry((def_fid, line)).or_insert_with(find_caller)
+                } else {
+                    find_caller()
+                };
+                let Some(caller_di) = caller_di else { continue };
+                let caller = &self.ctx.def_idx.definitions[caller_di as usize];
 
                 if self.ctx.production_only && is_test_caller(self.ctx.def_idx, caller_di, file_path) {
                     continue;
@@ -4635,7 +4667,7 @@ impl CallerTreeBuilder<'_> {
                 });
                 if is_typescript {
                     self.record_unverified_member_targets(
-                        caller_di, line, &method_lower, parent_class, root_definition,
+                        caller_di, line, method_lower, parent_class, root_definition,
                     );
                 }
                 // Lexical class references gate exact edges, not missing-receiver evidence.
@@ -4646,17 +4678,33 @@ impl CallerTreeBuilder<'_> {
                     || is_typescript
                     || is_rust;
                 if is_typescript {
-                    self.record_unresolved_call_reasons(caller_di, line, &method_lower);
+                    self.record_unresolved_call_reasons(caller_di, line, method_lower);
                 }
                 let mut ambiguous_candidates = Vec::new();
                 if requires_call_site_validation {
-                    let matches_by_name = || verify_call_site_target_with_policy(
+                    let mut matches_by_name = || verify_call_site_target_with_policy(
                         self.ctx.def_idx,
                         caller_di,
                         line,
-                        &method_lower,
+                        method_lower,
                         parent_class,
-                        None,
+                        |ordinal, call| {
+                            let Some(overload) = &walk.overload else { return true };
+                            // The exact pass already handled direct and virtual dispatch to
+                            // this class. Only interface calls can need a second look here.
+                            if revisiting_exact_class
+                                && !call.receiver_type.as_deref().is_some_and(|receiver| {
+                                    let (owner, _) = csharp_type_owner_name(receiver);
+                                    let name = owner.rsplit('.').next().unwrap_or(&owner);
+                                    is_interface_type(self.ctx.def_idx, &name.to_lowercase())
+                                })
+                            {
+                                return false;
+                            }
+                            !*walk.excluded_calls.entry((caller_di, ordinal)).or_insert_with(|| {
+                                self.calls_other_overload(caller_di, ordinal, call, overload)
+                            })
+                        },
                         self.ctx.production_only,
                         Some(&self.ctx.extension_methods_lower),
                         self.ctx.resolution_policy,
@@ -4665,14 +4713,14 @@ impl CallerTreeBuilder<'_> {
                         // The receiver check is cheap and comes before the call is resolved.
                         let is_related = matches_by_name()
                             || self.calls_namesake_through_base(
-                                caller_di, line, &method_lower, namesake,
+                                caller_di, line, method_lower, namesake,
                             );
                         let is_accepted = if is_related {
                             !self.calls_only_other_namesakes(
-                                caller_di, line, &method_lower, namesake,
+                                caller_di, line, method_lower, namesake,
                             )
                         } else {
-                            self.resolves_to_namesake(caller_di, line, &method_lower, namesake)
+                            self.resolves_to_namesake(caller_di, line, method_lower, namesake)
                         };
                         if !is_accepted { continue; }
                     } else if let Some(target_definition) = root_definition {
@@ -4680,7 +4728,7 @@ impl CallerTreeBuilder<'_> {
                             self.ctx.def_idx,
                             caller_di,
                             line,
-                            &method_lower,
+                            method_lower,
                             target_definition,
                             self.ctx.resolution_policy,
                             self.ctx.production_only,
@@ -4701,8 +4749,8 @@ impl CallerTreeBuilder<'_> {
                         self.ctx.def_idx,
                         caller_di,
                         line,
-                        &method_lower,
-                        caller_parent.as_deref(),
+                        method_lower,
+                        caller.parent.as_deref(),
                     )
                 {
                     continue;
@@ -4725,9 +4773,9 @@ impl CallerTreeBuilder<'_> {
                     if caller_map.len() >= collection_limit { continue; }
                     caller_order.push(caller_di);
                     caller_map.insert(caller_di, CallerInfo {
-                        name: caller_name,
-                        parent: caller_parent,
-                        line: caller_line,
+                        name: caller.name.clone(),
+                        parent: caller.parent.clone(),
+                        line: caller.line_start,
                         di: caller_di,
                         file_path: file_path.clone(),
                         call_sites: if is_ambiguous { Vec::new() } else { vec![line] },
@@ -4982,7 +5030,7 @@ impl CallerTreeBuilder<'_> {
             let should_expand = if current_depth == 0 {
                 true
             } else if let Some(pc) = parent_class {
-                let has_match = !self.cached_interfaces_declaring(pc, &method_lower).is_empty();
+                let has_match = !self.cached_interfaces_declaring(pc, method_lower).is_empty();
                 if !has_match {
                     false
                 } else {
@@ -4993,11 +5041,8 @@ impl CallerTreeBuilder<'_> {
             } else {
                 false
             };
-            if should_expand {
-                let iface_callers = self.expand_interface_callers(
-                    method_name, &method_lower, parent_class, current_depth, call_chain,
-                );
-                callers.extend(iface_callers);
+            if should_expand && !self.total_limit_hit {
+                walk.schedule(self.ctx.def_idx, method_lower, parent_class);
             }
         }
 
@@ -5964,13 +6009,14 @@ fn csharp_with_implementations(
     policy: ResolutionPolicy,
 ) -> Vec<u32> {
     let mut resolved = vec![selected];
+    let interface = csharp_receiver_is_interface(def_idx, shape);
     let expand_related = !shape.base_receiver
-        && (!csharp_receiver_is_interface(def_idx, shape)
-            || policy.expands_interface_implementations());
+        && (!interface || policy.expands_interface_implementations());
     if expand_related {
         for (candidate, callable) in applicable {
             if *candidate != selected
                 && csharp_candidate_has_base_receiver(def_idx, *candidate, shape)
+                && (interface || !csharp_definition_has_modifier(def_idx, *candidate, "new"))
                 && csharp_callable_matches_candidate(def_idx, selected, callable)
             {
                 resolved.push(*candidate);

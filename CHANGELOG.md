@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Faster, safer interface searches in `xray_callers`.** With `direction=up`,
+  a widely implemented interface could take minutes to search or crash the
+  server even at `depth=1`. The search now visits each interface once per
+  expansion, including interfaces reached through another implementation
+  (#596). For an exact C# `symbolId`, it also excludes calls known to target
+  a different overload while keeping uncertain matches (#610). Calls through
+  a base class no longer resolve to a method that hides it with `new`.
+
 - **Clarify recovery after an `xray_edit` error.** MCP guidance now explains
   that a batch can leave some files changed and what to check before retrying.
   Write behavior is unchanged ([#594](https://github.com/pustynsky/xray/issues/594)).
