@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -759,9 +759,9 @@ pub fn definition_index_meta(idx: &crate::definitions::DefinitionIndex) -> Index
 }
 
 /// Build IndexMeta for a GitHistoryCache.
-pub fn git_cache_meta(cache: &crate::git::cache::GitHistoryCache) -> IndexMeta {
+pub(crate) fn git_cache_meta(cache: &crate::git::cache::GitHistoryCache, root: String) -> IndexMeta {
     IndexMeta {
-        root: String::new(),
+        root,
         created_at: cache.built_at,
         max_age_secs: 0,
         files: cache.file_commits.len(),
@@ -2003,9 +2003,80 @@ pub fn cleanup_stale_same_root_indexes(
     }
 }
 
+fn valid_git_cache_root(root: &str) -> bool {
+    let path = Path::new(root);
+    path.is_absolute() && !root.contains('\0')
+        && !path.components().any(|c| c == std::path::Component::ParentDir)
+}
+
+pub(crate) fn normalized_git_cache_root(path: &Path) -> Option<String> {
+    let absolute = fs::canonicalize(path).or_else(|_| std::path::absolute(path)).ok()?;
+    let root = absolute.to_str()?;
+    let root = if cfg!(windows) {
+        if let Some(unc) = root.strip_prefix(r"\\?\UNC\") {
+            format!("//{}", unc.replace('\\', "/"))
+        } else {
+            clean_path(root)
+        }
+    } else {
+        root.to_owned()
+    };
+    valid_git_cache_root(&root).then_some(root)
+}
+
+pub(crate) fn git_cache_root(index_path: &Path) -> Option<String> {
+    if !fs::symlink_metadata(meta_path_for(index_path)).ok()?.is_file() {
+        return None;
+    }
+    let meta = load_index_meta(index_path)?;
+    (matches!(meta.details, IndexDetails::GitHistory { .. }) && valid_git_cache_root(&meta.root))
+        .then_some(meta.root)
+}
+
+pub(crate) fn save_git_cache_meta(index_path: &Path, meta: &IndexMeta) {
+    let path = meta_path_for(index_path);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            eprintln!("[git-cache] Warning: metadata path is not a regular file: {}", path.display());
+            return;
+        }
+        Err(error) => {
+            eprintln!("[git-cache] Warning: cannot check metadata {}: {error}", path.display());
+            return;
+        }
+    }
+    save_index_meta(index_path, meta);
+}
+
+fn git_cache_cleanup_root(entry: &fs::DirEntry) -> Option<String> {
+    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        return None;
+    }
+    let path = entry.path();
+    git_cache_root(&path).or_else(|| {
+        eprintln!("  Skipped Git-history cache with no usable ownership metadata: {}", path.display());
+        None
+    })
+}
+
+fn remove_git_cache_for_cleanup(path: &Path) -> bool {
+    if let Err(error) = fs::remove_file(path) {
+        eprintln!("  Failed to remove Git-history cache {}: {error}", path.display());
+        return false;
+    }
+    let meta = meta_path_for(path);
+    if let Err(error) = fs::remove_file(&meta)
+        && error.kind() != std::io::ErrorKind::NotFound {
+        eprintln!("  Failed to remove Git-history metadata {}: {error}", meta.display());
+    }
+    true
+}
+
 /// Remove orphaned index files whose root directory no longer exists on disk.
 /// Returns the number of files removed.
-/// Reads only the root field from each file header (fast — no full deserialization).
+/// Reads the root from each file header, or the sidecar for Git history.
 pub fn cleanup_orphaned_indexes(index_base: &std::path::Path) -> usize {
     if !index_base.exists() {
         return 0;
@@ -2017,6 +2088,19 @@ pub fn cleanup_orphaned_indexes(index_base: &std::path::Path) -> usize {
         for entry in entries.flatten() {
             let path = entry.path();
             let ext = path.extension().and_then(|e| e.to_str());
+            if ext == Some("git-history") {
+                if let Some(root) = git_cache_cleanup_root(&entry) {
+                    match Path::new(&root).try_exists() {
+                        Ok(false) if remove_git_cache_for_cleanup(&path) => {
+                            removed += 1;
+                            eprintln!("  Removed orphaned index: {} (root: {})", path.display(), root);
+                        }
+                        Err(error) => eprintln!("  Skipped Git-history cache {}: cannot check root {root}: {error}", path.display()),
+                        Ok(_) => {}
+                    }
+                }
+                continue;
+            }
             if !matches!(ext, Some("file-list") | Some("word-search") | Some("code-structure")) {
                 continue;
             }
@@ -2035,15 +2119,91 @@ pub fn cleanup_orphaned_indexes(index_base: &std::path::Path) -> usize {
     removed
 }
 
-/// Remove all index files (.file-list, .word-search, .code-structure) whose root matches the given directory.
-/// MINOR-5: sweep stale `.tmp` sidecars left by killed `save_compressed` writes.
-/// Uses an age threshold (`min_age`) to avoid racing with a concurrently-running
-/// xray process that is still writing its temp file.
-///
-/// `save_compressed` writes `<name>.<ext>.tmp` then renames atomically. On SIGKILL
-/// / OOM / power-off the rename never happens and the `.tmp` file accumulates in
-/// `%LOCALAPPDATA%\xray`. We only sweep files whose stem ends with one of the
-/// recognised index extensions, so unrelated `.tmp` files (if any) are left alone.
+enum IndexTempOwner {
+    Legacy,
+    Process(u32),
+}
+
+fn generated_index_name(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !matches!(ext, "file-list" | "word-search" | "code-structure" | "git-history") {
+        return None;
+    }
+    let (prefix, hash) = stem.rsplit_once('_')?;
+    (!prefix.is_empty()
+        && prefix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+        && hash.len() == 8
+        && hash.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')))
+        .then_some(ext)
+}
+
+fn split_index_temp_name(name: &str) -> Option<(&str, u32)> {
+    fn decimal<T: std::str::FromStr>(s: &str) -> Option<T> {
+        if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+
+    let (target, fields) = name.strip_prefix('.')?.rsplit_once(".xray_tmp.")?;
+    let (pid, rest) = fields.split_once('.')?;
+    let (nanos, counter) = rest.split_once('.')?;
+    let pid = decimal::<u32>(pid).filter(|&pid| pid != 0)?;
+    decimal::<u128>(nanos)?;
+    decimal::<u64>(counter)?;
+    Some((target, pid))
+}
+
+fn index_temp_owner(name: &str) -> Option<IndexTempOwner> {
+    if let Some(target) = name.strip_suffix(".tmp") {
+        generated_index_name(target)?;
+        return Some(IndexTempOwner::Legacy);
+    }
+    let (target, pid) = split_index_temp_name(name)?;
+    if generated_index_name(target).is_some() {
+        return Some(IndexTempOwner::Process(pid));
+    }
+    // The Git writer stages a target which is itself already a staging name.
+    let (final_name, outer_pid) = split_index_temp_name(target)?;
+    (outer_pid == pid && generated_index_name(final_name) == Some("git-history"))
+        .then_some(IndexTempOwner::Process(pid))
+}
+
+#[cfg(windows)]
+fn index_temp_process_exited(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+    // SAFETY: OpenProcess returns an owned handle or null; only a valid handle is
+    // waited on (without blocking) and closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        let status = WaitForSingleObject(process, 0);
+        CloseHandle(process);
+        status == WAIT_OBJECT_0
+    }
+}
+
+#[cfg(unix)]
+fn index_temp_process_exited(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: PID is positive and signal zero only queries whether it exists.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn index_temp_process_exited(_pid: u32) -> bool {
+    false
+}
+
+/// Remove stale staging files left behind by crashed atomic index saves.
+/// Current writers must also have exited; legacy names have no owner PID.
 pub fn cleanup_stale_tmp_files(index_base: &std::path::Path, min_age: std::time::Duration) -> usize {
     if !index_base.exists() {
         return 0;
@@ -2052,36 +2212,35 @@ pub fn cleanup_stale_tmp_files(index_base: &std::path::Path, min_age: std::time:
     let mut removed = 0;
     if let Ok(entries) = std::fs::read_dir(index_base) {
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("tmp") {
+            let Some(owner) = entry.file_name().to_str().and_then(index_temp_owner) else {
                 continue;
-            }
-            let stem_ext = path.file_stem()
-                .and_then(|s| std::path::Path::new(s).extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_string()));
-            let is_index_tmp = matches!(
-                stem_ext.as_deref(),
-                Some("file-list") | Some("word-search") | Some("code-structure")
-            );
-            if !is_index_tmp {
-                continue;
-            }
+            };
             let age_ok = entry.metadata()
-                .and_then(|m| m.modified())
                 .ok()
+                .filter(fs::Metadata::is_file)
+                .and_then(|m| m.modified().ok())
                 .and_then(|m| now.duration_since(m).ok())
                 .is_some_and(|age| age >= min_age);
-            if age_ok && std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-                eprintln!("  Removed stale tmp: {}", path.display());
+            if age_ok && match owner {
+                IndexTempOwner::Legacy => true,
+                IndexTempOwner::Process(pid) => index_temp_process_exited(pid),
+            } {
+                let path = entry.path();
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed += 1;
+                        eprintln!("  Removed stale tmp: {}", path.display());
+                    }
+                    Err(error) => eprintln!("  Failed to remove stale tmp {}: {error}", path.display()),
+                }
             }
         }
     }
     removed
 }
 
-/// Comparison is case-insensitive on the canonicalized paths (Windows-safe).
+/// Remove indexes whose ownership matches the given directory.
+/// Comparison is case-insensitive on the canonicalized paths on Windows.
 /// Returns the number of files removed.
 pub fn cleanup_indexes_for_dir(dir: &str, index_base: &std::path::Path) -> usize {
     if !index_base.exists() {
@@ -2091,6 +2250,7 @@ pub fn cleanup_indexes_for_dir(dir: &str, index_base: &std::path::Path) -> usize
     let target = std::fs::canonicalize(dir)
         .map(|p| clean_path(&p.to_string_lossy()))
         .unwrap_or_else(|_| clean_path(dir));
+    let git_target = normalized_git_cache_root(Path::new(dir));
 
     let mut removed = 0;
 
@@ -2098,6 +2258,16 @@ pub fn cleanup_indexes_for_dir(dir: &str, index_base: &std::path::Path) -> usize
         for entry in entries.flatten() {
             let path = entry.path();
             let ext = path.extension().and_then(|e| e.to_str());
+            if ext == Some("git-history") {
+                if let Some(target) = &git_target
+                    && let Some(root) = git_cache_cleanup_root(&entry)
+                    && path_eq(&root, target)
+                    && remove_git_cache_for_cleanup(&path) {
+                    removed += 1;
+                    eprintln!("  Removed index for dir '{}': {} (git-history)", dir, path.display());
+                }
+                continue;
+            }
             if !matches!(ext, Some("file-list") | Some("word-search") | Some("code-structure")) {
                 continue;
             }

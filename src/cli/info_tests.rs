@@ -27,7 +27,7 @@ src/lib.rs
     );
 
     let cache_path = dir.join("test_12345678.git-history");
-    cache.save_to_disk(&cache_path).unwrap();
+    cache.save_to_disk(&cache_path, dir).unwrap();
     cache_path
 }
 

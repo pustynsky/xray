@@ -665,7 +665,7 @@ fn test_save_load_disk_roundtrip() {
     let path = tmp.path().join("test-cache.git-history");
 
     // Save to disk
-    cache.save_to_disk(&path).expect("save_to_disk should succeed");
+    cache.save_to_disk(&path, tmp.path()).expect("save_to_disk should succeed");
     assert!(path.exists(), "Cache file should exist after save");
 
     // Load from disk
@@ -698,7 +698,7 @@ fn test_save_to_disk_atomic_write() {
     let path = tmp.path().join("atomic-test.git-history");
     let tmp_path = tmp.path().join("atomic-test.git-history.tmp");
 
-    cache.save_to_disk(&path).unwrap();
+    cache.save_to_disk(&path, tmp.path()).unwrap();
 
     assert!(path.exists(), "Final cache file should exist");
     assert!(!tmp_path.exists(), "Temp file should be cleaned up after rename");
@@ -751,7 +751,7 @@ fn test_save_to_disk_creates_parent_dirs() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("nested").join("dir").join("cache.git-history");
 
-    cache.save_to_disk(&path).expect("save_to_disk should create parent dirs");
+    cache.save_to_disk(&path, tmp.path()).expect("save_to_disk should create parent dirs");
     assert!(path.exists());
 }
 
@@ -1107,7 +1107,7 @@ fn test_build_save_load_roundtrip() {
 
     // Save to disk
     let cache_path = tmp_dir.join("test-cache.git-history");
-    cache.save_to_disk(&cache_path).unwrap();
+    cache.save_to_disk(&cache_path, &tmp_dir).unwrap();
 
     // Load from disk
     let loaded = GitHistoryCache::load_from_disk(&cache_path).unwrap();
@@ -1849,8 +1849,8 @@ fn test_save_to_disk_uses_unique_temp_filename() {
     let cache_path = tmp_dir.join("test.git-history");
 
     let cache = parse_mock_log(multi_commit_log());
-    cache.save_to_disk(&cache_path).expect("first save");
-    cache.save_to_disk(&cache_path).expect("second save");
+    cache.save_to_disk(&cache_path, &tmp_dir).expect("first save");
+    cache.save_to_disk(&cache_path, &tmp_dir).expect("second save");
 
     // The on-disk file exists.
     assert!(cache_path.exists(), "cache file must exist after save");

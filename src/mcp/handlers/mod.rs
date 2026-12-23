@@ -3034,7 +3034,10 @@ fn rebuild_git_cache_for_workspace(ctx: &HandlerContext, dir: &str, expected_gen
                         Some(head) if c.is_valid_for_with_shallow(
                             &head,
                             current_shallow_fp.as_deref(),
-                        ) => Some(c),
+                        ) => {
+                            c.backfill_owner_metadata(&cache_path, &repo_path);
+                            Some(c)
+                        }
                         _ => None,
                     }
                 }
@@ -3048,7 +3051,9 @@ fn rebuild_git_cache_for_workspace(ctx: &HandlerContext, dir: &str, expected_gen
             None => {
                 match GitHistoryCache::build(&repo_path, &branch) {
                     Ok(c) => {
-                        let _ = c.save_to_disk(&cache_path);
+                        if let Err(error) = c.save_to_disk(&cache_path, &repo_path) {
+                            warn!(%error, "Failed to save Git cache for new workspace");
+                        }
                         c
                     }
                     Err(e) => {

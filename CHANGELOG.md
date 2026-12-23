@@ -124,6 +124,12 @@
   when a read splits a UTF-8 character in the discarded message
   ([#479](https://github.com/pustynsky/xray/issues/479)).
 
+- **Clean up Git-history caches and abandoned staging files.** `xray cleanup`
+  now removes owned Git-history caches and their metadata in both cleanup modes.
+  Orphan cleanup also reclaims old staging files for all four index types while
+  preserving current staging files from live or unknown writers
+  ([#524](https://github.com/pustynsky/xray/issues/524)).
+
 - **Keep callers behind a C# overload.** With a `symbolId` and `direction=up`,
   `xray_callers` could stop at an overload of the requested method, or at a method
   of another class with the same name, leave out its callers and still report a

@@ -519,7 +519,7 @@ fn matches_path_prefix(file_path: &str, query_path: &str) -> bool {
 impl GitHistoryCache {
     /// Save cache to disk using bincode + LZ4 compression (via save_compressed).
     /// Uses atomic write: write to temp file, then rename.
-    pub fn save_to_disk(&self, path: &std::path::Path) -> Result<(), String> {
+    pub fn save_to_disk(&self, path: &Path, repo_root: &Path) -> Result<(), String> {
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -557,9 +557,24 @@ impl GitHistoryCache {
         }
 
         // Write sidecar .meta file (best-effort)
-        crate::index::save_index_meta(path, &crate::index::git_cache_meta(self));
+        self.write_owner_metadata(path, repo_root);
 
         Ok(())
+    }
+
+    pub(crate) fn backfill_owner_metadata(&self, path: &Path, repo_root: &Path) {
+        if crate::index::git_cache_root(path).is_none() {
+            self.write_owner_metadata(path, repo_root);
+        }
+    }
+
+    fn write_owner_metadata(&self, path: &Path, repo_root: &Path) {
+        if let Some(root) = crate::index::normalized_git_cache_root(repo_root) {
+            crate::index::save_git_cache_meta(path, &crate::index::git_cache_meta(self, root));
+        } else {
+            eprintln!("[git-cache] Warning: cannot record ownership for {}: invalid root {}",
+                path.display(), repo_root.display());
+        }
     }
 
     /// Load cache from disk using bincode + LZ4 decompression.
