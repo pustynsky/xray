@@ -80,10 +80,36 @@ fn make_xray_fast_ctx() -> (HandlerContext, std::path::PathBuf) {
 
 #[test] fn test_xray_fast_comma_separated_count_only() {
     let (ctx, tmp) = make_xray_fast_ctx();
-    let result = handle_xray_fast(&ctx, &json!({"pattern": ["OrderProcessor","InventoryTracker"], "countOnly": true}));
-    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
-    assert_eq!(output["summary"]["totalMatches"], 2);
-    assert!(output["files"].as_array().unwrap().is_empty());
+    for (args, expected) in [
+        (json!({"pattern": ["OrderProcessor", "InventoryTracker"], "countOnly": true, "maxResults": 1}), 2),
+        (json!({"pattern": ["OrderProcessor, InventoryTracker"], "countOnly": true}), 2),
+        (json!({"pattern": ["OrderProcessor", "OtherFile"], "ext": ["cs"], "countOnly": true}), 1),
+        (json!({"pattern": ["orderprocessor"], "ignoreCase": true, "countOnly": true}), 1),
+        (json!({"pattern": ["orderprocessor"], "countOnly": true}), 0),
+    ] {
+        let result = handle_xray_fast(&ctx, &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["summary"]["totalMatches"], expected, "{args}");
+        assert_eq!(output["files"], json!([]), "{args}");
+        assert_eq!(output["count"], output["summary"]["totalMatches"], "{args}");
+    }
+    cleanup_tmp(&tmp);
+}
+
+#[test] fn test_xray_fast_count_absent_for_list_results() {
+    let (ctx, tmp) = make_xray_fast_ctx();
+    for args in [
+        json!({"pattern": ["OrderProcessor"]}),
+        json!({"pattern": ["OrderProcessor"], "countOnly": false}),
+    ] {
+        let result = handle_xray_fast(&ctx, &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert!(output.get("count").is_none(), "{args}");
+        assert_eq!(output["summary"]["totalMatches"], 1);
+        assert_eq!(output["files"].as_array().unwrap().len(), 1);
+    }
     cleanup_tmp(&tmp);
 }
 
@@ -1675,6 +1701,17 @@ fn test_xray_fast_relative_dir_pattern_search() {
     // Should find UserService.cs but NOT UserModel.cs (different dir)
     assert!(file_paths.iter().any(|p| p.contains("UserService")), "Should find UserService in services dir");
     assert!(!file_paths.iter().any(|p| p.contains("UserModel")), "Should NOT find UserModel from models dir");
+
+    let result = handle_xray_fast(&ctx, &json!({
+        "pattern": ["User"],
+        "dir": "src/services",
+        "countOnly": true
+    }));
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    assert_eq!(output["summary"]["totalMatches"], 1);
+    assert_eq!(output["files"], json!([]));
+    assert_eq!(output["count"], output["summary"]["totalMatches"]);
 
     cleanup_tmp(&tmp_dir);
 }

@@ -1415,6 +1415,11 @@ Search pre-built file name index for instant file lookup (~35ms vs ~3s for live 
 }
 ```
 
+With `countOnly: true`, `files` is `[]` and the top-level `count` equals
+`summary.totalMatches`, including `0` when nothing matches. `count` is absent
+when `countOnly` is `false` or omitted. Clients supporting older servers can
+fall back to `summary.totalMatches`.
+
 ---
 
 ## `xray_info` — Index Information

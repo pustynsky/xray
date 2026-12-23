@@ -49,6 +49,10 @@
   follow-up hints now repeat fewer instructions. Read known symbols directly
   or batch compatible reads; `xray_help` remains optional (#533).
 
+- **Read `xray_fast` counts directly.** With `countOnly: true`, the top-level
+  `count` mirrors `summary.totalMatches`, including zero. `files` stays empty
+  and normal list responses are unchanged (#392).
+
 - **Require every condition in `xray grep --all`.** Multiple tokens matching one
   substring or regex no longer stand in for a missing condition. A single token
   can still match several conditions (#468).
