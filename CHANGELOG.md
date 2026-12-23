@@ -46,6 +46,10 @@
   transcript analyzer, and the manual setup example. The installer's
   `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
 
+- **Preserve exact Unicode spelling in XML suffix lookup.** `xray_definitions`
+  now resolves unique XML basenames and path suffixes from the definition index's
+  file list with exact non-ASCII spelling, while still ignoring ASCII case (#477).
+
 - **Check C# static method owners even for exact argument matches.** `xray_callers`
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).

@@ -1307,6 +1307,11 @@ produce a much larger result.
 
 - Parsing happens at request time — there is no pre-built XML index.
 - The file must live inside the server's workspace (`--dir`); absolute paths outside the sandbox are rejected with an error.
+- If a relative path does not resolve directly, a basename or whole-component
+  suffix can select a unique path from the definition index's file list. Suffix
+  matching ignores ASCII case and requires exact non-ASCII spelling. The default
+  definition index does not list XML files. If the file is not listed or multiple
+  paths match, pass the full workspace-relative path.
 - The AST is walked with a persistent ancestry stack and a hard recursion cap (1024 levels) to protect against pathological inputs.
 - Each element becomes one `XmlElement` definition with `signature = "Ancestor1 > Ancestor2 > ElementName[@attr='value']"` (XPath-style path).
 

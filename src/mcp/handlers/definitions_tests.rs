@@ -6497,6 +6497,60 @@ fn test_xml_partial_path_suffix_resolves_unique() {
 
 #[test]
 #[cfg(feature = "lang-xml")]
+fn test_xml_partial_path_unicode_basename() {
+    assert_xml_unicode_suffix_resolves("Config\u{041a}.xml");
+}
+
+#[test]
+#[cfg(feature = "lang-xml")]
+fn test_xml_partial_path_unicode_nested_suffix() {
+    assert_xml_unicode_suffix_resolves("folders\u{041a}\\config\u{041a}.XML");
+}
+
+#[cfg(feature = "lang-xml")]
+fn assert_xml_unicode_suffix_resolves(input: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let relative = "outer/Folders\u{041a}/Config\u{041a}.xml";
+    let target = tmp.path().join(relative);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "<setting><value>test</value></setting>").unwrap();
+
+    let mut index = make_test_def_index();
+    let file_id = index.files.len() as u32;
+    index.files.push(relative.to_string());
+    index.file_index.insert(file_id, vec![]);
+    let ctx = HandlerContext {
+        workspace: Arc::new(RwLock::new(
+            WorkspaceBinding::pinned(tmp.path().to_string_lossy().to_string()),
+        )),
+        def_index: Some(Arc::new(RwLock::new(index))),
+        ..Default::default()
+    };
+
+    for path in [relative, input] {
+        let result = handle_xray_definitions(&ctx, &json!({
+            "file": [path],
+            "name": ["setting"]
+        }));
+        let text = &result.content[0].text;
+        assert!(!result.is_error, "{path}: {text}");
+        let response: Value = serde_json::from_str(text).unwrap();
+        let definitions = response["definitions"].as_array().unwrap();
+        assert_eq!(definitions.len(), 1, "{path}: {text}");
+        assert_eq!(definitions[0]["name"], "setting");
+        let file = definitions[0]["file"].as_str().unwrap();
+        assert!(std::path::Path::new(file).ends_with(relative), "{file}");
+    }
+
+    let result = handle_xray_definitions(&ctx, &json!({
+        "file": ["Config\u{043a}.xml"],
+        "name": ["setting"]
+    }));
+    assert!(result.is_error, "suffix lookup must not fold non-ASCII case");
+}
+
+#[test]
+#[cfg(feature = "lang-xml")]
 fn test_xml_partial_path_ambiguous_returns_error_with_candidates() {
     // Two indexed files share the same basename. Suffix lookup must NOT
     // silently pick one — it must error and list candidates so the caller
