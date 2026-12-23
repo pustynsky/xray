@@ -254,3 +254,95 @@ fn cli_built_caches_reconcile_in_watched_serve_and_survive_restart() {
     restarted.wait_ready();
     assert_public(&mut restarted);
 }
+
+#[test]
+fn watched_directory_changes_update_all_search_paths_and_survive_restart() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let relative = "nested/idx551_sample.rs";
+    let old = root.join("old");
+    let new = root.join("new");
+    let ignored = root.join("ignored");
+    fs::create_dir_all(old.join("nested")).unwrap();
+    fs::write(root.join(".ignore"), "ignored/\nidx551_excluded.rs\n").unwrap();
+    fs::write(old.join(relative), "pub fn idx551caller() { crate::cache467alpha(); }\n").unwrap();
+    fs::write(old.join("nested/idx551_excluded.rs"), "pub fn idx551caller() {}\n").unwrap();
+
+    let public_paths = |server: &mut Server| {
+        let fast = server.call("xray_fast", json!({
+            "pattern": ["idx551_sample.rs", "idx551_excluded.rs"], "filesOnly": true,
+        }));
+        let grep = server.call("xray_grep", json!({
+            "terms": ["idx551caller"], "substring": false, "filesOnly": true,
+        }));
+        let defs = server.call("xray_definitions", json!({
+            "name": ["idx551caller"], "exactNameOnly": true,
+        }));
+        let paths = |value: &Value, array: &str, field: &str| {
+            value[array].as_array().unwrap_or_else(|| panic!("missing {array}: {value}"))
+                .iter()
+                .map(|entry| entry[field].as_str().unwrap().replace('\\', "/")).collect::<Vec<_>>()
+        };
+        // Caller nodes expose basenames; scope the graph by directory to distinguish the moves.
+        let suffixes = ["old/nested/idx551_sample.rs", "new/nested/idx551_sample.rs",
+            "ignored/nested/idx551_sample.rs"];
+        let mut caller_paths = Vec::new();
+        for suffix in suffixes {
+            let excluded: Vec<_> = suffixes.into_iter().filter(|other| *other != suffix).collect();
+            let calls = server.call("xray_callers", json!({
+                "method": ["cache467alpha"], "depth": 1, "excludeFile": excluded,
+            }));
+            for entry in calls["callTree"].as_array().unwrap_or_else(|| panic!("missing callTree: {calls}")) {
+                if entry["method"] == "idx551caller" {
+                    assert_eq!(entry["file"], "idx551_sample.rs", "{calls}");
+                    caller_paths.push(suffix.to_owned());
+                }
+            }
+        }
+        [paths(&fast, "files", "path"), paths(&grep, "files", "path"),
+            paths(&defs, "definitions", "file"), caller_paths]
+    };
+    let wait_paths = |server: &mut Server, expected: Option<&str>| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let paths = public_paths(server);
+            if paths.iter().all(|paths| match expected {
+                Some(suffix) => paths.len() == 1 && paths[0].ends_with(suffix),
+                None => paths.is_empty(),
+            }) {
+                return;
+            }
+            assert!(Instant::now() < deadline,
+                "expected {expected:?}; fast, grep, definitions, callers: {paths:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let mut server = Server::start(root, true);
+    server.wait_ready();
+    wait_paths(&mut server, Some("old/nested/idx551_sample.rs"));
+    let info = server.call("xray_info", json!({}));
+    assert_eq!(info["watcher"]["periodicRescanEnabled"], false, "{info}");
+    fs::rename(&old, &new).unwrap();
+    wait_paths(&mut server, Some("new/nested/idx551_sample.rs"));
+    fs::rename(&new, &ignored).unwrap();
+    wait_paths(&mut server, None);
+    fs::rename(&ignored, &new).unwrap();
+    wait_paths(&mut server, Some("new/nested/idx551_sample.rs"));
+    let outside = tempfile::Builder::new().prefix("idx551-outside-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let outside_path = outside.path().join("moved");
+    fs::rename(&new, &outside_path).unwrap();
+    wait_paths(&mut server, None);
+    fs::rename(&outside_path, &new).unwrap();
+    wait_paths(&mut server, Some("new/nested/idx551_sample.rs"));
+    fs::remove_dir_all(&new).unwrap();
+    wait_paths(&mut server, None);
+    drop(server);
+
+    let mut restarted = Server::start(root, true);
+    restarted.wait_ready();
+    wait_paths(&mut restarted, None);
+    let end = restarted.call("xray_definitions", json!({"name": ["cache467alpha"], "exactNameOnly": true}));
+    assert_eq!(end["definitions"].as_array().unwrap().len(), 1, "{end}");
+}

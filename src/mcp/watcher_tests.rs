@@ -74,8 +74,8 @@ mod convergence {
         }
 
         fn flush(&self, batch: &mut WatcherBatch) -> bool {
-            process_watcher_batch_with_scope(
-                &self.ctx.index, &self.ctx.def_index, &mut batch.dirty, &mut batch.removed,
+            flush_watcher_batch(
+                &self.ctx.index, &self.ctx.def_index, batch,
                 &self.dir, &self.extensions, &self.extensions, false, &self.ctx.trigram_build_gate,
                 &self.scope,
             ).healthy
@@ -117,6 +117,249 @@ mod convergence {
                 }
             }
         }
+    }
+
+    #[test]
+    fn idx551_directory_only_events_update_descendants_without_certifying_a_scan() {
+        let f = Fixture::new();
+        let root = Path::new(&f.dir);
+        let old = root.join("old");
+        let new = root.join("new.rs");
+        let relative = "nested/idx551.rs";
+        let mut batch = WatcherBatch::default();
+        std::fs::create_dir_all(old.join("nested")).unwrap();
+        std::fs::write(old.join(relative), "fn idx551_only_directory() {}\n").unwrap();
+        let now = Instant::now();
+        let create = Event::new(EventKind::Create(CreateKind::File)).add_path(old.join(relative));
+        assert_eq!(f.receive(&mut batch, create, now), None);
+        assert!(f.flush(&mut batch));
+        let definitions = f.ctx.def_index.as_ref().unwrap();
+        let content_watermark = 100;
+        let definition_watermark = 101;
+        f.ctx.index.write().unwrap().created_at = content_watermark;
+        definitions.write().unwrap().created_at = definition_watermark;
+        let mut previous_generations = (f.ctx.index.read().unwrap().publication_generation,
+            definitions.read().unwrap().definition_generation);
+
+        let assert_path = |parent: Option<&Path>| {
+            let query = |tool, args| {
+                let result = dispatch_tool(&f.ctx, tool, &args);
+                assert!(!result.is_error, "{}", result.content[0].text);
+                serde_json::from_str::<Value>(&result.content[0].text).unwrap()
+            };
+            let grep = query("xray_grep", json!({
+                "terms": ["idx551_only_directory"], "substring": false, "filesOnly": true,
+            }));
+            let defs = query("xray_definitions", json!({
+                "name": ["idx551_only_directory"], "exactNameOnly": true,
+            }));
+            for (result, entries_key, path_key) in [(&grep, "files", "path"), (&defs, "definitions", "file")] {
+                let entries = result[entries_key].as_array().unwrap();
+                assert_eq!(entries.len(), usize::from(parent.is_some()), "{result}");
+                if let Some(parent) = parent {
+                    let path = Path::new(entries[0][path_key].as_str().unwrap());
+                    assert_eq!(crate::path_identity_key(path), crate::path_identity_key(&parent.join(relative)));
+                }
+            }
+            f.assert_symbol("marker_a", true);
+        };
+        assert_path(Some(&old));
+
+        std::fs::rename(&old, &new).unwrap();
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)))
+            .add_path(old).add_path(new.clone());
+        assert_eq!(f.receive(&mut batch, rename, now), None);
+        assert!(batch.dirty.is_empty(), "a directory suffix is not a file event");
+        assert!(f.flush(&mut batch));
+        assert_path(Some(&new));
+
+        let mut assert_publication = || {
+            let content = f.ctx.index.read().unwrap();
+            let definitions = definitions.read().unwrap();
+            assert_eq!(content.created_at, content_watermark);
+            assert_eq!(definitions.created_at, definition_watermark);
+            assert!(content.publication_generation > previous_generations.0);
+            assert!(definitions.definition_generation > previous_generations.1);
+            previous_generations = (content.publication_generation, definitions.definition_generation);
+        };
+        assert_publication();
+        std::fs::remove_dir_all(&new).unwrap();
+        let remove = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(new);
+        assert_eq!(f.receive(&mut batch, remove, now), None);
+        assert!(f.flush(&mut batch));
+        assert_path(None);
+        assert_publication();
+    }
+
+    #[test]
+    fn idx551_directory_retry_preserves_newer_edit_and_other_file_updates() {
+        let f = Fixture::new();
+        let old = Path::new(&f.dir).join("old");
+        let new = Path::new(&f.dir).join("new");
+        let original = old.join("probe.rs");
+        let moved = new.join("probe.rs");
+        let mut batch = WatcherBatch::default();
+        let now = Instant::now();
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(&original, "fn idx551_old() {}\n").unwrap();
+        let create = Event::new(EventKind::Create(CreateKind::File)).add_path(original.clone());
+        assert_eq!(f.receive(&mut batch, create, now), None);
+        assert!(f.flush(&mut batch));
+
+        std::fs::write(&original, "fn idx551_prepared() {}\n").unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)))
+            .add_path(old).add_path(new);
+        assert_eq!(f.receive(&mut batch, rename, now), None);
+
+        let control = f.path();
+        let empty = Path::new(&f.dir).join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(&control, "fn idx551_control() {}\n").unwrap();
+        let write = Event::new(EventKind::Create(CreateKind::Any)).add_path(empty).add_path(control);
+        assert_eq!(f.receive(&mut batch, write, now), None);
+
+        let index = Arc::clone(&f.ctx.index);
+        let def_index = f.ctx.def_index.clone();
+        let extensions = f.extensions.clone();
+        let path = moved.clone();
+        install_definition_update_before_write_hook(Arc::new(
+            DefinitionUpdateBeforeWriteHook::with_action(&moved, vec![1], Arc::new(move |_| {
+                remove_definition_update_before_write_hook(&path);
+                std::fs::write(&path, "fn idx551_edit_wins() {}\n").unwrap();
+                let result = reindex_paths_sync(&index, &def_index, std::slice::from_ref(&path), &[], &extensions);
+                assert_eq!(result.content_updated, 1);
+            })),
+        ));
+        let assert_content = |old_present| {
+            let content = f.ctx.index.read().unwrap();
+            assert!(content.index.contains_key("idx551_edit_wins"));
+            assert!(content.index.contains_key("idx551_control"));
+            assert!(!content.index.contains_key("idx551_prepared"));
+            assert_eq!(content.index.contains_key("idx551_old"), old_present);
+        };
+        assert!(f.flush(&mut batch));
+        assert_content(true);
+        assert!(!batch.is_empty(), "the interrupted directory delta must be retried");
+        assert!(f.flush(&mut batch));
+        assert_content(false);
+        assert!(batch.is_empty());
+        let index = f.ctx.def_index.as_ref().unwrap().read().unwrap();
+        assert!(index.name_index.contains_key("idx551_edit_wins"));
+        assert!(!index.name_index.contains_key("idx551_old"));
+        assert!(!index.name_index.contains_key("idx551_prepared"));
+    }
+
+    #[test]
+    fn idx551_malformed_root_ignore_preserves_valid_rules_and_rename() {
+        let f = Fixture::new();
+        let root = Path::new(&f.dir);
+        let old = root.join("old");
+        let new = root.join("new");
+        let mut batch = WatcherBatch::default();
+        let now = Instant::now();
+        std::fs::create_dir(&old).unwrap();
+        let file = old.join("descendant.rs");
+        std::fs::write(&file, "fn idx551_walk_marker() {}\n").unwrap();
+        std::fs::write(old.join("excluded.rs"), "fn idx551_excluded() {}\n").unwrap();
+        let create = Event::new(EventKind::Create(CreateKind::File)).add_path(file);
+        assert_eq!(f.receive(&mut batch, create, now), None);
+        assert!(f.flush(&mut batch));
+
+        let assert_indexed = |path: PathBuf, expected| {
+            let key = crate::path_identity_key(&path);
+            let content = f.ctx.index.read().unwrap();
+            let definitions = f.ctx.def_index.as_ref().unwrap().read().unwrap();
+            assert_eq!(content.path_to_id.as_ref().unwrap().contains_key(&key), expected, "{key:?}");
+            assert_eq!(definitions.path_to_id.contains_key(&key), expected, "{key:?}");
+        };
+        assert_indexed(old.join("descendant.rs"), true);
+
+        std::fs::write(root.join(".ignore"), "excluded.rs\n[z-a]\n").unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)))
+            .add_path(old.clone()).add_path(new.clone());
+        assert_eq!(f.receive(&mut batch, rename, now), None);
+        assert!(f.flush(&mut batch));
+
+        assert_indexed(old.join("descendant.rs"), false);
+        assert_indexed(new.join("descendant.rs"), true);
+        assert_indexed(new.join("excluded.rs"), false);
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn idx551_persistent_walk_gap_does_not_republish_healthy_paths() {
+        let f = Fixture::new();
+        let root = Path::new(&f.dir);
+        let old = root.join("old");
+        let new = root.join("new");
+        let work = root.join("work");
+        let blocked = work.join("blocked");
+        let stale = blocked.join("stale.rs");
+        let mut batch = WatcherBatch::default();
+        let now = Instant::now();
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        for file in [old.join("moved.rs"), work.join("healthy.rs"), stale.clone()] {
+            std::fs::write(&file, "fn idx551_walk_marker() {}\n").unwrap();
+            let create = Event::new(EventKind::Create(CreateKind::File)).add_path(file);
+            assert_eq!(f.receive(&mut batch, create, now), None);
+        }
+        assert!(f.flush(&mut batch));
+        std::fs::remove_dir_all(&blocked).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&work, &blocked).unwrap();
+        #[cfg(windows)]
+        if !crate::test_symlinks::created(
+            std::os::windows::fs::symlink_dir(&work, &blocked),
+            &work, &blocked, crate::test_symlinks::required(),
+        ) {
+            return;
+        }
+
+        std::fs::rename(&old, &new).unwrap();
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)))
+            .add_path(old.clone()).add_path(new.clone());
+        assert_eq!(f.receive(&mut batch, rename, now), None);
+        let directory = Event::new(EventKind::Create(CreateKind::Folder)).add_path(work.clone());
+        assert_eq!(f.receive(&mut batch, directory, now), None);
+        assert!(f.flush(&mut batch));
+
+        let assert_indexed = |path: &Path, expected| {
+            let key = crate::path_identity_key(path);
+            let content = f.ctx.index.read().unwrap();
+            let definitions = f.ctx.def_index.as_ref().unwrap().read().unwrap();
+            assert_eq!(content.path_to_id.as_ref().unwrap().contains_key(&key), expected, "{key:?}");
+            assert_eq!(definitions.path_to_id.contains_key(&key), expected, "{key:?}");
+        };
+        let generations = || (f.ctx.index.read().unwrap().publication_generation,
+            f.ctx.def_index.as_ref().unwrap().read().unwrap().definition_generation);
+        assert_indexed(&old.join("moved.rs"), false);
+        assert_indexed(&new.join("moved.rs"), true);
+        assert_indexed(&stale, true);
+        let first = generations();
+        let retry = batch.directory_retry.as_mut().expect("retain unreadable subtree");
+        assert_eq!(retry.paths.len(), 1);
+        assert!(retry.paths.contains_key(&crate::path_identity_key(&blocked)));
+        let first_delay = retry.delay;
+        retry.due = now;
+        assert!(f.flush(&mut batch));
+        assert_eq!(generations(), first, "a persistent gap must not republish healthy files");
+
+        #[cfg(unix)]
+        std::fs::remove_file(&blocked).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&blocked).unwrap();
+        let retry = batch.directory_retry.as_mut().expect("retain still unreadable subtree");
+        assert!(retry.delay > first_delay);
+        retry.due = now;
+        assert!(f.flush(&mut batch));
+        assert_indexed(&stale, false);
+        assert_indexed(&work.join("healthy.rs"), true);
+        assert_indexed(&new.join("moved.rs"), true);
+        assert!(batch.is_empty());
     }
 
     #[test]

@@ -144,6 +144,10 @@ impl DefinitionWalkGaps {
         self.0.iter().any(|prefix| key.starts_with(prefix))
     }
 
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.0.iter().map(PathBuf::as_path)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

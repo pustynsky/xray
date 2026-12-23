@@ -462,6 +462,10 @@ xray serve --dir C:\Projects --ext rs --watch --definitions
 | `--debug-log`          | Write MCP request/response traces and memory diagnostics to `.debug.log` in index dir|
 | `--respect-git-exclude` | Respect `.git/info/exclude` during auto-rebuild (default: false; xray ignores it so locally-excluded files are still indexed) |
 
+Directory rename, move, and removal notifications update affected files after the
+watcher debounce, with the same indexing exclusions as individual file changes.
+This does not require the periodic rescan.
+
 **Periodic rescan fail-safe** (`--no-periodic-rescan`, `--rescan-interval-sec`):
 
 The `notify` crate (and `ReadDirectoryChangesW` on Windows) is best-effort and may drop file events under floods (e.g., immediately after `git checkout && git pull`). When `--watch` is enabled, a background thread runs every `--rescan-interval-sec` seconds (default 5 min) and walks the workspace to detect drift between the on-disk state and the in-memory `ContentIndex` / `FileIndex`. Any drift triggers reconciliation via the same code paths as the live event loop, and `WatcherStats::periodicRescanDriftEvents` (visible in `xray_info`) is incremented — non-zero values in production indicate the watcher is missing events. Pass `--no-periodic-rescan` to disable. Values for `--rescan-interval-sec` below 10 seconds are silently raised to 10 to prevent self-DoS on large workspaces.
