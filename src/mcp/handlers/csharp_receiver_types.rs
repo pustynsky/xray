@@ -220,6 +220,11 @@ impl<'a> CSharpReceiverTypes<'a> {
         }
     }
 
+    /// Short names of all base types and interfaces.
+    pub(super) fn base_names(&self) -> impl Iterator<Item = &str> {
+        self.bases.keys().map(String::as_str)
+    }
+
     /// Declarations of the receiver type and its base types.
     pub(super) fn declarations(&self) -> impl Iterator<Item = &DefinitionEntry> {
         std::iter::once(short_name(&self.owner))

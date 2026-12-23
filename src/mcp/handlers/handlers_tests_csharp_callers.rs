@@ -1293,9 +1293,17 @@ fn d20_callers_context_files(
     root: &std::path::Path,
     files: &[(&str, &str)],
 ) -> HandlerContext {
+    d20_callers_context_extensions(root, files, "cs")
+}
+
+fn d20_callers_context_extensions(
+    root: &std::path::Path,
+    files: &[(&str, &str)],
+    extensions: &str,
+) -> HandlerContext {
     let mut definition_index = DefinitionIndex {
         root: root.to_string_lossy().to_string(),
-        extensions: vec!["cs".to_string()],
+        extensions: extensions.split(',').map(str::to_string).collect(),
         ..Default::default()
     };
     for (file_name, source) in files {
@@ -1306,7 +1314,7 @@ fn d20_callers_context_files(
     }
     let content_index = crate::build_content_index(&crate::ContentIndexArgs {
         dir: root.to_string_lossy().to_string(),
-        ext: "cs".to_string(),
+        ext: extensions.to_string(),
         threads: 1,
         ..Default::default()
     })
@@ -1318,7 +1326,7 @@ fn d20_callers_context_files(
         workspace: Arc::new(RwLock::new(WorkspaceBinding::pinned(
             root.to_string_lossy().to_string(),
         ))),
-        server_ext: "cs".to_string(),
+        server_ext: extensions.to_string(),
         ..Default::default()
     }
 }
@@ -1792,6 +1800,240 @@ fn test_csharp_callers_with_the_same_name_and_line_stay_separate() {
     let limited = query(json!({ "method": ["Do"], "class": "Target", "depth": 1, "maxCallersPerLevel": 1 }));
     assert_eq!(limited["callTree"].as_array().unwrap().len(), 1, "{limited}");
     assert_eq!(limited["resultStatus"]["complete"], false, "{limited}");
+}
+
+/// Callers of the exact method `signature`, as an indented list of `file:line` entries.
+fn csharp_exact_caller_tree(files: &[(&str, &str)], signature: &str) -> Vec<String> {
+    fn collect(nodes: &Value, level: usize, lines: &mut Vec<String>) {
+        for node in nodes.as_array().into_iter().flatten() {
+            lines.push(format!("{}{}:{}", "  ".repeat(level), node["file"].as_str().unwrap(), node["line"]));
+            collect(&node["callers"], level + 1, lines);
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, files);
+    let symbol_id = d20_symbol_id(&context, "Run", signature);
+    let result = dispatch_tool(
+        &context,
+        "xray_callers",
+        &json!({ "targets": [{ "symbolId": symbol_id }], "depth": 5 }),
+    );
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    let mut lines = Vec::new();
+    collect(&output["callTree"], 0, &mut lines);
+    lines
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_callers_of_a_same_named_caller() {
+    let target = "namespace A;\nclass Worker {\n  public void Run(int target) {}\n}\n";
+    let main = ("Main.cs", "class Main {\n  void Go() { new B.Worker().Run(); }\n}\n");
+    for blank_lines in [0, 1] {
+        let twin = format!(
+            "{}namespace B;\nclass Worker {{\n  public void Run() {{\n    new A.Worker().Run(1);\n  }}\n}}\n",
+            "\n".repeat(blank_lines),
+        );
+        // The order of files in the index must not change the answer.
+        for files in [
+            [("A.cs", target), ("B.cs", twin.as_str()), main],
+            [("B.cs", twin.as_str()), ("A.cs", target), main],
+        ] {
+            assert_eq!(
+                csharp_exact_caller_tree(&files, "int target"),
+                [format!("B.cs:{}", 3 + blank_lines), "  Main.cs:2".to_string()],
+                "{files:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_callers_of_a_calling_overload() {
+    // `Direct` calls the target itself, so it must not appear under the overload.
+    let main = ("Main.cs", "class Main {\n  void Go() { new Worker().Run(); }\n  void Direct() { new Worker().Run(1); }\n}\n");
+    for (overloads, caller_line) in [
+        ("  public void Run(int target) {}\n  public void Run() {\n    Run(1);\n  }\n", 3),
+        ("  public void Run() {\n    Run(1);\n  }\n  public void Run(int target) {}\n", 2),
+    ] {
+        let worker = format!("class Worker {{\n{overloads}}}\n");
+        for files in [[("Worker.cs", worker.as_str()), main], [main, ("Worker.cs", worker.as_str())]] {
+            let mut tree = csharp_exact_caller_tree(&files, "int target");
+            let direct = tree.iter().position(|line| line == "Main.cs:3").unwrap_or_else(|| panic!("{tree:?}"));
+            tree.remove(direct);
+            assert_eq!(tree, [format!("Worker.cs:{caller_line}"), "  Main.cs:2".to_string()]);
+        }
+    }
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_nested_calls_it_cannot_resolve() {
+    // The resolver counts comments as arguments, so `Go` fits no overload.
+    let worker = ("Worker.cs", "class Worker {\n  public static void Run(bool a, int b, int target) {}\n  public static void Run(bool a, int b) {\n    Run(a, b, 1);\n  }\n}\n");
+    let main = ("Main.cs", "class Main {\n  void Go() {\n    Worker.Run(\n      true, // first\n      2 // second\n    );\n  }\n}\n");
+    assert_eq!(csharp_exact_caller_tree(&[worker, main], "int target"), ["Worker.cs:3", "  Main.cs:2"]);
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_overloads_behind_an_interface_apart() {
+    let main = ("Main.cs", "class Main {\n  void Go() { new Worker().Run(); }\n  void Direct() { new Worker().Run(1); }\n  void DirectInterface(IWorker w) { w.Run(1); }\n  void UseOther(Other o) { o.Run(1); }\n}\n");
+    let go_interface = ("Interface.cs", "class ByInterface {\n  void Go(IWorker w) { w.Run(); }\n}\n");
+    let full = ("  void Run();\n", "  public void Run() {}\n", vec!["  Interface.cs:2", "  Main.cs:2"]);
+    let partial = ("", "", vec!["  Main.cs:2"]);
+    for (interface_run, other_run, expected) in [full, partial] {
+        for (overloads, caller_line) in [
+            ("  public void Run() {\n    Run(1);\n  }\n  public void Run(int target) {}\n", 2),
+            ("  public void Run(int target) {}\n  public void Run() {\n    Run(1);\n  }\n", 3),
+        ] {
+            let interface = format!("interface IWorker {{\n{interface_run}  void Run(int target);\n}}\n");
+            let worker = format!("class Worker : IWorker {{\n{overloads}}}\n");
+            let other = format!("class Other : IWorker {{\n{other_run}  public void Run(int number) {{}}\n}}\n");
+            let mut files = vec![
+                ("IWorker.cs", interface.as_str()), ("Worker.cs", worker.as_str()), ("Other.cs", other.as_str()), main,
+            ];
+            if !interface_run.is_empty() { files.push(go_interface); }
+            let tree = csharp_exact_caller_tree(&files, "public void Run(int target");
+            let overload = tree.iter().position(|line| *line == format!("Worker.cs:{caller_line}")).unwrap();
+            let mut nested: Vec<_> = tree[overload + 1..].iter().take_while(|line| line.starts_with(' ')).collect();
+            nested.sort();
+            assert_eq!(nested, expected, "{tree:?}");
+        }
+    }
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_base_calls_to_a_partial_class() {
+    let tree = csharp_exact_caller_tree(&[
+        ("Base.cs", "partial class BaseWorker {\n  public virtual void Run() {}\n  public virtual void Run(int number) {}\n}\n"),
+        ("Worker.cs", "partial class Worker : BaseWorker {\n  public override void Run(int target) {}\n}\n"),
+        ("Worker.Run.cs", "partial class Worker {\n  public override void Run() {\n    Run(1);\n  }\n}\n"),
+        ("Main.cs", "class Main {\n  void Go(BaseWorker b) { b.Run(); }\n}\n"),
+    ], "override void Run(int target");
+    assert_eq!(tree, ["Worker.Run.cs:2", "  Main.cs:2"]);
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_calls_to_an_overridden_method() {
+    let base = "class Grand : IWorker {\n  public virtual void Run() {}\n  public virtual void Run(int number) {}\n}\nclass Mid : Grand {}\n";
+    let interface = "interface IBase {\n  void Run();\n  void Run(int number);\n}\ninterface IWorker : IBase {}\n";
+    let main = "class Main {\n  void Go(Grand g) { g.Run(); }\n  void GoInterface(IBase b) { b.Run(); }\n  void Other(Grand g) { g.Run(1); }\n}\nclass Sibling : Grand {\n  void Go() { base.Run(); }\n}\n";
+    for (modifier, expected) in [
+        ("override", vec!["Worker.cs:2", "  Main.cs:2", "  Main.cs:3"]),
+        ("new", vec!["Worker.cs:2", "  Main.cs:3"]),
+    ] {
+        let worker = format!("class Worker : Mid, IWorker {{\n  public {modifier} void Run() {{\n    Run(1);\n  }}\n  public {modifier} void Run(int target) {{}}\n}}\n");
+        let mut tree = csharp_exact_caller_tree(
+            &[("IWorker.cs", interface), ("Base.cs", base), ("Worker.cs", worker.as_str()), ("Main.cs", main)],
+            &format!("{modifier} void Run(int target"),
+        );
+        let start = tree.iter().position(|line| line == "Worker.cs:2").unwrap();
+        let mut tree = tree.split_off(start);
+        let end = tree[1..].iter().position(|line| !line.starts_with(' ')).map_or(tree.len(), |end| end + 1);
+        tree.truncate(end);
+        tree[1..].sort();
+        assert_eq!(tree, expected);
+    }
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_base_calls_with_unknown_arguments() {
+    let tree = csharp_exact_caller_tree(&[
+        ("IJob.cs", "interface IJob {\n  void Run(string text);\n  void Run(int number);\n}\n"),
+        ("Grand.cs", "abstract class Grand : IJob {\n  public abstract void Run(string text);\n  public abstract void Run(int number);\n  void Unknown() { Run(External.Name()); }\n  void Number() { Run(1); }\n}\n"),
+        ("Mid.cs", "abstract class Mid : Grand {\n  void Inherited() { Run(\"a\"); }\n}\n"),
+        ("Worker.cs", "class Worker : Mid, IJob {\n  public override void Run(string text) {\n    Run(1);\n  }\n  public override void Run(int target) {}\n}\n"),
+        ("Main.cs", "class Main {\n  void Go(Grand g) { g.Run(External.Name()); }\n  void Number(Grand g) { g.Run(1); }\n  void Unrelated(Other o) { o.Run(External.Name()); }\n}\nclass Other {\n  public void Run(string text) {}\n}\n"),
+    ], "override void Run(int target");
+    let start = tree.iter().position(|line| line == "Worker.cs:2").unwrap();
+    let mut nested: Vec<_> = tree[start + 1..].iter().take_while(|line| line.starts_with(' ')).collect();
+    nested.sort();
+    assert_eq!(nested, ["  Grand.cs:4", "  Main.cs:2", "  Mid.cs:2"], "{tree:?}");
+}
+
+#[test]
+fn test_csharp_exact_root_skips_base_calls_to_methods_it_does_not_override() {
+    let tree = csharp_exact_caller_tree(&[
+        ("Base.cs", "abstract class Visitor {\n  protected virtual void Run(Limit a, Shape b) {}\n  protected virtual void Run(Shape b) {}\n  protected virtual void Run(Axis a, Shape b) {}\n  void Limits() { Run(External.Limit(), External.Shape()); }\n  void One() { Run(External.Shape()); }\n  void Axes(Axis a, Shape b) { Run(a, b); }\n}\nclass Limit {}\nclass Shape {}\nclass Axis {}\n"),
+        ("Worker.cs", "class Worker : Visitor {\n  protected override void Run(Limit a, Shape b) {\n    Run(1);\n  }\n  void Run(int target) {}\n}\n"),
+    ], "void Run(int target");
+    assert_eq!(tree, ["Worker.cs:2", "  Base.cs:5"]);
+}
+
+#[test]
+fn test_csharp_exact_root_keeps_calls_on_a_resolved_member_chain() {
+    let tree = csharp_exact_caller_tree(&[
+        ("Worker.cs", "class Worker {\n  public void Run(string text) {\n    Run(1);\n  }\n  public void Run(int target) {}\n}\n"),
+        ("Holder.cs", "class Holder {\n  public static Worker Instance { get; }\n}\n"),
+        ("Main.cs", "class Main {\n  // Worker\n  void Go() { Holder.Instance.Run(\"a\"); }\n  void Number() { Holder.Instance.Run(1); }\n}\n"),
+    ], "void Run(int target");
+    assert_eq!(tree, ["Worker.cs:2", "  Main.cs:3", "Main.cs:4"]);
+}
+
+#[test]
+fn test_csharp_exact_root_does_not_count_comments_as_arguments() {
+    let tree = csharp_exact_caller_tree(&[
+        ("Worker.cs", "class Worker {\n  public void Run(string text) {\n    Run(1);\n  }\n  public void Run(int target) {}\n}\n"),
+        ("Other.cs", "class Other {\n  public void Run(string text, int number) {}\n}\n"),
+        ("Main.cs", "class Main {\n  void Go(Worker w) {\n    w.Run(\n      \"a\" // why\n    );\n  }\n}\n"),
+    ], "void Run(int target");
+    assert_eq!(tree, ["Worker.cs:2", "  Main.cs:2"]);
+
+    let tree = csharp_exact_caller_tree(&[
+        ("Worker.cs", "class Worker {\n  public void Run(int target) {}\n  public void Run(int first, int second) {}\n}\n"),
+        ("Main.cs", "class Main {\n  void Go(Worker w) {\n    w.Run(/* before */ 1 /* after */);\n  }\n}\n"),
+    ], "void Run(int target");
+    assert_eq!(tree, ["Main.cs:2"]);
+}
+
+#[test]
+fn test_csharp_exact_root_skips_interface_calls_to_a_hidden_method() {
+    let tree = csharp_exact_caller_tree(&[
+        ("IJob.cs", "interface IJob {\n  void Run(string text);\n}\n"),
+        ("Base.cs", "class Grand : IJob {\n  public void Run(string text) {}\n}\nclass Mid : Grand {}\n"),
+        ("Worker.cs", "class Worker : Mid {\n  public new void Run(string text) {\n    Run(1);\n  }\n  public void Run(int target) {}\n}\n"),
+        ("Main.cs", "class Main {\n  void Go(Worker w) { w.Run(\"a\"); }\n  void Hidden(IJob j) { j.Run(\"a\"); }\n}\n"),
+    ], "void Run(int target");
+    assert_eq!(tree, ["Worker.cs:2", "  Main.cs:2"]);
+}
+
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn test_typescript_root_does_not_list_csharp_callers_below_the_first_level() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_extensions(&root, &[
+        ("api.ts", "export class Api {\n  fetchUser() {}\n}\n"),
+        ("user.ts", "import { Api } from './api';\nexport class UserService {\n  constructor(private api: Api) {}\n  getUser() { return this.api.fetchUser(); }\n}\n"),
+        ("User.cs", "class UserService {\n  public void GetUser() {}\n}\nclass Controller {\n  UserService service;\n  void Show() { service.GetUser(); }\n}\n"),
+    ], "cs,ts");
+    let result = dispatch_tool(
+        &context,
+        "xray_callers",
+        &json!({ "method": ["fetchUser"], "class": "Api", "depth": 3 }),
+    );
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    let caller = &output["callTree"][0];
+    assert_eq!(caller["method"], "getUser", "{output}");
+    assert!(caller["callers"].as_array().is_none_or(Vec::is_empty), "{output}");
+}
+
+#[test]
+fn test_csharp_exact_root_stops_on_recursion() {
+    let recursive = "class Worker {\n  public void Run(int target) {\n    Run(1);\n  }\n}\n";
+    assert_eq!(csharp_exact_caller_tree(&[("Worker.cs", recursive)], "int target"), ["Worker.cs:2"]);
+
+    let mutual = "class Worker {\n  public void Run(int target) { Back(); }\n  void Back() { Run(1); }\n}\n";
+    assert_eq!(
+        csharp_exact_caller_tree(&[("Worker.cs", mutual)], "int target"),
+        ["Worker.cs:3", "  Worker.cs:2"],
+    );
+
+    let overloads = "class Worker {\n  public void Run(int target) {\n    Run();\n  }\n  public void Run() {\n    Run(1);\n  }\n}\n";
+    assert_eq!(
+        csharp_exact_caller_tree(&[("Worker.cs", overloads)], "int target"),
+        ["Worker.cs:5", "  Worker.cs:2"],
+    );
 }
 
 #[test]
