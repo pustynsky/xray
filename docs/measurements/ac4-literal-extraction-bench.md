@@ -162,3 +162,23 @@ Future work (separate stories) should focus on extractor heuristics and
 on-the-fly UX hints (e.g., "split this OR" advisory) rather than on
 the prefilter machinery itself, which is operating as designed.
 
+## Required words from the whole pattern (December 2026)
+
+Warm medians on a large C# repository, searching one directory with `ext=cs`
+(24,383 files in scope). Totals matched a scan without the prefilter for
+every pattern.
+
+One release-mode test binary, called in-process, prefilter on and off:
+
+| Pattern | On (ms) | Off (ms) | Files read (on) |
+|---|---|---|---|
+| `(?i)//\s*(TODO\|HACK\|FIXME)\b` | 398 | 1861 | 1,367 |
+| `App\s*=\s*[0-9]+` | 769 | 1750 | 7,779 |
+| `^\s*public\s+class\b` | 1509 | 2002 | 20,433 |
+| `//\s*(get\|set\|new)\b` | 1663 | 1668 | 21,807 |
+| `\w+_\d+` (no required word) | 1834 | 1812 | 24,383 |
+
+The normal release build over MCP took 101 ms for the first pattern and
+605 ms for the last one, which reads every file. Compare rows within one
+setup only. Patterns that need more than 256 different words are not
+narrowed: 3,000 alternatives took 612 ms.
