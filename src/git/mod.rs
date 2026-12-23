@@ -57,7 +57,7 @@ pub struct AuthorStats {
 pub struct DateFilter {
     /// Start date string (YYYY-MM-DD), inclusive
     pub from_date: Option<String>,
-    /// End date string (YYYY-MM-DD), inclusive (converted to next day for git --before)
+    /// End date string (YYYY-MM-DD), inclusive
     pub to_date: Option<String>,
 }
 
@@ -145,34 +145,6 @@ pub(crate) fn date_str_to_timestamp_end(date: &str) -> Result<i64, String> {
     date_str_to_timestamp_start(date).map(|ts| ts + 86399)
 }
 
-/// Increment a YYYY-MM-DD date by one day for --before filter.
-/// Simple implementation that handles month/year boundaries.
-fn next_day(date: &str) -> String {
-    let parts: Vec<u32> = date.split('-').filter_map(|p| p.parse().ok()).collect();
-    if parts.len() != 3 {
-        // This branch should be unreachable — validate_date() is always called before next_day().
-        // If reached, return original date; git will either handle it or return a clear error.
-        eprintln!("[WARN] next_day called with unparseable date: {}", date);
-        return date.to_string();
-    }
-    let (year, month, day) = (parts[0], parts[1], parts[2]);
-
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
-        _ => 31,
-    };
-
-    if day < days_in_month {
-        format!("{:04}-{:02}-{:02}", year, month, day + 1)
-    } else if month < 12 {
-        format!("{:04}-{:02}-01", year, month + 1)
-    } else {
-        format!("{:04}-01-01", year + 1)
-    }
-}
-
 /// Build a DateFilter from optional from/to/date parameters.
 ///
 /// If `date` is provided, it overrides `from` and `to` (single-day filter).
@@ -219,18 +191,19 @@ const RECORD_SEP: &str = "␟";
 
 /// Build common git log arguments for date filtering.
 ///
-/// Appends `T00:00:00Z` to force UTC interpretation, matching the cache path
-/// which uses UTC timestamps. Without this, git interprets bare YYYY-MM-DD
-/// dates in the local timezone, causing mismatches on non-UTC systems.
-fn add_date_args(cmd: &mut Command, filter: &DateFilter) {
+/// Git includes both endpoints at second precision. Use explicit UTC times
+/// so the range does not depend on the local timezone.
+fn add_date_args(cmd: &mut Command, filter: &DateFilter) -> Result<(), String> {
+    // Git silently rolls impossible dates such as April 31 into the next month.
     if let Some(ref from) = filter.from_date {
+        date_str_to_timestamp_start(from)?;
         cmd.arg(format!("--after={}T00:00:00Z", from));
     }
     if let Some(ref to) = filter.to_date {
-        // git --before is exclusive, so we need the next day for inclusive behavior
-        let next = next_day(to);
-        cmd.arg(format!("--before={}T00:00:00Z", next));
+        date_str_to_timestamp_end(to)?;
+        cmd.arg(format!("--before={}T23:59:59Z", to));
     }
+    Ok(())
 }
 
 /// Missing directory and "no .git here" need the identical fix, so they share
@@ -747,7 +720,7 @@ pub fn top_authors(
         cmd.arg("--follow");
     }
 
-    add_date_args(&mut cmd, filter);
+    add_date_args(&mut cmd, filter)?;
 
     // Safety cap: prevent OOM on huge repos without date filters.
     // 50K commits covers ~10 years of daily commits for most projects.
@@ -861,7 +834,7 @@ pub fn repo_activity(
         // `log.showSignature` would mix signature text into the records.
         .arg("--no-show-signature");
 
-    add_date_args(&mut cmd, filter);
+    add_date_args(&mut cmd, filter)?;
 
     // Safety cap: repo_activity with --name-only produces more output per commit.
     // 10K commits is a reasonable limit for activity overview.

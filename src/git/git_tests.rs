@@ -37,34 +37,6 @@ fn test_validate_date_too_short() {
     assert!(validate_date("2025-1-1").is_err());
 }
 
-// ─── next_day tests ─────────────────────────────────────────────────
-
-#[test]
-fn test_next_day_normal() {
-    assert_eq!(next_day("2025-01-15"), "2025-01-16");
-}
-
-#[test]
-fn test_next_day_end_of_month() {
-    assert_eq!(next_day("2025-01-31"), "2025-02-01");
-}
-
-#[test]
-fn test_next_day_end_of_year() {
-    assert_eq!(next_day("2025-12-31"), "2026-01-01");
-}
-
-#[test]
-fn test_next_day_leap_year_feb() {
-    assert_eq!(next_day("2024-02-28"), "2024-02-29");
-    assert_eq!(next_day("2024-02-29"), "2024-03-01");
-}
-
-#[test]
-fn test_next_day_non_leap_feb() {
-    assert_eq!(next_day("2025-02-28"), "2025-03-01");
-}
-
 // ─── Date filter tests ──────────────────────────────────────────────
 
 #[test]
@@ -575,13 +547,6 @@ fn test_parse_blame_porcelain_empty_input() {
     let result = parse_blame_porcelain("");
     assert!(result.is_ok());
     assert!(result.unwrap().is_empty());
-}
-
-#[test]
-fn test_next_day_malformed_fallback() {
-    // Fallback should return original date unchanged (not append garbage)
-    assert_eq!(next_day("baddate"), "baddate");
-    assert_eq!(next_day(""), "");
 }
 
 // ─── format_blame_date / parse_tz_offset tests ─────────────────────

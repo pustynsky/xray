@@ -751,22 +751,161 @@ fn test_git_cache_is_scoped_to_workspace_repo() {
         .contains("cache"));
 }
 
+fn commit_at(repo: &Path, when: &str, message: &str) {
+    run_fixture_git(repo, &["add", "-A"]);
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .env("GIT_AUTHOR_DATE", when)
+        .env("GIT_COMMITTER_DATE", when)
+        .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+            "commit", "-q", "-m", message])
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn make_utc_window_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    run_fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    for (when, message) in [
+        ("2024-01-30T23:59:59Z", "before"),
+        ("2024-01-30T19:00:00-05:00", "start"),
+        ("2024-02-01T01:59:59+02:00", "end"),
+        ("2024-01-31T19:00:00-05:00", "next"),
+    ] {
+        std::fs::write(repo.join("stable.txt"), message).unwrap();
+        commit_at(&repo, when, message);
+    }
+    (temp, repo)
+}
+
+#[test]
+fn test_git_activity_utc_window() {
+    let (_temp, repo) = make_utc_window_repo();
+    let ctx = make_fixture_ctx(&repo);
+    let all = dispatch_git_json(&ctx, "xray_git_activity", json!({"repo": repo, "noCache": true}));
+    let file = &all["activity"][0];
+    assert_eq!(history_messages(file), ["next", "end", "start", "before"]);
+    let hashes = history_hashes(file);
+    for (no_cache, source) in [(false, "git-cache"), (true, "git-cli")] {
+        for mut args in [
+            json!({"date": "2024-01-31", "from": "2024-01-30", "to": "2024-02-01"}),
+            json!({"from": "2024-01-31", "to": "2024-01-31"}),
+        ] {
+            args["repo"] = json!(repo);
+            args["noCache"] = json!(no_cache);
+            let out = dispatch_git_json(&ctx, "xray_git_activity", args);
+            let summary = &out["summary"];
+            assert_eq!(summary["source"], source);
+            assert_eq!(summary["filesChanged"], 1);
+            let file = &out["activity"][0];
+            assert_eq!(file["path"], "stable.txt");
+            if no_cache {
+                assert_eq!(history_messages(file), ["end", "start"]);
+                assert_eq!(history_hashes(file), hashes[1..3]);
+                assert_eq!(summary["commitsProcessed"], 2);
+            } else {
+                assert_eq!(file["lastModified"], "2024-01-31 23:59:59 +0000");
+                assert_eq!(summary["commitsProcessed"], 4); // Entire cache snapshot.
+            }
+            assert_eq!(file["commitCount"], 2);
+            assert_eq!(summary["totalEntries"], 2);
+        }
+    }
+}
+
+#[test]
+fn test_git_authors_utc_window() {
+    let (_temp, repo) = make_utc_window_repo();
+    let ctx = make_fixture_ctx(&repo);
+    for (no_cache, source) in [(false, "git-cache"), (true, "git-cli")] {
+        let mut args = json!({"repo": repo, "path": "stable.txt", "noCache": no_cache,
+            "from": "2024-01-31", "to": "2024-01-30"});
+        let err = dispatch_tool(&ctx, "xray_git_authors", &args);
+        assert!(err.is_error && err.content[0].text.contains("after"));
+
+        args["to"] = json!("2024-01-31");
+        let out = dispatch_git_json(&ctx, "xray_git_authors", args);
+        assert_eq!(out["summary"]["source"], source);
+        assert_eq!(out["summary"]["totalCommits"], 2, "{out}");
+        assert_eq!(out["summary"]["totalAuthors"], 1);
+        let author = &out["authors"][0];
+        assert_eq!(author["commits"], 2);
+        let (first, last) = if no_cache {
+            ("2024-01-30 19:00:00 -0500", "2024-02-01 01:59:59 +0200")
+        } else {
+            ("2024-01-31 00:00:00 +0000", "2024-01-31 23:59:59 +0000")
+        };
+        assert_eq!(author["firstChange"], first);
+        assert_eq!(author["lastChange"], last);
+    }
+}
+
+#[test]
+fn test_git_utc_window_rejects_impossible_dates() {
+    let (_temp, repo) = make_utc_window_repo();
+    let ctx = make_fixture_ctx(&repo);
+    for no_cache in [false, true] {
+        for (tool, field, date) in [
+            ("xray_git_activity", "date", "2025-02-29"),
+            ("xray_git_activity", "to", "2026-04-31"),
+            ("xray_git_authors", "to", "2026-04-31"),
+            ("xray_git_authors", "from", "2025-02-29"),
+        ] {
+            let mut args = json!({"repo": repo, "noCache": no_cache});
+            args[field] = json!(date);
+            let result = dispatch_tool(&ctx, tool, &args);
+            let text = &result.content[0].text;
+            assert!(result.is_error && text.contains("Invalid day") && text.contains(date),
+                "{tool} {args}: {text}");
+        }
+        let out = dispatch_git_json(&ctx, "xray_git_activity",
+            json!({"repo": repo, "noCache": no_cache, "date": "2024-02-29"}));
+        assert_eq!(out["activity"], json!([]));
+    }
+}
+
+#[test]
+fn test_git_utc_window_before_rename() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    run_fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("old.txt"), "original\n").unwrap();
+    commit_at(&repo, "2024-01-01T00:00:00Z", "day1");
+    run_fixture_git(&repo, &["mv", "old.txt", "new.txt"]);
+    commit_at(&repo, "2024-01-03T00:00:00Z", "day3");
+    let ctx = make_fixture_ctx(&repo);
+    for (no_cache, source) in [(false, "git-cache"), (true, "git-cli")] {
+        let mut args = json!({"repo": repo, "to": "2024-01-02", "noCache": no_cache});
+        let out = dispatch_git_json(&ctx, "xray_git_activity", args.clone());
+        assert_eq!(out["summary"]["source"], source);
+        assert_eq!(out["summary"]["totalEntries"], 1, "{out}");
+        assert_eq!(out["activity"][0]["path"], "old.txt");
+        if no_cache {
+            assert_eq!(history_messages(&out["activity"][0]), ["day1"]);
+            assert_eq!(out["summary"]["commitsProcessed"], 1);
+        }
+        args["file"] = json!("new.txt");
+        let out = dispatch_git_json(&ctx, "xray_git_authors", args.clone());
+        assert_eq!(out["summary"]["source"], source);
+        // Git --follow cannot cross a rename excluded by --before.
+        assert_eq!(out["summary"]["totalCommits"], 0, "{out}");
+        assert_eq!(out["authors"], json!([]));
+
+        args["to"] = json!("2024-01-03");
+        let out = dispatch_git_json(&ctx, "xray_git_authors", args);
+        assert_eq!(out["summary"]["source"], source);
+        assert_eq!(out["summary"]["totalCommits"], if no_cache { 2 } else { 1 });
+        assert_eq!(out["authors"][0]["lastChange"], "2024-01-03 00:00:00 +0000");
+    }
+}
+
 #[test]
 fn test_git_activity_counts_both_paths_of_renames() {
     let temp = tempfile::TempDir::new().unwrap();
     let repo = crate::canonicalize_test_root(temp.path());
     run_fixture_git(&repo, &["init", "-q", "-b", "main"]);
-    let commit = |when: &str, message: &str| {
-        run_fixture_git(&repo, &["add", "-A"]);
-        let out = std::process::Command::new("git")
-            .current_dir(&repo)
-            .env("GIT_AUTHOR_DATE", when)
-            .env("GIT_COMMITTER_DATE", when)
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
-                "commit", "-q", "-m", message])
-            .output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    };
+    let commit = |when, message| commit_at(&repo, when, message);
     std::fs::write(repo.join("old.txt"), "original\n").unwrap();
     std::fs::write(repo.join("removed.txt"), "removed\n").unwrap();
     commit("2026-01-10T12:00:00Z", "add");
