@@ -60,7 +60,7 @@ Built on the same [`ignore`](https://crates.io/crates/ignore) crate that backs [
 | Existing Xray setups under a directory | [`setup-xray-repos.ps1`](scripts/setup-xray-repos.ps1) `-Root <path> -DryRun`, then without `-DryRun` |
 | All repositories under a directory | `setup-xray-repos.ps1 -Root <path> -IncludeNewRepos -DryRun`, then without `-DryRun` |
 
-The [Installation guide](docs/installation.md) covers CMD and download-then-run variants, what the script changes, personal vs. workspace MCP modes, bulk setup, updates, legacy migration, and manual configuration for Copilot Chat, Roo Code, and Cline. Pre-built binaries are on the [releases page](https://github.com/pustynsky/xray/releases/latest); to build from source (Rust 1.91+, any OS) see the [Development guide](docs/development.md).
+The [Installation guide](docs/installation.md) covers CMD and download-then-run variants, what the script changes, personal vs. workspace MCP modes, bulk setup, updates, legacy migration, and manual configuration for Copilot Chat and Cline. Pre-built binaries are on the [releases page](https://github.com/pustynsky/xray/releases/latest); to build from source (Rust 1.91+, any OS) see the [Development guide](docs/development.md).
 
 **Make your agent prefer Xray.** Connecting the MCP server makes Xray available but does not guarantee the agent picks it over built-in search. For a quick trial, tell your agent:
 
@@ -89,7 +89,7 @@ See the [CLI reference](docs/cli-reference.md) and the [MCP server guide](docs/m
 - **DI-aware call trees**: `xray_callers` resolves callers through injected interfaces, I-prefix conventions, base types, DI field names, and local type inference. Works across MEDI / Autofac / Lamar / SimpleInjector / DryIoc / Ninject / MEF without parsing container registrations. See [DI support](docs/di-support.md).
 - **Code complexity metrics**: cyclomatic and cognitive complexity, nesting depth, parameter/return-or-throw/call/lambda counts. Sort, filter by thresholds, or match an exact `paramCount`.
 - **Git history**: background-built in-memory cache for sub-millisecond history, authors, activity, and blame queries, plus diffs and branch status.
-- **MCP server for AI agents**: works with Copilot Chat, Copilot CLI, Roo Code, Cline, and any MCP client. Tool-selection guidance on initialization, per-response reminders, response size limits, and ready-to-run continuation arguments.
+- **MCP server for AI agents**: works with Copilot Chat, Copilot CLI, Cline, and other MCP clients. Tool-selection guidance on initialization, per-response reminders, response size limits, and ready-to-run continuation arguments.
 - **Safe edits**: `xray_edit` applies atomic line-range or text-match edits and reindexes synchronously, so follow-up searches see the change immediately.
 - **Always current**: file watcher updates indexes incrementally (<1s per file); Ctrl+C saves indexes before exit; responses warn when you're on a non-main branch.
 

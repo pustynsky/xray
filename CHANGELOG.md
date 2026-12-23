@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Remove unused Roo Code assets.** Removed repository rules, the old Roo
+  transcript analyzer, and the manual setup example. The installer's
+  `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
+
 - **Check C# static method owners even for exact argument matches.** `xray_callers`
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).
