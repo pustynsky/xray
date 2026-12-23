@@ -1,6 +1,6 @@
 //! C# AST parser using tree-sitter: extracts definitions and call sites.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::types::*;
 use super::csharp_semantics::*;
@@ -55,9 +55,9 @@ pub(crate) fn parse_csharp_definitions_with_semantics(
     let mut defs = Vec::new();
     let source_bytes = source.as_bytes();
     let mut method_nodes: Vec<(usize, tree_sitter::Node)> = Vec::new();
-    walk_csharp_node_collecting(tree.root_node(), source_bytes, file_id, None, &mut defs, &mut method_nodes, 0);
-
     let mut csharp_semantics = CSharpFileContribution::default();
+    walk_csharp_node_collecting(tree.root_node(), source_bytes, file_id, None, &mut defs,
+        &mut method_nodes, &mut csharp_semantics, 0);
     for &(def_local_idx, method_node) in &method_nodes {
         let def = &defs[def_local_idx];
         if matches!(def.kind, DefinitionKind::Method | DefinitionKind::Constructor)
@@ -226,6 +226,11 @@ pub(crate) fn parse_csharp_definitions_with_semantics(
         );
         if !calls.is_empty() {
             debug_assert_eq!(calls.len(), shapes.len());
+            if matches!(def.kind, DefinitionKind::Method | DefinitionKind::Constructor)
+                && plain_partial_class(method_node, source_bytes)
+            {
+                collect_partial_receivers(method_node, source_bytes, &shapes, &mut csharp_semantics);
+            }
             call_sites.push((def_local_idx, calls));
             csharp_semantics.call_sites.push(CSharpLocalCallSites {
                 local_def_idx: def_local_idx,
@@ -1601,6 +1606,7 @@ fn resolve_receiver_type(
 // ─── AST walking ────────────────────────────────────────────────────
 
 /// Walk AST collecting definitions AND method/constructor nodes for call extraction.
+#[allow(clippy::too_many_arguments)]
 fn walk_csharp_node_collecting<'a>(
     node: tree_sitter::Node<'a>,
     source: &[u8],
@@ -1608,6 +1614,7 @@ fn walk_csharp_node_collecting<'a>(
     parent_name: Option<&str>,
     defs: &mut Vec<DefinitionEntry>,
     method_nodes: &mut Vec<(usize, tree_sitter::Node<'a>)>,
+    semantics: &mut CSharpFileContribution,
     depth: usize,
 ) {
     // Depth-guard tripwire (MINOR-11): protect against pathological AST
@@ -1630,7 +1637,7 @@ fn walk_csharp_node_collecting<'a>(
                     let child = node.child(i).unwrap();
                     match child.kind() {
                         "declaration_list" | "enum_member_declaration_list" => {
-                            walk_csharp_node_collecting(child, source, file_id, Some(&name), defs, method_nodes, depth + 1);
+                            walk_csharp_node_collecting(child, source, file_id, Some(&name), defs, method_nodes, semantics, depth + 1);
                         }
                         _ => {}
                     }
@@ -1667,7 +1674,16 @@ fn walk_csharp_node_collecting<'a>(
             }
         }
         "field_declaration" => {
+            let start = defs.len();
             extract_csharp_field_defs(node, source, file_id, parent_name, defs);
+            if plain_partial_class(node, source)
+                && let Some(owner) = qualified_parent_for_node(node, source)
+            {
+                for (index, field) in defs.iter().enumerate().skip(start) {
+                    let ty = field.signature.as_deref().and_then(parse_field_signature).map(|(ty, _)| ty);
+                    semantics.partial_fields.push((index, owner.clone(), ty));
+                }
+            }
             return;
         }
         "delegate_declaration" => {
@@ -1692,7 +1708,102 @@ fn walk_csharp_node_collecting<'a>(
     }
 
     for i in 0..node.child_count() {
-        walk_csharp_node_collecting(node.child(i).unwrap(), source, file_id, parent_name, defs, method_nodes, depth + 1);
+        walk_csharp_node_collecting(node.child(i).unwrap(), source, file_id, parent_name, defs, method_nodes, semantics, depth + 1);
+    }
+}
+
+// Qualified callable names don't encode generic arity or distinguish file-local types.
+fn plain_partial_class(member: tree_sitter::Node, source: &[u8]) -> bool {
+    let Some(class) = member.parent().and_then(|body| body.parent()) else { return false };
+    if class.kind() != "class_declaration"
+        || class.parent().is_some_and(|body| body.kind() == "declaration_list"
+            && body.parent().is_some_and(|outer| outer.kind() != "namespace_declaration"))
+    {
+        return false;
+    }
+    let mut partial = false;
+    let mut cursor = class.walk();
+    for child in class.named_children(&mut cursor) {
+        match child.kind() {
+            "modifier" => match node_text(child, source) {
+                "partial" => partial = true,
+                "file" => return false,
+                _ => {}
+            },
+            "type_parameter_list" | "parameter_list" => return false,
+            "identifier" if !partial => return false,
+            _ => {}
+        }
+    }
+    partial
+}
+
+fn collect_partial_receivers(
+    method: tree_sitter::Node,
+    source: &[u8],
+    shapes: &[CSharpLocalCallSiteShape],
+    semantics: &mut CSharpFileContribution,
+) {
+    let mut bindings = None;
+    for shape in shapes {
+        if !matches!(shape.receiver, CSharpLocalTypeEvidence::Unknown) { continue; }
+        let Some(invocation) = method.descendant_for_byte_range(
+            shape.source_start as usize, shape.source_end as usize,
+        ) else { continue };
+        if invocation.kind() != "invocation_expression" { continue; }
+        let Some(access) = invocation.child(0) else { continue };
+        if !matches!(access.kind(), "member_access_expression" | "conditional_access_expression") {
+            continue;
+        }
+        let Some(receiver) = find_child_by_field(access, "expression").or_else(|| access.child(0))
+            .filter(|node| node.kind() == "identifier") else { continue };
+        let name = node_text(receiver, source).trim_start_matches('@');
+        let shadowed = bindings.get_or_insert_with(|| local_binding_names(method, source)).contains(name);
+        semantics.partial_receivers.insert((shape.source_start, shape.source_end), shadowed);
+    }
+}
+
+// Even an untyped local, pattern or lambda parameter can hide a field. Conservatively
+// decline the binding throughout that method rather than guessing its lexical scope.
+fn local_binding_names<'a>(method: tree_sitter::Node, source: &'a [u8]) -> HashSet<&'a str> {
+    let mut names = HashSet::new();
+    let mut cursor = method.walk();
+    loop {
+        let node = cursor.node();
+        let binding = node.kind() == "implicit_parameter" || (node.kind() == "identifier"
+            && node.parent().is_some_and(|parent| match parent.kind() {
+                "parameter" | "parameter_list" | "variable_declarator" | "declaration_expression"
+                | "declaration_pattern" | "var_pattern" | "recursive_pattern" | "tuple_pattern"
+                | "catch_declaration" | "from_clause"
+                | "type_parameter" => cursor.field_name() == Some("name"),
+                "foreach_statement" => cursor.field_name() == Some("left"),
+                "query_expression" | "join_into_clause" | "parenthesized_variable_designation" => true,
+                // tree-sitter-c-sharp 0.23 also parses `pair is var (x, _)` as
+                // an invocation of the is-expression, with x as an argument.
+                "argument" => {
+                    let mut list = parent.parent();
+                    while let Some(tuple) = list.filter(|n| n.kind() == "tuple_expression") {
+                        list = tuple.parent().and_then(|argument| argument.parent());
+                    }
+                    list.and_then(|n| n.parent())
+                        .and_then(|invocation| invocation.child_by_field_name("function"))
+                        .is_some_and(|function| function.kind() == "is_expression")
+                }
+                "let_clause" | "join_clause" => {
+                    let mut children = parent.walk();
+                    parent.named_children(&mut children)
+                        .find(|child| !child.is_extra() && parent.child_by_field_name("type") != Some(*child))
+                        == Some(node)
+                }
+                _ => false,
+            }));
+        if binding {
+            names.insert(node_text(node, source).trim_start_matches('@'));
+        }
+        if cursor.goto_first_child() { continue; }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() { return names; }
+        }
     }
 }
 

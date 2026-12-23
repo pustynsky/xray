@@ -632,6 +632,10 @@ pub struct CSharpSemanticIndex {
     pub call_shapes_by_owner: HashMap<u32, Vec<CSharpCallSiteShape>>,
     pub symbol_to_definitions: HashMap<CSharpSymbolId, Vec<u32>>,
     pub extension_methods_by_file: HashMap<u32, HashMap<String, Vec<String>>>,
+    /// Field definition -> (qualified partial class, declared type).
+    pub partial_fields: HashMap<u32, (CSharpStringId, Option<CSharpStringId>)>,
+    /// File -> unresolved direct receiver spans. The flag indicates possible local shadowing.
+    pub partial_receivers: HashMap<u32, HashMap<(u32, u32), bool>>,
 }
 
 impl CSharpSemanticIndex {
@@ -641,6 +645,15 @@ impl CSharpSemanticIndex {
         active_definitions: &HashSet<u32>,
         method_call_lengths: &HashMap<u32, usize>,
     ) -> Result<(), String> {
+        for (&field, &(owner, ty)) in &self.partial_fields {
+            if !active_definitions.contains(&field) {
+                return Err(format!("inactive partial field {field}"));
+            }
+            self.string(owner, "partial field owner")?;
+            if let Some(ty) = ty {
+                self.string(ty, "partial field type")?;
+            }
+        }
         if self.callables.is_empty()
             && self.def_to_callable.is_empty()
             && self.call_shapes_by_owner.is_empty()
@@ -791,6 +804,13 @@ impl CSharpSemanticIndex {
             self.extension_methods_by_file.insert(file_id, contribution.extension_methods);
         }
 
+        if !contribution.partial_receivers.is_empty() {
+            self.partial_receivers.insert(file_id, contribution.partial_receivers);
+        }
+        for (field, owner, ty) in contribution.partial_fields {
+            self.partial_fields.insert(base_def_idx + field as u32,
+                (self.strings.intern(owner), ty.map(|ty| self.strings.intern(ty))));
+        }
         for callable in contribution.callables {
             if callable.local_def_idx >= definition_count {
                 continue;
@@ -840,7 +860,9 @@ impl CSharpSemanticIndex {
         definitions: &HashSet<u32>,
     ) {
         self.extension_methods_by_file.remove(&file_id);
+        self.partial_receivers.remove(&file_id);
         for &def_idx in definitions {
+            self.partial_fields.remove(&def_idx);
             if let Some(symbol_id) = self.symbol_id_for_definition(def_idx) {
                 let remove_symbol = self.symbol_to_definitions.get_mut(&symbol_id)
                     .is_some_and(|occurrences| {
@@ -909,6 +931,9 @@ impl CSharpSemanticIndex {
         }
         self.def_to_callable = def_to_callable;
         self.callables = callables;
+        self.partial_fields = self.partial_fields.drain()
+            .filter_map(|(old, field)| remap.get(&old).map(|&new| (new, field)))
+            .collect();
         self.call_shapes_by_owner = self.call_shapes_by_owner.drain()
             .filter_map(|(old_idx, shapes)| remap.get(&old_idx).map(|&new_idx| (new_idx, shapes)))
             .collect();
@@ -952,6 +977,8 @@ impl CSharpSemanticIndex {
 
 #[derive(Debug, Clone, Default)]
 pub struct CSharpFileContribution {
+    pub partial_fields: Vec<(usize, String, Option<String>)>,
+    pub partial_receivers: HashMap<(u32, u32), bool>,
     pub extension_methods: HashMap<String, Vec<String>>,
     pub callables: Vec<CSharpLocalCallable>,
     pub call_sites: Vec<CSharpLocalCallSites>,

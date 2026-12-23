@@ -10,6 +10,11 @@
   miss words that end in `ς`. Every alternative of a `|` needs a word of at
   least 3 characters. Very common words are ignored in small scopes, where
   looking them up would take longer than reading the files.
+- **Find C# calls through fields declared in another partial class file.**
+  `xray_callers` now follows direct field calls across indexed parts of the same
+  top-level, non-generic class without a primary constructor. Conflicts and
+  possible shadowing prevent exhaustive claims. Older definition indexes rebuild
+  on upgrade (version 20).
 - **Handle a final 10 MiB MCP request without a newline.** The shared proxy
   now returns the reply and exits when the client closes stdin, matching
   standalone mode (#629). A client-supplied newline still counts toward the limit.
@@ -48,6 +53,10 @@
 - **Remove unused Roo Code assets.** Removed repository rules, the old Roo
   transcript analyzer, and the manual setup example. The installer's
   `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
+
+- **Preserve exact Unicode spelling in XML suffix lookup.** `xray_definitions`
+  now resolves unique XML basenames and path suffixes from the definition index's
+  file list with exact non-ASCII spelling, while still ignoring ASCII case (#477).
 
 - **Check C# static method owners even for exact argument matches.** `xray_callers`
   no longer reports an unrelated static method just because its parameters match.
@@ -106,6 +115,10 @@
   that a batch can leave some files changed and what to check before retrying.
   Write behavior is unchanged ([#594](https://github.com/pustynsky/xray/issues/594)).
 
+- **Reply to malformed MCP requests.** Xray returns JSON-RPC Invalid Request
+  (`-32600`) instead of dropping invalid request structures, and continues
+  handling messages in the same session ([#478](https://github.com/pustynsky/xray/issues/478)).
+
 - **Keep requests after an oversized MCP message.** Xray no longer drops the
   next request when the size check already read the newline, or ends the session
   when a read splits a UTF-8 character in the discarded message
@@ -138,6 +151,11 @@
   the caller now come first, in the same order every time, for both directions.
   New fields `totalCandidates` and `candidatesTruncated` show whether the list is
   complete.
+
+- **Preserve concurrent edits during full index rebuilds.** A watched server can
+  reconcile edits made after the builder read a file. A superseded content
+  rebuild cannot overwrite a newer index or its cache
+  ([#550](https://github.com/pustynsky/xray/issues/550)).
 
 - **Avoid full substring-index rebuilds after small saves.** Watcher updates and
   `xray_edit` keep the index ready when only occurrences change. Small vocabulary

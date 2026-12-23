@@ -1,4 +1,5 @@
 use super::{Configuration, InitializedSession, MAX_INPUT_CHUNK, POLL, STARTUP_TIMEOUT, ServeArgs, Stream, Workspace, connect_or_start_until, platform, retryable, send_payload};
+use crate::mcp::protocol::{correlatable_request_id, is_client_response, request_params_are_structured};
 use crate::mcp::server::{MAX_REQUEST_BYTES, drain_oversized_request};
 use interprocess::local_socket::traits::Stream as _;
 use serde_json::{Value, json};
@@ -162,12 +163,14 @@ pub(super) fn run(mut stream: Stream, args: &ServeArgs, workspace: &Workspace, c
                 closing = line.as_ref().is_none_or(|line| !line.ends_with('\n'));
                 let sent = if let Some(line) = line {
                     if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                        if value.get("method").and_then(Value::as_str) == Some("notifications/initialized") {
+                        if value["method"] == "notifications/initialized"
+                            && value["jsonrpc"] == "2.0"
+                            && value["id"].is_null()
+                            && request_params_are_structured(&value) {
                             initialized = true;
                         }
-                        if let Some(id) = value.get("id").filter(|id| !id.is_null())
-                            && value.get("method").and_then(Value::as_str).is_some()
-                            && value.get("jsonrpc").and_then(Value::as_str).is_some() {
+                        if let Some(id) = correlatable_request_id(&value)
+                            && !is_client_response(&value) {
                                 pending = Some(Pending {
                                     id: id.clone(),
                                     initialization: (value["method"] == "initialize").then(|| line.clone()),

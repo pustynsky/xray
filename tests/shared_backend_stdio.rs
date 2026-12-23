@@ -1009,8 +1009,9 @@ fn workspace_profiles_three_workspaces_five_sessions_each() {
 #[test]
 fn shared_backend_edit_and_reindex_are_visible_to_every_client() {
     let workspace = Workspace::new("before_shared_edit");
-    let mut a = Client::start(workspace.path());
-    let mut b = Client::start(workspace.path());
+    // Isolate synchronous publication from a queued watcher batch for the edit.
+    let mut a = Client::start_command(command_with_watch(workspace.path(), "rs", false));
+    let mut b = Client::start_command(command_with_watch(workspace.path(), "rs", false));
     a.wait_for_marker("before_shared_edit");
     let edit = a.call("xray_edit", json!({"path": "sample.rs", "edits": [{"search": "before_shared_edit", "replace": "after_shared_edit"}]}));
     assert_ne!(edit["isError"], true, "{edit}");
@@ -1025,6 +1026,47 @@ fn shared_backend_edit_and_reindex_are_visible_to_every_client() {
     a.close();
     b.close();
     workspace.wait_for_shutdown();
+}
+
+#[test]
+fn stdio_invalid_requests_return_errors_and_keep_session_open() {
+    let ping = json!({"jsonrpc":"2.0","id":77,"method":"ping"});
+    let pong = json!({"jsonrpc":"2.0","id":77,"result":{}});
+    for shared in [true, false] {
+        let workspace = Workspace::new("invalid_request_marker");
+        let mut cmd = command(workspace.path(), "rs");
+        if !shared { cmd.arg("--standalone"); }
+        let mut client = Client::attach_uninitialized(cmd.spawn().unwrap());
+        client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        client.send(json!({"jsonrpc":"2.0","id":1,"result":{}}));
+        client.send(ping.clone());
+        assert_eq!(client.replies.recv_timeout(WAIT).unwrap(), pong);
+
+        for (invalid, id) in [
+            (json!({"id":77,"method":"ping"}), json!(77)),
+            (json!({"jsonrpc":"2.0","id":"missing-method"}), json!("missing-method")),
+            (json!({"jsonrpc":2,"id":9,"method":"ping"}), json!(9)),
+            (json!({"jsonrpc":"2.0","method":false}), Value::Null),
+            (json!({"jsonrpc":"2.0","id":true,"method":"ping"}), Value::Null),
+            (json!({"jsonrpc":"2.0","id":9,"method":"ping","params":false}), json!(9)),
+            (json!({"jsonrpc":"2.0","id":9,"method":"ping","params":null}), json!(9)),
+            (json!([]), Value::Null),
+        ] {
+            client.send(invalid.clone());
+            client.send(ping.clone());
+            let error = client.replies.recv_timeout(WAIT).unwrap();
+            assert_eq!(error["jsonrpc"], "2.0");
+            assert_eq!(error["error"]["code"], -32600, "shared={shared}, input={invalid}, reply={error}");
+            assert_eq!(error.get("id"), Some(&id));
+            assert!(error.get("result").is_none());
+            assert_eq!(client.replies.recv_timeout(WAIT).unwrap(), pong);
+        }
+
+        client.close();
+        assert!(client.replies.try_recv().is_err());
+        assert_eq!(client.backend_pids.try_recv().is_ok(), shared, "{}", client.stderr.lock().unwrap());
+        workspace.wait_for_shutdown();
+    }
 }
 
 #[test]

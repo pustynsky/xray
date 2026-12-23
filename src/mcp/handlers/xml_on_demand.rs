@@ -471,8 +471,9 @@ pub(crate) enum SuffixResolution {
 ///   split on `/`. Empty components (from leading/trailing slashes) are
 ///   discarded so callers can pass `Sub/file.xml` or `/Sub/file.xml`
 ///   interchangeably.
-/// - A path matches iff its **last `N` components** are byte-equal (case-
-///   insensitive) to the input components, where `N = input.components().len()`.
+/// - A path matches iff its **last `N` components** equal the input components
+///   with ASCII case ignored and non-ASCII bytes compared exactly, where
+///   `N = input.components().len()`.
 ///   This is stricter than `path.contains(input)` and crucially prevents
 ///   `web.config` from matching `webapp.config` (different basename
 ///   components), which the 2026-04-17 security review explicitly forbade.
@@ -487,11 +488,10 @@ pub(crate) fn resolve_via_index_suffix(
     input: &str,
     indexed_files: &[String],
 ) -> SuffixResolution {
-    let input_components: Vec<String> = input
-        .replace('\\', "/")
+    let normalised_input = input.replace('\\', "/");
+    let input_components: Vec<&str> = normalised_input
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase())
         .collect();
     if input_components.is_empty() {
         return SuffixResolution::None;

@@ -5754,6 +5754,97 @@ export class ParentComponent {}"#,
         .contains_key(&crate::path_identity_key(&template_path)));
 }
 
+#[cfg(feature = "lang-rust")]
+#[test]
+fn rebuild_freshness_reconciles_edits_after_full_build_reads() {
+    use serde_json::json;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let root = crate::clean_path(&source.canonicalize().unwrap().to_string_lossy());
+    let path = source.join("fixture.rs");
+    let base = tmp.path().join("indexes");
+    let exts = ["rs".to_string()];
+    let probe = crate::index::build_counts::Probe::new(&root);
+    let scan_start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 120;
+    let write = |name, timestamp| {
+        std::fs::write(&path, format!("pub fn anchor() {{}}\npub fn {name}() {{ anchor(); }}\n")).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(timestamp)).unwrap();
+    };
+    let after_read = |definition, build: &(dyn Fn() + Sync)| {
+        write("oldcaller", scan_start - 10);
+        probe.set_clock(scan_start);
+        let (entered, resume) = probe.pause_after_read(definition);
+        std::thread::scope(|scope| {
+            let builder = scope.spawn(build);
+            entered.recv_timeout(Duration::from_secs(10)).unwrap();
+            write("newcaller", scan_start + 5);
+            probe.set_clock(scan_start + 10);
+            resume.send(()).unwrap();
+            builder.join().unwrap();
+        });
+    };
+    after_read(false, &|| {
+        let index = crate::build_content_index(&crate::ContentIndexArgs {
+            dir: root.clone(), ext: "rs".into(), threads: 1, ..Default::default()
+        }).unwrap();
+        assert!(index.index.contains_key("oldcaller"));
+        crate::save_content_index(&index, &base).unwrap();
+    });
+    after_read(true, &|| {
+        let index = crate::definitions::build_definition_index(&crate::definitions::DefIndexArgs {
+            dir: root.clone(), ext: "rs".into(), threads: 1, respect_git_exclude: false,
+        });
+        assert!(index.name_index.contains_key("oldcaller"));
+        crate::definitions::save_definition_index(&index, &base).unwrap();
+    });
+
+    let load = || {
+        let index = crate::load_content_index(&root, "rs", &base).unwrap();
+        let definitions = crate::definitions::load_definition_index(&root, "rs", &base).unwrap();
+        crate::mcp::handlers::HandlerContext {
+            index: Arc::new(RwLock::new(super::build_watch_index_from(index))),
+            def_index: Some(Arc::new(RwLock::new(definitions))),
+            workspace: Arc::new(RwLock::new(crate::mcp::handlers::WorkspaceBinding::pinned(root.clone()))),
+            server_ext: "rs".into(),
+            ..Default::default()
+        }
+    };
+    let ctx = load();
+    let reconcile = |ctx: &crate::mcp::handlers::HandlerContext| super::periodic_rescan_once(
+        &ctx.index, &ctx.def_index, &ctx.file_index, &ctx.file_index_dirty,
+        &root, &exts, &exts, &ctx.watcher_stats, false, &ctx.autosave_dirty, &ctx.trigram_build_gate,
+    );
+    let assert_public = |ctx, name, absent| {
+        let call = |tool, args| {
+            let result = crate::mcp::handlers::dispatch_tool(ctx, tool, &args);
+            assert!(!result.is_error, "{result:?}");
+            serde_json::from_str::<serde_json::Value>(&result.content[0].text).unwrap()
+        };
+        let grep = |term| call("xray_grep", json!({
+            "terms": [term], "substring": false, "countOnly": true,
+        }))["summary"]["totalOccurrences"].as_u64().unwrap();
+        let definitions = |name| call("xray_definitions", json!({
+            "name": [name], "exactNameOnly": true,
+        }))["definitions"].as_array().unwrap().len();
+        let callers = call("xray_callers", json!({"method": ["anchor"], "depth": 1}));
+        assert_eq!((grep(name), grep(absent), definitions(name), definitions(absent)),
+            (1, 0, 1, 0), "{callers}");
+        let tree = callers["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{callers}");
+        assert_eq!(tree[0]["method"], name, "{callers}");
+    };
+    assert!(reconcile(&ctx).index_changed, "post-read edit must be eligible for reconciliation");
+    assert_public(&ctx, "newcaller", "oldcaller");
+    assert!(super::periodic_autosave_with_scope(&ctx.index, &ctx.def_index, &base, None));
+    let restarted = load();
+    assert!(!reconcile(&restarted).index_changed, "unchanged restart must not update the index");
+    assert_public(&restarted, "newcaller", "oldcaller");
+}
+
 #[test]
 fn periodic_rescan_detected_dirty_tokenize_failure_does_not_set_autosave_dirty() {
     let (_tmp, root, index) = make_batch_test_setup();

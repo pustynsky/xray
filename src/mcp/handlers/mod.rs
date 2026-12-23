@@ -31,7 +31,7 @@ use tracing::{info, warn};
 use crate::mcp::protocol::{ToolCallResult, ToolDefinition};
 use crate::{
     build_content_index, clean_path, load_content_index, find_content_index_for_dir,
-    save_content_index, ContentIndex, ContentIndexArgs, FileIndex,
+    ContentIndex, ContentIndexArgs, FileIndex,
     DEFAULT_MIN_TOKEN_LEN,
 };
 use crate::definitions::DefinitionIndex;
@@ -2240,7 +2240,7 @@ fn build_or_load_content_index(
     index_base: &std::path::Path,
     respect_git_exclude: bool,
     force_rebuild: bool,
-) -> Result<(ContentIndex, &'static str), String> {
+) -> Result<(ContentIndex, &'static str, Option<crate::index::PreparedContentIndex>), String> {
     let extensions: Vec<String> = ext.split(',').map(|s| s.trim().to_lowercase()).collect();
     let ext = extensions.join(",");
 
@@ -2253,7 +2253,7 @@ fn build_or_load_content_index(
             }));
 
         if let Some(idx) = loaded {
-            return Ok((idx, "loaded_cache"));
+            return Ok((idx, "loaded_cache", None));
         }
     }
 
@@ -2268,35 +2268,33 @@ fn build_or_load_content_index(
         min_token_len: DEFAULT_MIN_TOKEN_LEN,
     }).map_err(|e| format!("Failed to build content index: {}", e))?;
 
-    // Save to disk. If save fails AND we're force-rebuilding, we MUST keep the
-    // freshly-built `idx` in memory: the drop+reload path below would otherwise
-    // re-load whatever stale shard survived the failed save (rename is
-    // not-atomic against a pre-existing target on some filesystems), silently
-    // re-publishing the stale cache while reporting `indexAction="rebuilt"`.
-    // Skipping the compact-memory drop is the safe trade-off: callers explicitly
-    // asked for fresh data via `force_rebuild` and freshness wins over layout.
-    if let Err(e) = save_content_index(&idx, index_base) {
-        warn!(error = %e, "Failed to save reindexed content to disk; keeping in-memory index");
-        return Ok((idx, "rebuilt"));
-    }
+    let prepared = match crate::index::prepare_content_index(&idx, index_base) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            warn!(%error, "Failed to prepare reindexed content on disk; keeping in-memory index");
+            return Ok((idx, "rebuilt", None));
+        }
+    };
 
-    // Drop build result and reload from disk for compact memory layout
+    // Reload our own staged shard; the active cache may already be newer.
+    let root = idx.root.clone();
     drop(idx);
     crate::index::force_mimalloc_collect();
     crate::index::log_memory("reindex: after drop+mi_collect (content)");
 
-    let reloaded = match load_content_index(dir, &ext, index_base) {
-        Ok(idx) => idx,
+    let (reloaded, prepared) = match prepared.reload(&root) {
+        Ok(idx) => (idx, Some(prepared)),
         Err(e) => {
             warn!(error = %e, "Failed to reload content index from disk after reindex, rebuilding");
-            build_content_index(&ContentIndexArgs {
+            let rebuilt = build_content_index(&ContentIndexArgs {
                 dir: dir.to_string(), ext: ext.clone(),
                 max_age_hours: 24, hidden: false, no_ignore: false, respect_git_exclude,
                 threads: 0, min_token_len: DEFAULT_MIN_TOKEN_LEN,
-            }).map_err(|e2| format!("Failed to rebuild content index: {}", e2))?
+            }).map_err(|e2| format!("Failed to rebuild content index: {}", e2))?;
+            (rebuilt, None)
         }
     };
-    Ok((reloaded, "rebuilt"))
+    Ok((reloaded, "rebuilt", prepared))
 }
 
 pub(crate) fn effective_definition_build_extensions(ctx: &HandlerContext) -> Vec<String> {
@@ -2457,28 +2455,30 @@ fn cross_load_definition_index_at_generation(ctx: &HandlerContext, dir: &str, ex
     Some("background_build")
 }
 
-/// Cross-load content index on workspace switch from `handle_xray_reindex_definitions_inner`.
-/// Mirrors `cross_load_definition_index` for symmetry.
-/// Tries cache first, then schedules a background build if no cache exists.
-/// Returns `Some("loaded_cache")`, `Some("background_build")`, or
-/// `Some("build_in_progress")` describing the action taken.
+fn content_publication_changed(current: &ContentIndex, dir: &str, baseline: u64) -> bool {
+    code_xray::path_eq(&current.root, dir) && current.publication_generation != baseline
+}
+
+fn replace_live_content_index(current: &mut ContentIndex, mut index: ContentIndex) -> ContentIndex {
+    index.publication_generation = current.publication_generation.wrapping_add(1);
+    std::mem::replace(current, index)
+}
+
 fn publish_companion_content_index(
     ctx: &HandlerContext,
     dir: &str,
     generation: u64,
+    baseline: u64,
     index: ContentIndex,
-    save: bool,
 ) -> bool {
     let mut current = ctx.index.write().unwrap_or_else(|e| e.into_inner());
     let ws = ctx.workspace.read().unwrap_or_else(|e| e.into_inner());
     if ws.generation != generation || !code_xray::path_eq(&ws.dir, dir)
-        || !code_xray::path_eq(&index.root, dir) {
+        || !code_xray::path_eq(&index.root, dir)
+        || content_publication_changed(&current, &index.root, baseline) {
         return false;
     }
-    if save && let Err(error) = save_content_index(&index, &ctx.index_base) {
-        warn!(%error, "Failed to save content index");
-    }
-    *current = index;
+    replace_live_content_index(&mut current, index);
     utils::record_content_index_publish(&ctx.index_epoch);
     ctx.content_ready.store(true, Ordering::Release);
     *ctx.content_build_failure.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2580,6 +2580,11 @@ fn cached_content_index(ctx: &HandlerContext, dir: &str) -> Option<ContentIndex>
     })
 }
 
+/// Cross-load content index on workspace switch from `handle_xray_reindex_definitions_inner`.
+/// Mirrors `cross_load_definition_index` for symmetry.
+/// Tries cache first, then schedules a background build if no cache exists.
+/// Returns `Some("loaded_cache")`, `Some("background_build")`, or
+/// `Some("build_in_progress")` describing the action taken.
 fn cross_load_content_index_with_options(
     ctx: &HandlerContext,
     dir: &str,
@@ -2588,6 +2593,7 @@ fn cross_load_content_index_with_options(
     generation: Option<u64>,
 ) -> Option<&'static str> {
     let expected_generation = generation.unwrap_or_else(|| ctx.workspace.read().unwrap_or_else(|e| e.into_inner()).generation);
+    let baseline = ctx.index.read().unwrap_or_else(|e| e.into_inner()).publication_generation;
     let content_loaded = cached_content_index(ctx, dir);
 
     if let Some(idx) = content_loaded {
@@ -2599,7 +2605,7 @@ fn cross_load_content_index_with_options(
         } else {
             idx
         };
-        if !publish_companion_content_index(ctx, dir, expected_generation, idx, false) {
+        if !publish_companion_content_index(ctx, dir, expected_generation, baseline, idx) {
             if let Some(terminal) = terminal { terminal.store(true, Ordering::Release); }
             return Some("superseded");
         }
@@ -2618,8 +2624,10 @@ fn cross_load_content_index_with_options(
     }
 
     // No cache — start background build
+    let current = ctx.index.read().unwrap_or_else(|e| e.into_inner());
     let ws = ctx.workspace.write().unwrap_or_else(|e| e.into_inner());
-    if ws.generation != expected_generation || !code_xray::path_eq(&ws.dir, dir) {
+    if ws.generation != expected_generation || !code_xray::path_eq(&ws.dir, dir)
+        || content_publication_changed(&current, &ws.canonical_dir, baseline) {
         if let Some(terminal) = terminal { terminal.store(true, Ordering::Release); }
         return Some("superseded");
     }
@@ -2630,6 +2638,7 @@ fn cross_load_content_index_with_options(
         return Some("build_in_progress");
     }
     drop(ws);
+    drop(current);
     let bg_ctx = ctx.clone();
     let bg_dir = dir.to_string();
     std::thread::spawn(move || {
@@ -2687,6 +2696,7 @@ fn run_content_build(owner: &mut ContentBuildOwner<'_>, mut dir: String, mut gen
     loop {
         owner.binding = (dir.clone(), generation);
         let started = Instant::now();
+        let baseline = ctx.index.read().unwrap_or_else(|e| e.into_inner()).publication_generation;
         let cached = cached_content_index(ctx, &dir);
         let cache_hit = cached.is_some();
         let result = match cached {
@@ -2744,29 +2754,29 @@ fn run_content_build(owner: &mut ContentBuildOwner<'_>, mut dir: String, mut gen
                     let _ = barrier.resume.recv_timeout(std::time::Duration::from_secs(10));
                 }
             }
-            // Saving an owned result under its own root key does not publish shared state.
             let save_started = Instant::now();
-            if !cache_hit {
-                match save_content_index(&index, &ctx.index_base) {
-                    Err(error) => warn!(%error, "Failed to save content index; keeping fresh in-memory index"),
-                    Ok(()) if owner.terminal.is_some() => {
+            let prepared = if !cache_hit {
+                match crate::index::prepare_content_index(&index, &ctx.index_base) {
+                    Err(error) => {
+                        warn!(%error, "Failed to prepare content index on disk; keeping fresh in-memory index");
+                        None
+                    }
+                    Ok(prepared) if owner.terminal.is_some() => {
                         let root = index.root.clone();
-                        let extensions = index.extensions.join(",");
-                        let saved = crate::content_index_path_for(&root, &extensions, &ctx.index_base);
-                        crate::index::cleanup_stale_same_root_indexes(&ctx.index_base, &saved, &root, "word-search");
                         drop(index);
                         crate::index::force_mimalloc_collect();
-                        index = load_content_index(&root, &extensions, &ctx.index_base)
+                        index = prepared.reload(&root)
                             .map_err(|error| std::io::Error::other(format!("Failed to reload saved content index: {error}")))?;
+                        Some(prepared)
                     }
-                    Ok(()) => {}
+                    Ok(prepared) => Some(prepared),
                 }
-            }
+            } else { None };
             let save_elapsed = save_started.elapsed();
             if had_watch { index = crate::mcp::watcher::build_watch_index_from(index); }
             index.shrink_maps();
             if code_xray::path_eq(&index.root, &dir) || code_xray::path_eq(&index.root, &canonical_dir) {
-                Ok((index, save_elapsed))
+                Ok((index, prepared, save_elapsed))
             } else {
                 Err(std::io::Error::other("Prepared content index does not match the current workspace").into())
             }
@@ -2787,11 +2797,24 @@ fn run_content_build(owner: &mut ContentBuildOwner<'_>, mut dir: String, mut gen
             drop(current);
             continue;
         }
+        if content_publication_changed(&current, &ws.canonical_dir, baseline) {
+            continue;
+        }
         match result {
-            Ok((index, save_elapsed)) => {
+            Ok((index, prepared, save_elapsed)) => {
                 let file_count = index.files.len();
                 let token_count = index.index.len();
-                let previous = std::mem::replace(&mut *current, index);
+                if let Some(prepared) = prepared {
+                    match prepared.publish() {
+                        Err(error) => warn!(%error, "Failed to save content index; keeping fresh in-memory index"),
+                        Ok(()) if owner.terminal.is_some() => {
+                            let saved = crate::content_index_path_for(&index.root, &index.extensions.join(","), &ctx.index_base);
+                            crate::index::cleanup_stale_same_root_indexes(&ctx.index_base, &saved, &index.root, "word-search");
+                        }
+                        Ok(()) => {}
+                    }
+                }
+                let previous = replace_live_content_index(&mut current, index);
                 utils::record_content_index_publish(&ctx.index_epoch);
                 *ctx.content_build_failure.write().unwrap_or_else(|e| e.into_inner()) = None;
                 ctx.content_ready.store(true, Ordering::Release);
@@ -3164,7 +3187,14 @@ fn handle_xray_reindex_inner(ctx: &HandlerContext, args: &Value) -> ToolCallResu
     // about cold-rebuild latency more than freshness.
     let user_wants_cache = args.get("useCache").and_then(|v| v.as_bool()).unwrap_or(false);
     let force_rebuild = !workspace_changed && !user_wants_cache;
-    let (new_index, index_action) = match build_or_load_content_index(
+    let baseline = match ctx.index.read() {
+        Ok(index) => index.publication_generation,
+        Err(error) => {
+            switch_panic_guard.rollback();
+            return ToolCallResult::error(format!("Failed to read content index: {error}"));
+        }
+    };
+    let (new_index, index_action, prepared) = match build_or_load_content_index(
         &dir, &ext, &ctx.index_base, ctx.respect_git_exclude, force_rebuild,
     ) {
         Ok(result) => result,
@@ -3200,7 +3230,16 @@ fn handle_xray_reindex_inner(ctx: &HandlerContext, args: &Value) -> ToolCallResu
                 switch_panic_guard.dismiss();
                 return superseded_reindex_response();
             }
-            *idx = new_index;
+            if content_publication_changed(&idx, &new_index.root, baseline) {
+                switch_panic_guard.dismiss();
+                return ToolCallResult::error("Content index changed during rebuild; retry xray_reindex.".to_string());
+            }
+            if let Some(prepared) = prepared
+                && let Err(error) = prepared.publish()
+            {
+                warn!(%error, "Failed to save reindexed content to disk; keeping in-memory index");
+            }
+            replace_live_content_index(&mut idx, new_index);
             if ctx.watch_enabled && (completion_needed || content_extensions_changed) {
                 ctx.watcher_generation.fetch_add(1, Ordering::AcqRel);
             }
@@ -3394,7 +3433,7 @@ fn handle_xray_reindex_definitions_inner(ctx: &HandlerContext, args: &Value) -> 
         respect_git_exclude: ctx.respect_git_exclude,
     });
 
-    // Save to disk. Same correctness rationale as `build_or_load_content_index`:
+    // Save to disk for workspace switches:
     // if save fails the surviving on-disk shard may be stale (rename is
     // not-atomic against a pre-existing target on some filesystems). On failure
     // we MUST keep the freshly-built `new_index` in memory and skip the

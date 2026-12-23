@@ -1399,6 +1399,7 @@ fn update_content_index_with_scope(
             let insert_ms = insert_start.elapsed().as_secs_f64() * 1000.0;
 
             if applied_changes {
+                idx.publication_generation = idx.publication_generation.wrapping_add(1);
                 // A targeted batch cannot certify the whole index: another path
                 // may still need a retry. Only reconciliation can
                 // advance the persisted content watermark.
@@ -3614,6 +3615,7 @@ fn reconcile_content_index_with_disk_files_scoped(
             shrink_if_oversized_targeted(idx, &touched_tokens);
 
             if applied_added > 0 || applied_modified > 0 || removed > 0 {
+                idx.publication_generation = idx.publication_generation.wrapping_add(1);
                 // Partial progress is safe to persist, but must not move the
                 // shared threshold past a file whose old postings we retained.
                 // Failed additions remain absent from path_to_id and retry

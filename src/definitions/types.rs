@@ -270,7 +270,8 @@ pub struct CallSite {
 /// Version 17 no longer counts comments between C# call arguments as arguments.
 /// Version 18 ignores comments in C# method type parameter and type argument lists.
 /// Version 19 uses parsed C# receiver modifiers to build the extension method map.
-pub const DEFINITION_INDEX_VERSION: u32 = 19;
+/// Version 20 records C# partial class field declarations and direct receiver sites.
+pub const DEFINITION_INDEX_VERSION: u32 = 20;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {

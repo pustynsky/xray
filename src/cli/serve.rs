@@ -1114,6 +1114,7 @@ fn load_or_build_content_index(
         trigram: TrigramIndex::default(),
         trigram_dirty: false,
         trigram_generation: 0,
+        publication_generation: 0,
         path_to_id: if watch { Some(HashMap::new()) } else { None },
         read_errors: 0,
         lossy_file_count: 0,

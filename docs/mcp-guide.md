@@ -864,6 +864,15 @@ When `maxTotalNodes` or `maxCallersPerLevel` omits an otherwise eligible node, `
 
 `complete` and `safeForExhaustiveClaims` are independent. With `includeGrepReferences=true`, an in-scope definition-indexed code reference outside the AST graph adds reason `grep_references_outside_call_graph` and sets `safeForExhaustiveClaims=false`, even when traversal is complete. Excluded and text-only references stay advisory; test references do too when `productionOnly=true`.
 
+For C# methods and constructors, a direct call such as `client.Send()` can use the
+declared field type from another indexed part of the same namespace-qualified
+`partial class`. This lookup covers top-level, non-generic classes without primary
+constructors, not file-local types or chained receivers. Conflicting or unknown field types
+or a possible local binding of an otherwise unresolved receiver produce
+`unverified_csharp_partial_field` and `safeForExhaustiveClaims=false` rather than a
+guessed edge. Use `includeGrepReferences=true` or `xray_grep` to check for other
+references. The server rebuilds older definition indexes on upgrade (format 20).
+
 For C# member-access and constructor call nodes, `receiverType` preserves the canonical constructed type when known, including namespace qualification and generic arguments (for example, `Demo.Result<System.Int32>`).
 
 **Backward compatibility:** Single-method calls (no comma) return the existing format with `callTree` at the top level. Multi-method calls return `results` array.
@@ -1298,6 +1307,11 @@ produce a much larger result.
 
 - Parsing happens at request time — there is no pre-built XML index.
 - The file must live inside the server's workspace (`--dir`); absolute paths outside the sandbox are rejected with an error.
+- If a relative path does not resolve directly, a basename or whole-component
+  suffix can select a unique path from the definition index's file list. Suffix
+  matching ignores ASCII case and requires exact non-ASCII spelling. The default
+  definition index does not list XML files. If the file is not listed or multiple
+  paths match, pass the full workspace-relative path.
 - The AST is walked with a persistent ancestry stack and a hard recursion cap (1024 levels) to protect against pathological inputs.
 - Each element becomes one `XmlElement` definition with `signature = "Ancestor1 > Ancestor2 > ElementName[@attr='value']"` (XPath-style path).
 
@@ -2134,3 +2148,9 @@ xray serve --dir . --ext rs --definitions
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"xray_definitions","arguments":{"name":["GetProductEntriesAsync"],"includeBody":true,"maxBodyLines":10}}}
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"xray_git_history","arguments":{"repo":".","file":"Cargo.toml","maxResults":5}}}
 ```
+
+To check error recovery, send `{"id":8,"method":"ping"}` (missing `jsonrpc`)
+and then `{"jsonrpc":"2.0","id":9,"method":"ping"}` on the same connection.
+Expect Invalid Request (`-32600`) followed by the normal ping result. Invalid
+JSON syntax still returns Parse error (`-32700`), and valid notifications do
+not receive a reply.

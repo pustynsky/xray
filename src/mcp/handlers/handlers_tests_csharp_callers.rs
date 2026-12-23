@@ -2137,6 +2137,138 @@ fn test_csharp_exact_root_keeps_overloads_behind_an_interface_apart() {
 }
 
 #[test]
+fn test_csharp_partial_field_callers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, &[
+        ("Gateway.cs", "interface IGateway { void Deliver(); }\nclass Gateway : IGateway { public void Deliver() {} }\nclass Other { public void Deliver() {} }"),
+        ("Use.cs", "namespace App;\npartial class Worker {\n  void First() { dep.Deliver(); }\n  void Second() { var copy = dep; dep.Deliver(); }\n  void Shadow(Other dep) { dep.Deliver(); }\n}"),
+        ("Fields.cs", "namespace App { partial class Worker { private readonly IGateway dep; } }"),
+        ("Unrelated.cs", "namespace Elsewhere;\npartial class Worker {\n  void Unrelated() { dep.Deliver(); }\n}"),
+        ("Generic.cs", "namespace App;\npartial class Worker<T> {\n  void Generic() { dep.Deliver(); }\n}"),
+    ]);
+    let query = |args: Value| -> Value {
+        let result = dispatch_tool(&context, "xray_callers", &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        serde_json::from_str(&result.content[0].text).unwrap()
+    };
+    let up = |class: &str, expand: bool| query(json!({
+        "method": ["Deliver"], "class": class, "depth": 1,
+        "productionOnly": true, "resolveInterfaces": expand,
+    }));
+    let id = d20_symbol_id(&context, "Deliver", "void Deliver");
+    for output in [
+        up("IGateway", true), up("Gateway", true), up("IGateway", false),
+        query(json!({"targets": [{"symbolId": id}], "depth": 1})),
+    ] {
+        let mut sites: Vec<_> = output["callTree"].as_array().unwrap().iter()
+            .map(|node| (node["method"].as_str().unwrap(), node["callSite"].as_u64().unwrap()))
+            .collect();
+        sites.sort_unstable();
+        assert_eq!(sites, [("First", 3), ("Second", 4)], "{output}");
+    }
+    assert_eq!(up("Gateway", false)["callTree"], json!([]));
+    assert_eq!(query(json!({
+        "method": ["Deliver"], "class": "IGateway", "excludeFile": ["Use.cs"]
+    }))["callTree"], json!([]));
+    let down = query(json!({"method": ["First"], "class": "Worker", "direction": "down", "depth": 1}));
+    assert!(down["callTree"].as_array().unwrap().iter().any(|node| {
+        node["class"] == "IGateway" && node["method"] == "Deliver" && node["receiverType"] == "IGateway"
+    }), "{down}");
+
+    let fields = root.join("Fields.cs");
+    std::fs::write(&fields, "namespace App; partial class Worker { Other dep; }").unwrap();
+    {
+        let mut index = context.def_index.as_ref().unwrap().write().unwrap();
+        crate::definitions::update_file_definitions(&mut index, &fields);
+        crate::definitions::compact_definitions(&mut index);
+        index.format_version = crate::definitions::DEFINITION_INDEX_VERSION;
+        crate::definitions::save_definition_index(&index, &root).unwrap();
+        *index = crate::definitions::load_definition_index(&index.root, "cs", &root).unwrap();
+    }
+    assert_eq!(up("IGateway", true)["callTree"], json!([]));
+    assert_eq!(up("Other", true)["callTree"].as_array().unwrap().len(), 3);
+    crate::definitions::remove_file_from_def_index(&mut context.def_index.as_ref().unwrap().write().unwrap(), &fields);
+    assert_eq!(up("Other", true)["callTree"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn test_csharp_partial_field_untyped_shadow_is_not_a_confirmed_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, &[
+        ("Fields.cs", "interface IGateway { void Deliver(); }\npartial class Worker { IGateway dep; }"),
+        ("Use.cs", r#"partial class Worker {
+    void Local() { var dep = Unknown(); dep.Deliver(); }
+    void Lambda() { Each(dep => dep.Deliver()); }
+    void Pattern() { if (pair is var (dep, _)) dep.Deliver(); }
+    void Continuation() { var q = from x in xs select x into dep select dep.Deliver(); }
+    void GroupJoin() { var q = from x in xs join y in ys on x equals y into dep select dep.Deliver(); }
+    void Case() { switch (pair) { case var (dep, _): dep.Deliver(); break; } }
+    void Arm() { var q = pair switch { var (dep, _) => dep.Deliver() }; }
+}"#),
+    ]);
+    let result = dispatch_tool(&context, "xray_callers", &json!({
+        "method": ["Deliver"], "class": "IGateway", "depth": 1,
+    }));
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    assert_eq!(output["callTree"], json!([]), "{output}");
+    assert_eq!(output["summary"]["unresolvedCallReasons"]["unverified_csharp_partial_field"], 7, "{output}");
+    assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false);
+}
+
+#[test]
+fn test_csharp_partial_field_uncertainty_preserves_extension_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, &[
+        ("Ext.cs", "static class Ext { public static void Slugify(this object value) {} }"),
+        ("Fields.cs", "partial class Worker { IGateway dep; IGateway other; }"),
+        ("Conflict.cs", "partial class Worker { IAlternative other; }"),
+        ("Use.cs", "// Ext\npartial class Worker {\n  void Local() { var dep = Unknown(); dep.Slugify(); }\n  void Conflict() { other.Slugify(); }\n}"),
+    ]);
+    let query = |args: Value| -> Value {
+        let result = dispatch_tool(&context, "xray_callers", &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false, "{output}");
+        output
+    };
+    for method in ["Local", "Conflict"] {
+        let output = query(json!({"method": [method], "class": "Worker", "direction": "down", "depth": 1}));
+        assert_eq!(output["callTree"][0]["class"], "Ext", "{output}");
+        assert_eq!(output["callTree"][0]["method"], "Slugify");
+    }
+    let id = d20_symbol_id(&context, "Slugify", "void Slugify");
+    for output in [
+        query(json!({"method": ["Slugify"], "class": "Ext", "depth": 1})),
+        query(json!({"targets": [{"symbolId": id}], "depth": 1})),
+    ] {
+        let mut sites: Vec<_> = output["callTree"].as_array().unwrap().iter()
+            .map(|node| node["callSite"].as_u64().unwrap()).collect();
+        sites.sort_unstable();
+        assert_eq!(sites, [3, 4], "{output}");
+    }
+}
+
+#[test]
+fn test_csharp_partial_field_conflict_is_not_exhaustive() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let context = d20_callers_context_files(&root, &[
+        ("A.cs", "interface IGateway { void Deliver(); }\npartial class Worker { IGateway dep; }"),
+        ("B.cs", "partial class Worker { dynamic dep; }"),
+        ("Use.cs", "partial class Worker {\n  void First() { dep.Deliver(); }\n}"),
+    ]);
+    let result = dispatch_tool(&context, "xray_callers", &json!({
+        "method": ["Deliver"], "class": "IGateway", "depth": 1,
+    }));
+    let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+    assert_eq!(output["callTree"], json!([]));
+    assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false, "{output}");
+}
+
+#[test]
 fn test_csharp_exact_root_keeps_base_calls_to_a_partial_class() {
     let tree = csharp_exact_caller_tree(&[
         ("Base.cs", "partial class BaseWorker {\n  public virtual void Run() {}\n  public virtual void Run(int number) {}\n}\n"),

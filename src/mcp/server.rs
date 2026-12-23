@@ -504,11 +504,19 @@ fn run_server_loop<R: BufRead, W: Write>(
                     }
                 };
 
-                // Route: if has "method" → request or notification; else → response
-                if raw.get("method").is_some() {
+                if !is_client_response(&raw) {
                     log_protocol_request_from_raw(&raw);
-                    // Request or notification
-                    let request: JsonRpcRequest = match serde_json::from_value(raw.clone()) {
+                    let reply_id = correlatable_request_id(&raw);
+                    let request = if !raw.is_object() {
+                        Err("expected a request object".to_string())
+                    } else if raw.get("id").is_some_and(|id| !id.is_null()) && reply_id.is_none() {
+                        Err("id must be a string, number, or null".to_string())
+                    } else if !request_params_are_structured(&raw) {
+                        Err("params must be an object or array".to_string())
+                    } else {
+                        serde_json::from_value::<JsonRpcRequest>(raw.clone()).map_err(|e| e.to_string())
+                    };
+                    let request = match request {
                         Ok(r) => r,
                         Err(e) => {
                             warn!(error = %e, "Failed to parse JSON-RPC request structure");
@@ -517,6 +525,16 @@ fn run_server_loop<R: BufRead, W: Write>(
                                 ("method", method_for_protocol(&raw)),
                                 ("reason", "invalid_request".to_string()),
                             ]);
+                            let err = JsonRpcErrorResponse::new(
+                                reply_id.cloned().unwrap_or(Value::Null), -32600, "Invalid Request".to_string(),
+                            );
+                            let sent = serde_json::to_string(&err).map_err(io::Error::other)
+                                .and_then(|resp| writeln!(writer, "{resp}"))
+                                .and_then(|()| writer.flush());
+                            if let Err(e) = sent {
+                                error!(error = %e, "Failed to send Invalid Request response");
+                                break "error";
+                            }
                             continue;
                         }
                     };
@@ -663,7 +681,7 @@ fn run_server_loop<R: BufRead, W: Write>(
                     if request.method == "initialize" && response.get("result").is_some() {
                         state.initialize_completed = true;
                     }
-                } else if raw.get("result").is_some() || raw.get("error").is_some() {
+                } else {
                     // Response to a server-initiated request. Wrap in
                     // `catch_unwind` so a panic inside the response handler
                     // (e.g. workspace mutation in roots/list) cannot kill the
@@ -682,11 +700,6 @@ fn run_server_loop<R: BufRead, W: Write>(
                             ("reason", panic_msg),
                         ]);
                     }
-                } else {
-                    warn!("Received message with no 'method', 'result', or 'error' field");
-                    crate::index::log_protocol_event("message/invalid", &[
-                        ("reason", "missing_method_result_error".to_string()),
-                    ]);
                 }
             }
             Err(e) => {
