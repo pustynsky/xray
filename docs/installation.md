@@ -133,7 +133,7 @@ After setup, **reopen the repo folder in VS Code** to activate the MCP server.
 
 > **Cline users:** the script creates a config for Copilot by default. For Cline, see [Section 3c](#3c-cline-vs-code-extension--global-config-with-workspace-auto-detection) below for the global config format.
 >
-> **Roo Code users:** the `.roo/mcp.json` install path is disabled. `-EnableRoo` is accepted with a warning but does nothing. Use the manual Roo example below; its format differs from the CLI definition.
+> **Legacy installer switch:** `-EnableRoo` is accepted for compatibility and only emits a warning. The installer does not write `.roo/mcp.json`.
 
 ---
 
@@ -830,10 +830,10 @@ If you prefer to set things up by hand, or need to configure Cline, follow the s
 
 > **Platform note:** Pre-built releases are currently published for **Windows x64** only. For Linux / macOS, build from source — `cargo build --release` (see [Development guide](development.md#build-from-source)).
 
-> **Tip — let the agent set it up for you:** once you have `xray.exe` on disk, you can also just open a chat in **GitHub Copilot Chat (agent mode)**, **Roo Code**, or **Cline** and ask:
+> **Tip — let the agent set it up for you:** once you have `xray.exe` on disk, you can also open a chat in **GitHub Copilot Chat (agent mode)** or **Cline** and ask:
 > _"Install the xray MCP server for this workspace. Binary is at `C:\path\to\xray.exe`. I want extensions <list> indexed, with `--definitions` and `--watch` enabled."_
 >
-> The agent already knows the MCP config schema for its host (it edits `.vscode/mcp.json` / `.roo/mcp.json` / `cline_mcp_settings.json` itself) and will create or patch the file for you. Use this guide as a reference for the exact flags it should write.
+> The agent already knows the MCP config schema for its host (it edits `.vscode/mcp.json` or `cline_mcp_settings.json` itself) and will create or patch the file for you. Use this guide as a reference for the exact flags it should write.
 
 ---
 
@@ -930,12 +930,12 @@ For normal interactive use this is unnecessary — just go to step 3 and let `se
 
 ## 3. Configure your AI agent
 
-`xray serve` speaks MCP over **stdio**, so any MCP-compatible client works. Below are the three configurations the project author actively uses.
+`xray serve` speaks MCP over **stdio**. The examples below show how to configure Copilot Chat and Cline.
 
 In all examples (workspace-scoped configs):
 
 - `command` is `xray` if the binary is on `PATH`, otherwise the full absolute path (e.g. `C:\\Users\\you\\.cargo\\bin\\xray.exe` for `cargo install`-based installs, or `%LOCALAPPDATA%\\Programs\\xray\\xray.exe` for the pre-built binary).
-- `--dir C:\\Repos\\MyApp` — **workspace root**. Point this at the folder you want xray to index. For workspace-scoped configs (`.vscode/mcp.json`, `.roo/mcp.json`) this is just the absolute path of the repo. **You can omit `--dir`** for a *global* config (single MCP entry shared across many projects) — `xray serve` then auto-detects the workspace from the MCP client's working directory / `roots`. This is what the Cline section below uses.
+- `--dir C:\\Repos\\MyApp` — **workspace root**. Point this at the folder you want xray to index. For workspace-scoped configs such as `.vscode/mcp.json`, this is the absolute path of the repo. **You can omit `--dir`** for a *global* config (single MCP entry shared across many projects) — `xray serve` then auto-detects the workspace from the MCP client's working directory / `roots`. This is what the Cline section below uses.
 - `--ext rs md ps1` (or `--ext rs,md,ps1`) — **file extensions to index**. List every extension you want searchable: source code (`cs`, `ts`, `rs`, `sql`, …) plus configuration / docs you want the agent to find (`csproj`, `xml`, `config`, `json`, `yml`, `md`, `txt`, `ps1`). Both space-separated and comma-separated forms work.
 - `--definitions` — **important.** Enables AST-based definition + caller indexes. Without this, `xray_definitions`, `xray_callers`, `xray_reindex_definitions` are unavailable.
 - `--watch` — **important.** Enables filesystem watcher for incremental updates. Without it, indexes go stale after every edit and you have to call `xray_reindex` manually.
@@ -976,52 +976,6 @@ Then:
 3. Verify: ask _"Use xray_grep to find files containing HttpClient"_.
 
 > **Note on the Copilot CLI agent:** MCP configuration for the standalone `copilot-cli` agent is a separate flow and not covered here yet.
-
-### 3b. Roo Code (VS Code extension) — per-project config
-
-Roo supports both global and project-scoped MCP. Project-scoped lives at `.roo/mcp.json` in the workspace root and uses the `mcpServers` schema with `alwaysAllow`.
-
-Create `.roo/mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "xray": {
-      "command": "xray",
-      "args": [
-        "serve",
-        "--dir",
-        "C:\\Projects\\MyApp",
-        "--ext",
-        "cs,sql,csproj,xml,config,json,md",
-        "--definitions",
-        "--watch"
-      ],
-      "alwaysAllow": [
-        "xray_grep",
-        "xray_fast",
-        "xray_definitions",
-        "xray_callers",
-        "xray_help",
-        "xray_info",
-        "xray_reindex",
-        "xray_reindex_definitions",
-        "xray_git_history",
-        "xray_git_diff",
-        "xray_git_authors",
-        "xray_git_activity",
-        "xray_git_blame",
-        "xray_branch_status"
-      ],
-      "disabled": false
-    }
-  }
-}
-```
-
-Roo Code panel → **MCP Servers → Edit Project MCP** opens this file. After saving, restart the server from the same panel.
-
-> **Note on `xray_edit`:** the example above intentionally **omits** `xray_edit` from `alwaysAllow` so the agent has to ask before each file edit. This matches the safer default used by `setup-xray.ps1`. Add `"xray_edit"` to the list only if you want unattended edits.
 
 ### 3c. Cline (VS Code extension) — global config with workspace auto-detection
 
@@ -1069,7 +1023,7 @@ Open the file via Cline panel → **MCP Servers → Configure MCP Servers**, and
 }
 ```
 
-> Schema differences between Roo and Cline: Roo uses `alwaysAllow`, Cline uses `autoApprove`. Otherwise the server block is identical. As with the Roo example, `xray_edit` is intentionally omitted — add it only if you want unattended edits.
+> **Note on `xray_edit`:** the example intentionally omits `xray_edit` from `autoApprove`. Add it only if you want unattended edits.
 
 ---
 
@@ -1077,7 +1031,7 @@ Open the file via Cline panel → **MCP Servers → Configure MCP Servers**, and
 
 Three quick checks — do them in order, stop at the first one that fails:
 
-1. **Server registered & alive.** In VS Code: open Command Palette → **MCP: List Servers** → you should see `xray` listed with a green dot. In Roo / Cline: open the **MCP Servers** panel; `xray` should be listed with no error badge. If it's red, click into it and read the stderr — most failures are a wrong `command` path or a missing `--dir`.
+1. **Server registered & alive.** In VS Code: open Command Palette → **MCP: List Servers** → you should see `xray` listed with a green dot. In Cline: open the **MCP Servers** panel; `xray` should be listed with no error badge. If it's red, click into it and read the stderr — most failures are a wrong `command` path or a missing `--dir`.
 2. **Tools are exposed.** Ask the agent in plain English:
 
    > _"List the MCP tools available from the xray server."_
