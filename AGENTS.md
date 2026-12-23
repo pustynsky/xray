@@ -34,3 +34,11 @@
 - For mixed changes assign disjoint scopes to both. Report each verdict and gaps;
   reuse unchanged coverage. The [review instructions](.github/instructions/review-agent.instructions.md)
   specify when independent review is required.
+
+## Learnings
+
+- **Merging Xray PRs:** For non-draft PRs created or updated as part of an
+  implementation task, merge without asking again once all required reviews
+  are satisfied and CI passes on the latest head, unless the user asks to hold.
+  Merge only that verified commit, respect branch protections, and confirm that
+  GitHub reports the PR as merged. Review-only requests do not authorize merging.
