@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Find C# calls on method declaration lines.** Upward `xray_callers` queries
+  now find `Run() => Run(1)` when searching for `Run(int)`, without treating
+  the declaration itself as a call (#605).
+
+- **Keep possible C# overloads when an argument type is unknown.** `xray_callers`
+  no longer confirms a call based on one exact argument when another argument
+  could select an overload that requires a conversion (#585).
+
+- **Show patches under historical filenames.** `xray_git_diff` now returns
+  earlier edits across renames and copies recognized by Git, even when filters
+  hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).
+
 - **Remove unused Roo Code assets.** Removed repository rules, the old Roo
   transcript analyzer, and the manual setup example. The installer's
   `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
@@ -9,6 +21,10 @@
 - **Check C# static method owners even for exact argument matches.** `xray_callers`
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).
+
+- **Require every condition in `xray grep --all`.** Multiple tokens matching one
+  substring or regex no longer stand in for a missing condition. A single token
+  can still match several conditions (#468).
 
 - **Find earlier commits across renames.** `xray_git_history` with `noCache=true`
   and `xray_git_diff` now follow the file before applying dates, author, message
