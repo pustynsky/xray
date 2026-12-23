@@ -4608,14 +4608,11 @@ impl CallerTreeBuilder<'_> {
                     Vec::new(),
                 );
                 node["nodeKind"] = json!("ambiguousCaller");
-                node["resolution"] = json!({
-                    "status": "ambiguous",
-                    "reason": "ambiguous_overload",
-                    "candidates": csharp_resolution_candidates(
-                        self.ctx.def_idx,
-                        &info.ambiguous_candidates,
-                    ),
-                });
+                node["resolution"] = csharp_ambiguous_call_resolution(
+                    self.ctx.def_idx,
+                    info.di,
+                    &info.ambiguous_candidates,
+                );
                 callers.push(node);
                 continue;
             }
@@ -5266,10 +5263,6 @@ impl CalleeTreeBuilder<'_> {
                         }
                         self.record_selected_root(current_depth, candidate_position);
 
-                        let candidate_values: Vec<_> = candidates.iter()
-                            .take(10)
-                            .filter_map(|&candidate| csharp_resolution_candidate(def_idx, candidate))
-                            .collect();
                         let mut node = json!({
                             "nodeKind": "ambiguousCall",
                             "method": call.method_name,
@@ -5278,11 +5271,11 @@ impl CalleeTreeBuilder<'_> {
                                 "sourceStart": shape.map(|value| value.source_start),
                                 "sourceEnd": shape.map(|value| value.source_end),
                             },
-                            "resolution": {
-                                "status": "ambiguous",
-                                "reason": "ambiguous_overload",
-                                "candidates": candidate_values,
-                            }
+                            "resolution": csharp_ambiguous_call_resolution(
+                                def_idx,
+                                method_di,
+                                &candidates,
+                            ),
                         });
                         if let Some(caller_file) = def_idx.definitions.get(method_di as usize)
                             .and_then(|definition| def_idx.files.get(definition.file_id as usize))
@@ -6779,20 +6772,55 @@ fn csharp_identity_ref_kind(ref_kind: CSharpRefKind) -> bool {
     ref_kind != CSharpRefKind::None
 }
 
-fn csharp_resolution_candidates(def_idx: &DefinitionIndex, candidates: &[u32]) -> Vec<Value> {
-    let mut candidates = candidates.to_vec();
-    candidates.sort_by_key(|candidate| {
-        def_idx.csharp_semantics.symbol_id_for_definition(*candidate)
-            .map(|symbol_id| symbol_id.0)
-            .unwrap_or([0; 32])
-    });
-    candidates.dedup();
-    candidates.into_iter()
-        .take(10)
-        .filter_map(|candidate| csharp_resolution_candidate(def_idx, candidate))
-        .collect()
+/// Candidates nearest to the caller come first. Definition numbers depend on
+/// the order of files in the index, so they must not decide what is shown.
+fn csharp_ambiguous_call_resolution(
+    def_idx: &DefinitionIndex,
+    caller: u32,
+    candidates: &[u32],
+) -> Value {
+    const MAX_CANDIDATES: usize = 10;
+
+    let caller_path = def_idx.definitions.get(caller as usize)
+        .and_then(|definition| def_idx.files.get(definition.file_id as usize))
+        .map(String::as_str)
+        .unwrap_or_default();
+    let mut ranked: Vec<_> = candidates.iter()
+        .filter_map(|&candidate| {
+            let callable = def_idx.csharp_semantics.callable_for_definition(candidate)?;
+            let definition = def_idx.definitions.get(candidate as usize)?;
+            let path = def_idx.files.get(definition.file_id as usize)?.as_str();
+            Some((
+                std::cmp::Reverse(shared_path_components(caller_path, path)),
+                path,
+                definition.line_start,
+                callable.symbol_id.0,
+                candidate,
+            ))
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.dedup();
+    let shown: Vec<_> = ranked.iter()
+        .take(MAX_CANDIDATES)
+        .filter_map(|&(.., candidate)| csharp_resolution_candidate(def_idx, candidate))
+        .collect();
+    json!({
+        "status": "ambiguous",
+        "reason": "ambiguous_overload",
+        "candidates": shown,
+        "totalCandidates": ranked.len(),
+        "candidatesTruncated": ranked.len() > MAX_CANDIDATES,
+    })
 }
 
+/// The file name counts too, so the caller's own file ranks above its siblings.
+fn shared_path_components(left: &str, right: &str) -> usize {
+    left.split(['/', '\\'])
+        .zip(right.split(['/', '\\']))
+        .take_while(|(left, right)| left == right)
+        .count()
+}
 
 fn root_resolution_candidate(def_idx: &DefinitionIndex, candidate: u32) -> Option<Value> {
     if let Some(candidate) = csharp_resolution_candidate(def_idx, candidate) {

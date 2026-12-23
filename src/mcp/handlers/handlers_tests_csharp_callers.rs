@@ -1300,6 +1300,7 @@ fn d20_callers_context_files(
     };
     for (file_name, source) in files {
         let source_file = root.join(file_name);
+        std::fs::create_dir_all(source_file.parent().unwrap()).unwrap();
         std::fs::write(&source_file, source).unwrap();
         crate::definitions::update_file_definitions(&mut definition_index, &source_file);
     }
@@ -1693,6 +1694,57 @@ fn csharp_caller_targets_in(files: &[(&str, &str)]) -> (Vec<u64>, Vec<u64>, bool
         sorted_lines(ambiguous),
         output["resultStatus"]["safeForExhaustiveClaims"].as_bool().unwrap(),
     )
+}
+
+#[test]
+fn test_csharp_ambiguous_candidates_are_ordered_by_distance_from_the_caller() {
+    let binder = "class Binder {\n    object Find() { return null; }\n    public void Caller() { Find().Target(1); }\n}\nclass Own { public void Target(object own) {} }\n";
+    let mut files = vec![
+        ("app/ui/Binding.cs".to_string(), binder.to_string()),
+        ("app/ui/Near.cs".to_string(), "class Near { public void Target(object value) {} }".to_string()),
+        ("app/Middle.cs".to_string(), "class Middle { public void Target(object value) {} }".to_string()),
+    ];
+    let expected_files = [
+        "Binding.cs", "Near.cs", "Middle.cs",
+        "Far10.cs", "Far11.cs", "Far12.cs", "Far13.cs", "Far14.cs", "Far15.cs", "Far16.cs",
+    ];
+    // (files outside `app`, total candidates, whether the list is cut)
+    for (far_files, total, truncated) in [(7, 10, false), (9, 12, true)] {
+        files.truncate(3);
+        files.extend((10..10 + far_files).map(|number| (
+            format!("lib/Far{number}.cs"),
+            format!("class Far{number} {{ public void Target(object value) {{}} }}"),
+        )));
+        let mut order: Vec<(&str, &str)> = files.iter()
+            .map(|(name, source)| (name.as_str(), source.as_str()))
+            .collect();
+        // The order of files in the index must not change the answer.
+        for _ in 0..2 {
+            order.reverse();
+            let temp = tempfile::tempdir().unwrap();
+            let root = crate::canonicalize_test_root(temp.path());
+            let context = d20_callers_context_files(&root, &order);
+            let symbol_id = d20_symbol_id(&context, "Target", "object own");
+            for (arguments, node_kind) in [
+                (json!({ "method": ["Caller"], "class": "Binder", "direction": "down", "depth": 1 }), "ambiguousCall"),
+                (json!({ "targets": [{ "symbolId": symbol_id }], "direction": "up", "depth": 1 }), "ambiguousCaller"),
+            ] {
+                let result = dispatch_tool(&context, "xray_callers", &arguments);
+                assert!(!result.is_error, "{}", result.content[0].text);
+                let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+                let resolution = output["callTree"].as_array().unwrap().iter()
+                    .find(|node| node["nodeKind"] == node_kind)
+                    .map(|node| &node["resolution"])
+                    .unwrap_or_else(|| panic!("{output}"));
+                let candidates: Vec<_> = resolution["candidates"].as_array().unwrap().iter()
+                    .map(|candidate| candidate["file"].as_str().unwrap())
+                    .collect();
+                assert_eq!(candidates, expected_files, "{node_kind}, {order:?}");
+                assert_eq!(resolution["totalCandidates"], total, "{node_kind}");
+                assert_eq!(resolution["candidatesTruncated"], truncated, "{node_kind}");
+            }
+        }
+    }
 }
 
 /// Extension methods start on line 2. `types` follow them on one line.
