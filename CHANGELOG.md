@@ -34,6 +34,11 @@
   that a batch can leave some files changed and what to check before retrying.
   Write behavior is unchanged ([#594](https://github.com/pustynsky/xray/issues/594)).
 
+- **Keep requests after an oversized MCP message.** Xray no longer drops the
+  next request when the size check already read the newline, or ends the session
+  when a read splits a UTF-8 character in the discarded message
+  ([#479](https://github.com/pustynsky/xray/issues/479)).
+
 - **Keep callers behind a C# overload.** With a `symbolId` and `direction=up`,
   `xray_callers` could stop at an overload of the requested method, or at a method
   of another class with the same name, leave out its callers and still report a

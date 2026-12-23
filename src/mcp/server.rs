@@ -410,6 +410,23 @@ fn shared_protocol_setup_does_not_wait_for_a_busy_tool_gate() {
     assert!(replies.iter().all(|reply| reply.get("result").is_some()));
 }
 
+pub(crate) const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+
+// The capped read may already include the delimiter, or end mid-UTF-8 scalar.
+pub(crate) fn drain_oversized_request(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<()> {
+    let mut remaining = 64 * 1024 * 1024;
+    while !line.ends_with(b"\n") {
+        if remaining == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Oversized MCP request exceeded drain limit"));
+        }
+        line.clear();
+        let n = reader.by_ref().take(remaining.min(8192)).read_until(b'\n', line)?;
+        if n == 0 { break; }
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
 fn run_server_loop<R: BufRead, W: Write>(
     ctx: HandlerContext,
     reader: &mut R,
@@ -418,8 +435,6 @@ fn run_server_loop<R: BufRead, W: Write>(
     request_gate: Option<&Mutex<()>>,
 ) {
     let mut state = ServerState::new();
-
-    const MAX_REQUEST_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 
     // Set up Ctrl+C / SIGINT / SIGTERM handler for graceful shutdown
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -435,12 +450,10 @@ fn run_server_loop<R: BufRead, W: Write>(
 
     info!("MCP server ready, waiting for JSON-RPC requests on stdin");
 
-    let mut line = String::new();
+    let mut line = Vec::new();
     let shutdown_reason = loop {
         line.clear();
-        // Use .take() to cap reading at MAX_REQUEST_SIZE + 1 bytes, preventing OOM
-        // from a malicious/buggy client sending gigabytes without a newline.
-        match reader.by_ref().take(MAX_REQUEST_SIZE as u64 + 1).read_line(&mut line) {
+        match reader.by_ref().take(MAX_REQUEST_BYTES as u64 + 1).read_until(b'\n', &mut line) {
             Ok(0) => {
                 crate::index::log_protocol_event("eof", &[("reason", "stdin closed".to_string())]);
                 break "stdin";
@@ -451,44 +464,21 @@ fn run_server_loop<R: BufRead, W: Write>(
                     info!("Shutdown flag set, exiting event loop");
                     break "signal";
                 }
-                if line.len() > MAX_REQUEST_SIZE {
-                    error!(size = line.len(), "Request too large (exceeded {} bytes), skipping", MAX_REQUEST_SIZE);
-                    // Drain remaining bytes until newline to re-sync the stream.
-                    // MINOR-16: cap the drain itself so a client that keeps streaming
-                    // without a newline cannot make us loop forever. 64 MB is 6× the
-                    // max legitimate request and still well below any realistic OOM
-                    // threshold; once exceeded we give up and exit the event loop
-                    // rather than risk an unbounded read.
-                    const DRAIN_BYTE_CAP: usize = 64 * 1024 * 1024;
-                    let mut drained: usize = 0;
-                    let mut discard = String::new();
-                    let exceeded = loop {
-                        discard.clear();
-                        match reader.by_ref().take(8192).read_line(&mut discard) {
-                            Ok(0) => break false,
-                            Ok(n) => {
-                                drained = drained.saturating_add(n);
-                                if discard.ends_with('\n') {
-                                    break false;
-                                }
-                                if drained >= DRAIN_BYTE_CAP {
-                                    break true;
-                                }
-                            }
-                            Err(_) => break false,
-                        }
-                    };
-                    if exceeded {
-                        warn!(
-                            drained_bytes = drained,
-                            cap = DRAIN_BYTE_CAP,
-                            "Oversized-request drain exceeded cap; terminating event loop to avoid unbounded read"
-                        );
+                if line.len() > MAX_REQUEST_BYTES {
+                    error!(size = line.len(), "Request too large (exceeded {} bytes), skipping", MAX_REQUEST_BYTES);
+                    if let Err(e) = drain_oversized_request(reader, &mut line) {
+                        error!(error = %e, "Error draining oversized MCP request");
                         break "error";
                     }
                     continue;
                 }
-                let trimmed = line.trim().to_string();
+                let trimmed = match std::str::from_utf8(&line) {
+                    Ok(text) => text.trim(),
+                    Err(e) => {
+                        error!(error = %e, "Error reading stdin");
+                        break "error";
+                    }
+                };
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -496,7 +486,7 @@ fn run_server_loop<R: BufRead, W: Write>(
                 debug!(request = %trimmed, "Incoming JSON-RPC");
 
                 // Parse as generic Value first to route requests vs responses
-                let raw: Value = match serde_json::from_str(&trimmed) {
+                let raw: Value = match serde_json::from_str(trimmed) {
                     Ok(v) => v,
                     Err(e) => {
                         warn!(error = %e, "Failed to parse JSON-RPC message");
