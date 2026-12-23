@@ -2990,6 +2990,7 @@ fn definition_rebuild_freshness_preserves_newer_publication() {
 }
 
 #[test]
+#[cfg(feature = "lang-rust")]
 fn test_definition_reindex_publish_failure_preserves_unresolved_workspace() {
     for workspace_changed in [false, true] {
         let (temp, ctx, roots) = definition_switch_fixture();

@@ -3,6 +3,66 @@ use std::sync::{Arc, RwLock};
 use crate::mcp::handlers::WorkspaceBinding;
 use crate::definitions::DefinitionKind;
 
+#[test]
+fn feature_matrix_missing_index() {
+    let result = handle_xray_definitions(&HandlerContext::default(), &json!({"name": ["Probe"]}));
+    assert!(result.is_error);
+    assert!(result.content[0].text.contains("Definition index not available"));
+    assert!(result.content[0].text.contains("--definitions"));
+}
+
+#[test]
+fn feature_matrix_parser_availability() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let cases = [
+        ("sql", "CREATE TABLE Probe (id INT);\n", true),
+        ("cs", "public class Probe {}\n", cfg!(feature = "lang-csharp")),
+        ("ts", "export class Probe {}\n", cfg!(feature = "lang-typescript")),
+        ("rs", "pub struct Probe;\n", cfg!(feature = "lang-rust")),
+        ("xml", "<Root><Probe/></Root>\n", cfg!(feature = "lang-xml")),
+    ];
+    for (ext, text, _) in cases {
+        std::fs::write(root.join(format!("sample.{ext}")), text).unwrap();
+    }
+    let dir = crate::clean_path(&root.to_string_lossy());
+    let extensions = crate::definitions::definition_extensions();
+    let index = crate::definitions::build_definition_index(&crate::definitions::DefIndexArgs {
+        dir: dir.clone(), ext: extensions.join(","), threads: 1, respect_git_exclude: false,
+    });
+    let server_ext = "sql,cs,ts,rs,xml";
+    let content = crate::build_content_index(&crate::ContentIndexArgs {
+        dir: dir.clone(), ext: server_ext.into(), threads: 1, ..Default::default()
+    }).unwrap();
+    assert_eq!(content.files.len(), cases.len());
+    let ctx = HandlerContext {
+        index: Arc::new(RwLock::new(content)),
+        def_index: Some(Arc::new(RwLock::new(index))),
+        def_extensions: extensions.iter().map(|s| s.to_string()).collect(),
+        server_ext: server_ext.into(),
+        workspace: Arc::new(RwLock::new(WorkspaceBinding::pinned(dir))),
+        ..Default::default()
+    };
+    for (ext, _, enabled) in cases {
+        let file = format!("sample.{ext}");
+        let result = handle_xray_definitions(&ctx, &json!({
+            "file": [file], "name": ["Probe"], "autoCorrect": false
+        }));
+        assert!(!result.is_error, "{file}: {}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        let defs = output["definitions"].as_array().unwrap();
+        if enabled {
+            assert_eq!(defs.len(), 1, "{file}: {output}");
+            assert_eq!(defs[0]["name"], "Probe");
+            assert!(defs[0]["file"].as_str().unwrap().ends_with(&file), "{output}");
+        } else {
+            assert!(defs.is_empty(), "{file}: {output}");
+            let hint = output["summary"]["hint"].as_str().expect("missing unsupported extension hint");
+            assert!(hint.contains(&format!(".{ext}")) && hint.contains("xray_grep"), "{hint}");
+        }
+    }
+}
+
 // ─── kind_priority tests ─────────────────────────────────────────
 
 #[test]
