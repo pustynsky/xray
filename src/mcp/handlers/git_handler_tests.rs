@@ -842,26 +842,7 @@ fn test_detect_main_branch_name_ignores_dangling_origin_head() {
     assert_eq!(resolved.as_deref(), Some("main"));
 }
 
-/// Run `git` in `repo` with a fixed test identity; assert success; return
-/// trimmed stdout. Shared by the trunk/orphan/shallow branch-status fixtures.
-fn git_in(repo: &std::path::Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo)
-        .env("GIT_AUTHOR_NAME", "T")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "T")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .output()
-        .expect("git must be on PATH for this test");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
+use crate::git::git_in;
 
 /// Build a temp repo on `master` whose `origin/main` is an unrelated orphan
 /// root commit (no common ancestor with HEAD). When `master_remote_related`

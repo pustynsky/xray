@@ -2286,6 +2286,66 @@ mod serve_git_cache_startup_tests {
 
 
     #[test]
+    fn git_cache_startup_tracks_fast_forward_unchanged_and_diverged_history() {
+        use super::{GitCacheReadiness, GitHistoryCache, build_git_cache_background};
+        use crate::git::git_in;
+        use crate::mcp::handlers::WorkspaceBinding;
+        use std::sync::RwLock;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let indexes = tempfile::tempdir().unwrap();
+        let dir = crate::clean_path(&crate::canonicalize_test_root(repo).to_string_lossy());
+        let cache_path = GitHistoryCache::cache_path_for(&dir, indexes.path());
+        git_in(repo, &["init", "-b", "main"]);
+        let commit = |text: &str| {
+            std::fs::write(repo.join("shared.txt"), text).unwrap();
+            git_in(repo, &["add", "shared.txt"]);
+            git_in(repo, &["commit", "--no-gpg-sign", "-m", text]);
+            git_in(repo, &["rev-parse", "HEAD"])
+        };
+        let check = |cache: &GitHistoryCache, expected: &[&str]| {
+            let (history, total) = cache.query_file_history("shared.txt", None, None, None, None, None);
+            assert_eq!(total, expected.len());
+            let hashes: Vec<_> = history.iter().map(|c| c.hash.as_str()).collect();
+            assert_eq!(hashes, expected);
+            assert_eq!(cache.head_hash, expected[0]);
+        };
+        let restart = |expected: &[&str]| {
+            let workspace = Arc::new(RwLock::new(WorkspaceBinding::pinned(dir.clone())));
+            let (published, ready) = build_git_cache_background(&dir, indexes.path(), false, &workspace, GitCacheReadiness {
+                content_terminal: Arc::new(AtomicBool::new(true)),
+                def_terminal: Arc::new(AtomicBool::new(true)),
+                content_ready: Arc::new(AtomicBool::new(true)),
+                def_ready: Arc::new(AtomicBool::new(true)),
+                wait_for_def_terminal: true,
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !ready.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline, "Git cache startup timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            check(published.read().unwrap().as_ref().expect("missing Git cache"), expected);
+            check(&GitHistoryCache::load_from_disk(&cache_path).unwrap(), expected);
+        };
+
+        let a = commit("root");
+        restart(&[&a]);
+        let b = commit("only B");
+        assert!(GitHistoryCache::is_ancestor(repo, &a, &b));
+        restart(&[&b, &a]);
+        restart(&[&b, &a]);
+
+        git_in(repo, &["branch", "-m", "saved-b"]);
+        git_in(repo, &["checkout", "-b", "main", &a]);
+        let c = commit("only C");
+        assert!(GitHistoryCache::object_exists(repo, &b));
+        assert!(GitHistoryCache::is_ancestor(repo, &a, &c));
+        assert!(!GitHistoryCache::is_ancestor(repo, &b, &c));
+        restart(&[&c, &a]);
+    }
+
+    #[test]
     fn git_cache_cold_rebuild_waits_for_content_and_def_terminal_when_definitions_enabled() {
         let content_terminal = AtomicBool::new(false);
         let def_terminal = AtomicBool::new(false);
