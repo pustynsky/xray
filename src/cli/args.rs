@@ -200,7 +200,7 @@ pub struct TestCreateStaleIndexArgs {
 #[derive(Parser, Debug)]
 #[command(after_long_help = r#"WHAT IS MCP:
   Model Context Protocol (MCP) is a JSON-RPC 2.0 protocol over stdio that
-  allows AI agents (VS Code Copilot, Roo/Cline, Claude) to call tools natively.
+  allows AI agents (VS Code Copilot, Cline, Claude) to call tools natively.
   The server reads JSON requests from stdin and writes responses to stdout.
 
 EXAMPLES:
