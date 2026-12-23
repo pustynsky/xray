@@ -101,6 +101,50 @@ pub fn validate_date(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Convert YYYY-MM-DD to Unix timestamp (start of day, 00:00:00 UTC).
+///
+/// Uses Howard Hinnant's `days_from_civil` algorithm for correct date math.
+pub(crate) fn date_str_to_timestamp_start(date: &str) -> Result<i64, String> {
+    let parts: Vec<&str> = date.split('-').collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid date format '{}': expected YYYY-MM-DD", date));
+    }
+    let y: i64 = parts[0].parse().map_err(|_| format!("Invalid year in '{}'", date))?;
+    let m: i64 = parts[1].parse().map_err(|_| format!("Invalid month in '{}'", date))?;
+    let d: i64 = parts[2].parse().map_err(|_| format!("Invalid day in '{}'", date))?;
+
+    if !(1..=12).contains(&m) {
+        return Err(format!("Invalid month {} in '{}': expected 1..=12", m, date));
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month: i64 = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => unreachable!(),
+    };
+    if d < 1 || d > days_in_month {
+        return Err(format!(
+            "Invalid day {} in '{}': month {} has {} days",
+            d, date, m, days_in_month
+        ));
+    }
+
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u32;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u32 + 2) / 5 + d as u32 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+
+    Ok(days * 86400)
+}
+
+/// Convert YYYY-MM-DD to Unix timestamp (end of day, 23:59:59 UTC).
+pub(crate) fn date_str_to_timestamp_end(date: &str) -> Result<i64, String> {
+    date_str_to_timestamp_start(date).map(|ts| ts + 86399)
+}
+
 /// Increment a YYYY-MM-DD date by one day for --before filter.
 /// Simple implementation that handles month/year boundaries.
 fn next_day(date: &str) -> String {
@@ -353,20 +397,21 @@ fn parse_commit_record(record: &str) -> Option<CommitInfo> {
     })
 }
 
-fn parse_full_commit_output(output: &str) -> Vec<CommitInfo> {
+fn parse_full_commit_output(output: &str) -> impl Iterator<Item = Result<(CommitInfo, i64), String>> + '_ {
     let mut fields = output.split('\0');
-    let mut commits = Vec::new();
-    while let Some(hash) = fields.next() {
-        let hash = hash.trim_matches(['\r', '\n']);
+    std::iter::from_fn(move || {
+        let hash = fields.next()?.trim_matches(['\r', '\n']);
         if hash.is_empty() {
-            break;
+            return None;
         }
-        let Some(date) = fields.next() else { break };
-        let Some(author_name) = fields.next() else { break };
-        let Some(author_email) = fields.next() else { break };
-        let Some(message) = fields.next() else { break };
-        let Some(full_message) = fields.next() else { break };
-        commits.push(CommitInfo {
+        let [Some(date), Some(author_name), Some(author_email), Some(message), Some(full_message), Some(timestamp)] =
+            std::array::from_fn(|_| fields.next()) else {
+                return Some(Err(format!("Incomplete git log record for {hash}")));
+            };
+        let Ok(committed_at) = timestamp.parse::<i64>() else {
+            return Some(Err(format!("Invalid git commit timestamp for {hash}")));
+        };
+        Some(Ok((CommitInfo {
             hash: hash.to_string(),
             date: date.trim().to_string(),
             author_name: author_name.trim().to_string(),
@@ -374,9 +419,12 @@ fn parse_full_commit_output(output: &str) -> Vec<CommitInfo> {
             message: message.trim().to_string(),
             full_message: full_message.trim().to_string(),
             patch: None,
-        });
-    }
-    commits
+        }, committed_at)))
+    })
+}
+
+pub(crate) fn history_has_filters(filter: &DateFilter, author: Option<&str>, message: Option<&str>) -> bool {
+    filter.from_date.is_some() || filter.to_date.is_some() || author.is_some() || message.is_some()
 }
 
 // ─── Core query functions ───────────────────────────────────────────
@@ -400,32 +448,39 @@ pub fn file_history(
     author_filter: Option<&str>,
     message_filter: Option<&str>,
 ) -> Result<(Vec<CommitInfo>, usize), String> {
-    // Try WITH --follow first (default behavior — follows renames)
-    let (mut commits, mut total_count) = run_file_history_query(
-        repo_path, file, filter, max_results, author_filter, message_filter,
-        FileHistoryQueryMode::FOLLOW_SUBJECT,
-    )?;
+    let from = filter.from_date.as_deref().map(date_str_to_timestamp_start).transpose()?;
+    let to = filter.to_date.as_deref().map(date_str_to_timestamp_end).transpose()?;
+    let author = author_filter.map(str::to_lowercase);
+    let message = message_filter.map(str::to_lowercase);
 
-    // Fallback for DELETED files: if --follow returned 0 results, retry WITHOUT --follow.
-    // `git log --follow` is known to return empty for files that were deleted and never
-    // renamed — removing --follow makes git traverse the delete commit.
-    // See user story 2026-04-17_git-deleted-files-support.md for details.
-    //
-    // Bug 7 (consolidated plan 2026-04-23): we used to gate this retry on a separate
-    // `file_ever_existed_in_git` probe (one extra `git log --all` spawn). That gate is
-    // redundant — the no-follow query itself returns 0 results when the file truly never
-    // existed (or has no commits in the active filter), with the same correctness signal
-    // and one fewer process spawn on the deleted-file cold path. Other call sites that
-    // need an explicit "existed?" boolean (e.g. `annotate_empty_git_result`) still use
-    // `file_ever_existed_in_git` directly.
-    if total_count == 0 {
-        let (no_follow_commits, no_follow_total) = run_file_history_query(
-            repo_path, file, filter, max_results, author_filter, message_filter,
-            FileHistoryQueryMode::DIRECT_SUBJECT,
-        )?;
-        if no_follow_total > 0 {
-            commits = no_follow_commits;
-            total_count = no_follow_total;
+    // Filtering Git's walk can hide the rename needed to reach older matches.
+    // Keep the max+1 lookahead only for unfiltered pages.
+    let filtered = history_has_filters(filter, author_filter, message_filter);
+    let query_limit = if filtered { 0 } else { max_results };
+    let query = |follow| run_file_history_query(repo_path, file, query_limit, message.is_some(), follow);
+    let mut output = query(true)?;
+    if output.is_empty() {
+        // Deleted-file fallback applies to an empty walk, not an empty selection.
+        output = query(false)?;
+    }
+
+    let mut commits = Vec::new();
+    let mut total_count = 0;
+    for record in parse_full_commit_output(&output) {
+        let (commit, committed_at) = record?;
+        if from.is_some_and(|start| committed_at < start)
+            || to.is_some_and(|end| committed_at > end)
+            || author.as_ref().is_some_and(|pattern| {
+                !commit.author_name.to_lowercase().contains(pattern)
+                    && !commit.author_email.to_lowercase().contains(pattern)
+            })
+            || message.as_ref().is_some_and(|pattern| !commit.full_message.to_lowercase().contains(pattern))
+        {
+            continue;
+        }
+        total_count += 1;
+        if max_results == 0 || commits.len() < max_results {
+            commits.push(commit);
         }
     }
 
@@ -440,60 +495,21 @@ pub fn file_history(
     Ok((commits, total_count))
 }
 
-/// Return followed file history with full commit messages retained for post-filtering.
-pub fn file_history_with_full_messages(
-    repo_path: &str,
-    file: &str,
-    filter: &DateFilter,
-) -> Result<(Vec<CommitInfo>, usize), String> {
-    let (mut commits, mut total_count) = run_file_history_query(
-        repo_path, file, filter, 0, None, None, FileHistoryQueryMode::FOLLOW_FULL,
-    )?;
-    if total_count == 0 {
-        let (no_follow_commits, no_follow_total) = run_file_history_query(
-            repo_path, file, filter, 0, None, None, FileHistoryQueryMode::DIRECT_FULL,
-        )?;
-        if no_follow_total > 0 {
-            commits = no_follow_commits;
-            total_count = no_follow_total;
-        }
-    }
-    Ok((commits, total_count))
-}
-
-#[derive(Clone, Copy)]
-struct FileHistoryQueryMode {
-    follow: bool,
-    include_full_message: bool,
-}
-
-impl FileHistoryQueryMode {
-    const FOLLOW_SUBJECT: Self = Self { follow: true, include_full_message: false };
-    const DIRECT_SUBJECT: Self = Self { follow: false, include_full_message: false };
-    const FOLLOW_FULL: Self = Self { follow: true, include_full_message: true };
-    const DIRECT_FULL: Self = Self { follow: false, include_full_message: true };
-}
-
 /// Run one `git log` query with or without `--follow`.
 fn run_file_history_query(
     repo_path: &str,
     file: &str,
-    filter: &DateFilter,
     max_results: usize,
-    author_filter: Option<&str>,
-    message_filter: Option<&str>,
-    mode: FileHistoryQueryMode,
-) -> Result<(Vec<CommitInfo>, usize), String> {
-    let format = if mode.include_full_message {
-        "%H%x00%ai%x00%an%x00%ae%x00%s%x00%B%x00".to_string()
-    } else {
-        format!("{}%H{}%ai{}%an{}%ae{}%s{}", RECORD_SEP, FIELD_SEP, FIELD_SEP, FIELD_SEP, FIELD_SEP, FIELD_SEP)
-    };
+    include_full_message: bool,
+    follow: bool,
+) -> Result<String, String> {
+    let body = if include_full_message { "%B" } else { "" };
 
     let mut cmd = crate::background_command("git");
     cmd.current_dir(repo_path)
         .arg("log")
-        .arg(format!("--format={}", format));
+        .arg("--no-show-signature")
+        .arg(format!("--format=%H%x00%ai%x00%an%x00%ae%x00%s%x00{body}%x00%ct%x00"));
 
     // GIT-005: bound git output via --max-count instead of pulling the entire
     // history and truncating in-process. Without this, a query like
@@ -506,35 +522,12 @@ fn run_file_history_query(
         cmd.arg(format!("--max-count={}", max_results.saturating_add(1)));
     }
 
-    if mode.follow {
+    if follow {
         cmd.arg("--follow");
     }
 
-    add_date_args(&mut cmd, filter);
-
-    add_log_filters(&mut cmd, author_filter, message_filter);
-
     cmd.arg("--").arg(file);
-
-    let output = run_git(&mut cmd)?;
-
-    let mut commits: Vec<CommitInfo> = if mode.include_full_message {
-        parse_full_commit_output(&output)
-    } else {
-        output
-            .split(RECORD_SEP)
-            .filter(|record| !record.trim().is_empty())
-            .filter_map(parse_commit_record)
-            .collect()
-    };
-
-    let total_count = commits.len();
-
-    if max_results > 0 && commits.len() > max_results {
-        commits.truncate(max_results);
-    }
-
-    Ok((commits, total_count))
+    run_git(&mut cmd)
 }
 
 /// Get the diff/patch for a specific commit and file.

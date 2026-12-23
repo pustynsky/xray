@@ -421,9 +421,9 @@ fn test_parse_commit_record_preserves_field_separator_and_full_body() {
 
     let full_message = format!("{subject}\n\nbody{FIELD_SEP}tail{RECORD_SEP}end");
     let full_output = format!(
-        "empty\0date0\0name0\0email0\0\0\0hash\0date\0name\0email\0{subject}\0{full_message}\0"
+        "empty\0date0\0name0\0email0\0\0\0{}\0hash\0date\0name\0email\0{subject}\0{full_message}\0{}\0", 1, 2
     );
-    let full_infos = parse_full_commit_output(&full_output);
+    let full_infos: Vec<_> = parse_full_commit_output(&full_output).map(|record| record.unwrap().0).collect();
     assert_eq!(full_infos.len(), 2);
     assert_eq!(full_infos[0].hash, "empty");
     assert_eq!(full_infos[0].message, "");

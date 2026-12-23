@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Find earlier commits across renames.** `xray_git_history` with `noCache=true`
+  and `xray_git_diff` now follow the file before applying dates, author, message
+  and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).
+
 - **Keep MCP configs local across Git worktrees.** Uninstalling Xray in
   one worktree no longer exposes another worktree's CLI or VS Code config
   to `git add` ([#552](https://github.com/pustynsky/xray/issues/552)).
