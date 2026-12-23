@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Find C# calls on method declaration lines.** Upward `xray_callers` queries
+  now find `Run() => Run(1)` when searching for `Run(int)`, without treating
+  the declaration itself as a call (#605).
+
+- **Keep possible C# overloads when an argument type is unknown.** `xray_callers`
+  no longer confirms a call based on one exact argument when another argument
+  could select an overload that requires a conversion (#585).
+
+- **Show patches under historical filenames.** `xray_git_diff` now returns
+  earlier edits across renames and copies recognized by Git, even when filters
+  hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).
+
 - **Remove unused Roo Code assets.** Removed repository rules, the old Roo
   transcript analyzer, and the manual setup example. The installer's
   `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
@@ -10,9 +22,18 @@
   no longer reports an unrelated static method just because its parameters match.
   A possible instance call through an unproven name stays ambiguous (#584).
 
+- **Require every condition in `xray grep --all`.** Multiple tokens matching one
+  substring or regex no longer stand in for a missing condition. A single token
+  can still match several conditions (#468).
+
 - **Find earlier commits across renames.** `xray_git_history` with `noCache=true`
   and `xray_git_diff` now follow the file before applying dates, author, message
   and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).
+
+- **Count both paths of a rename in `xray_git_activity`.** Uncached queries now
+  include the old path just like cached queries, regardless of `diff.renames`.
+  This keeps renamed paths visible with `includeDeleted=true` when they are no
+  longer tracked ([#544](https://github.com/pustynsky/xray/issues/544)).
 
 - **Keep MCP configs local across Git worktrees.** Uninstalling Xray in
   one worktree no longer exposes another worktree's CLI or VS Code config
@@ -37,6 +58,11 @@
 - **Clarify recovery after an `xray_edit` error.** MCP guidance now explains
   that a batch can leave some files changed and what to check before retrying.
   Write behavior is unchanged ([#594](https://github.com/pustynsky/xray/issues/594)).
+
+- **Keep requests after an oversized MCP message.** Xray no longer drops the
+  next request when the size check already read the newline, or ends the session
+  when a read splits a UTF-8 character in the discarded message
+  ([#479](https://github.com/pustynsky/xray/issues/479)).
 
 - **Keep callers behind a C# overload.** With a `symbolId` and `direction=up`,
   `xray_callers` could stop at an overload of the requested method, or at a method

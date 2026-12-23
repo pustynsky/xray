@@ -397,9 +397,19 @@ fn parse_commit_record(record: &str) -> Option<CommitInfo> {
     })
 }
 
-fn parse_full_commit_output(output: &str) -> impl Iterator<Item = Result<(CommitInfo, i64), String>> + '_ {
-    let mut fields = output.split('\0');
+struct HistoryRecord<'a> {
+    commit: CommitInfo,
+    committed_at: i64,
+    patch_path: Option<&'a str>,
+}
+
+fn parse_full_commit_output<'a>(output: &'a str, followed_file: Option<&str>) -> impl Iterator<Item = Result<HistoryRecord<'a>, String>> {
+    let mut fields = output.split_terminator('\0').peekable();
+    let mut pattern = followed_file.is_some_and(|file| file.starts_with(':') || file.contains(['*', '?', '[']));
     std::iter::from_fn(move || {
+        if followed_file.is_some() && !fields.next()?.is_empty() {
+            return Some(Err("Missing git log record separator".to_string()));
+        }
         let hash = fields.next()?.trim_matches(['\r', '\n']);
         if hash.is_empty() {
             return None;
@@ -411,15 +421,58 @@ fn parse_full_commit_output(output: &str) -> impl Iterator<Item = Result<(Commit
         let Ok(committed_at) = timestamp.parse::<i64>() else {
             return Some(Err(format!("Invalid git commit timestamp for {hash}")));
         };
-        Some(Ok((CommitInfo {
-            hash: hash.to_string(),
-            date: date.trim().to_string(),
-            author_name: author_name.trim().to_string(),
-            author_email: author_email.trim().to_string(),
-            message: message.trim().to_string(),
-            full_message: full_message.trim().to_string(),
-            patch: None,
-        }, committed_at)))
+        let mut patch_path = None;
+        if followed_file.is_some() {
+            // --name-status -z gives both sides of a rename/copy. For a single
+            // change, git show --follow needs only the destination. For a former
+            // directory, include both sides in one bounded historical pathspec.
+            let mut prefix: Option<&str> = None;
+            let mut count = 0;
+            let mut paired = false;
+            while let Some(status) = fields.next_if(|field| !field.is_empty()) {
+                count += 1;
+                paired = status.trim_start_matches('\n').starts_with(['R', 'C']);
+                for _ in 0..if paired { 2 } else { 1 } {
+                    let Some(path) = fields.next().filter(|p| !p.is_empty()) else {
+                        return Some(Err(format!("Missing historical file path in git log for {hash}")));
+                    };
+                    patch_path = Some(path);
+                    let mut common = prefix.unwrap_or(path);
+                    while !common.is_empty() && common != path
+                        && !path.strip_prefix(common).is_some_and(|rest| rest.starts_with('/'))
+                    {
+                        common = common.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    }
+                    prefix = Some(common);
+                }
+            }
+            if count == 0 {
+                return Some(Err(format!("Missing historical file path in git log for {hash}")));
+            }
+            if count > 1 {
+                // Never broaden a glob to its parent or an empty prefix to the whole repo.
+                patch_path = prefix.filter(|p| !pattern && !p.is_empty());
+            } else if paired && followed_file.zip(patch_path)
+                .is_some_and(|(file, dest)| Path::new(file).ends_with(dest))
+            {
+                // Git followed a literal destination such as [id].ts. The
+                // input may include a leading ./ or an absolute checkout path.
+                pattern = false;
+            }
+        }
+        Some(Ok(HistoryRecord {
+            commit: CommitInfo {
+                hash: hash.to_string(),
+                date: date.trim().to_string(),
+                author_name: author_name.trim().to_string(),
+                author_email: author_email.trim().to_string(),
+                message: message.trim().to_string(),
+                full_message: full_message.trim().to_string(),
+                patch: None,
+            },
+            committed_at,
+            patch_path,
+        }))
     })
 }
 
@@ -457,17 +510,18 @@ pub fn file_history(
     // Keep the max+1 lookahead only for unfiltered pages.
     let filtered = history_has_filters(filter, author_filter, message_filter);
     let query_limit = if filtered { 0 } else { max_results };
-    let query = |follow| run_file_history_query(repo_path, file, query_limit, message.is_some(), follow);
+    let query = |follow| run_file_history_query(repo_path, file, query_limit, message.is_some(), follow, include_diff);
     let mut output = query(true)?;
-    if output.is_empty() {
+    let followed = !output.is_empty();
+    if !followed {
         // Deleted-file fallback applies to an empty walk, not an empty selection.
         output = query(false)?;
     }
 
     let mut commits = Vec::new();
     let mut total_count = 0;
-    for record in parse_full_commit_output(&output) {
-        let (commit, committed_at) = record?;
+    for record in parse_full_commit_output(&output, (followed && include_diff).then_some(file)) {
+        let HistoryRecord { mut commit, committed_at, patch_path } = record?;
         if from.is_some_and(|start| committed_at < start)
             || to.is_some_and(|end| committed_at > end)
             || author.as_ref().is_some_and(|pattern| {
@@ -480,15 +534,10 @@ pub fn file_history(
         }
         total_count += 1;
         if max_results == 0 || commits.len() < max_results {
+            if include_diff {
+                commit.patch = Some(get_commit_diff(repo_path, &commit.hash, file, patch_path)?);
+            }
             commits.push(commit);
-        }
-    }
-
-    // If diff requested, get patch for each commit
-    if include_diff {
-        for commit in &mut commits {
-            let patch = get_commit_diff(repo_path, &commit.hash, file)?;
-            commit.patch = Some(patch);
         }
     }
 
@@ -502,14 +551,23 @@ fn run_file_history_query(
     max_results: usize,
     include_full_message: bool,
     follow: bool,
+    include_diff: bool,
 ) -> Result<String, String> {
     let body = if include_full_message { "%B" } else { "" };
+    // Direct fallback already knows the requested path. In particular, Git
+    // omits --name-status paths for merges even when the first-parent diff exists.
+    let with_paths = follow && include_diff;
+    let prefix = if with_paths { "%x00" } else { "" };
 
     let mut cmd = crate::background_command("git");
     cmd.current_dir(repo_path)
         .arg("log")
         .arg("--no-show-signature")
-        .arg(format!("--format=%H%x00%ai%x00%an%x00%ae%x00%s%x00{body}%x00%ct%x00"));
+        .arg("-z")
+        .arg(format!("--format={prefix}%H%x00%ai%x00%an%x00%ae%x00%s%x00{body}%x00%ct"));
+    if with_paths {
+        cmd.args(["--name-status", "--no-relative"]);
+    }
 
     // GIT-005: bound git output via --max-count instead of pulling the entire
     // history and truncating in-process. Without this, a query like
@@ -531,7 +589,7 @@ fn run_file_history_query(
 }
 
 /// Get the diff/patch for a specific commit and file.
-fn get_commit_diff(repo_path: &str, hash: &str, file: &str) -> Result<String, String> {
+fn get_commit_diff(repo_path: &str, hash: &str, file: &str, historical_path: Option<&str>) -> Result<String, String> {
     // PERF-03: single `git show` spawn instead of the previous
     //   1) `git rev-parse --verify <hash>^` (parent probe)
     //   2) `git diff <hash>^..<hash>` OR `git diff <empty-tree> <hash>` (initial)
@@ -566,9 +624,12 @@ fn get_commit_diff(repo_path: &str, hash: &str, file: &str) -> Result<String, St
         .arg("--first-parent")
         .arg(hash)
         .arg("--format=")
-        .arg("--patch")
-        .arg("--")
-        .arg(file);
+        .arg("--patch");
+    if let Some(path) = historical_path {
+        cmd.args(["--follow", "--no-relative", "--"]).arg(format!(":(top,literal){path}"));
+    } else {
+        cmd.arg("--").arg(file);
+    }
 
     let output = run_git(&mut cmd)?;
 
@@ -795,6 +856,7 @@ pub fn repo_activity(
         .arg("log")
         .arg(format!("--format={}", format))
         .arg("--name-only")
+        .arg("--no-renames") // Count both paths of a rename, as the cache does.
         .arg("-z")
         // `log.showSignature` would mix signature text into the records.
         .arg("--no-show-signature");

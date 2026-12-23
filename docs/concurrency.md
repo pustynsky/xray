@@ -162,9 +162,18 @@ ctrlc::set_handler(move || {
     shutdown_flag.store(true, Ordering::SeqCst);
 });
 
-for line in stdin.lock().take(MAX_REQUEST_SIZE).lines() {
+let mut reader = stdin.lock();
+let mut line = Vec::new();
+loop {
+    line.clear();
+    let size = reader.by_ref().take(MAX_REQUEST_BYTES as u64 + 1).read_until(b'\n', &mut line)?;
+    if size == 0 { break; }
     if shutdown_flag.load(Ordering::SeqCst) { break; }
-    let request: JsonRpcRequest = serde_json::from_str(&line)?;
+    if size > MAX_REQUEST_BYTES {
+        drain_oversized_request(&mut reader, &mut line)?;
+        continue;
+    }
+    let request: JsonRpcRequest = serde_json::from_str(std::str::from_utf8(&line)?.trim())?;
     let response = handle_request(&ctx, &request.method, &request.params, id);
     writeln!(stdout, "{}", serde_json::to_string(&response)?);
 }
@@ -180,7 +189,7 @@ save_indexes_on_shutdown(&ctx);
 - No I/O multiplexing needed — single input source (stdin), single output (stdout)
 - Adding tokio would increase binary size and compile time significantly
 
-**Bounded reads:** Each stdin read is capped at 10 MB via `.take(MAX_REQUEST_SIZE)` to prevent OOM from a malicious/buggy client sending gigabytes without a newline.
+**Bounded reads:** The [request size limit](#request-size-limits) applies to each message, not the entire input stream.
 
 **Graceful shutdown:** On EOF or Ctrl+C/SIGTERM, the server saves both content and definition indexes to disk via `save_indexes_on_shutdown()`. This preserves incremental watcher updates that were only held in memory.
 
@@ -544,4 +553,6 @@ If the server is processing a long query (e.g., `xray_callers` with depth=10), i
 
 ### Request Size Limits
 
-Each stdin read is capped at 10 MB via `.take(MAX_REQUEST_SIZE)`. Oversized requests are drained (bounded 8KB reads until newline) and skipped with an error log. This prevents OOM from a malicious or buggy client.
+The server and shared proxy accept up to 10 MiB per request, including the newline. They read at most one extra byte to detect overflow before decoding UTF-8. If that byte is the newline, the next read starts a new request. Otherwise they discard bytes through the newline or EOF in chunks of at most 8 KiB, so a split UTF-8 character cannot interrupt recovery. If another 64 MiB passes without a newline, the session ends rather than reading indefinitely.
+
+The standalone server logs and skips the oversized request. The shared proxy reports `-32600` with a null ID. Neither requires reconnecting after a successful discard.

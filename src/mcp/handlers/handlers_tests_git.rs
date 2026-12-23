@@ -286,6 +286,122 @@ fn test_git_history_cached_direct_path_contract() {
 
 
 #[test]
+fn test_git_diff_preserves_merge_only_and_multiple_path_records() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    let git = |args: &[&str]| crate::git::git_in(&repo, args);
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-qm", "base"]);
+    git(&["checkout", "-qb", "side"]);
+    git(&["commit", "--allow-empty", "-qm", "side"]);
+    git(&["checkout", "-q", "main"]);
+    git(&["merge", "--no-ff", "--no-commit", "side"]);
+    std::fs::write(repo.join("merged.txt"), "merge-only\n").unwrap();
+    commit_fixture(&repo, "Fixture", "fixture@example.com", "merge");
+    std::fs::create_dir_all(repo.join("folder/sub")).unwrap();
+    std::fs::write(repo.join("folder/one"), "one\n").unwrap();
+    std::fs::write(repo.join("folder/sub/two"), "two\n").unwrap();
+    std::fs::write(repo.join("folder/sub/three"), "three\n").unwrap();
+    std::fs::write(repo.join("folder/sub/other"), "unrelated\n").unwrap();
+    commit_fixture(&repo, "Fixture", "fixture@example.com", "directory");
+    git(&["mv", "folder/one", "folder/sub/one"]);
+    std::fs::write(repo.join("folder/sub/two"), "edited\n").unwrap();
+    commit_fixture(&repo, "Fixture", "fixture@example.com", "internal move");
+    git(&["rm", "-qr", "folder"]);
+    std::fs::write(repo.join("folder"), "replacement\n").unwrap();
+    commit_fixture(&repo, "Fixture", "fixture@example.com", "replace");
+    git(&["mv", "folder", "final.txt"]);
+    commit_fixture(&repo, "Fixture", "fixture@example.com", "move replacement");
+    git(&["mv", "final.txt", "[id].ts"]);
+    commit_fixture(&repo, "Fixture", "fixture@example.com", "bracketed name");
+
+    let ctx = make_fixture_ctx(&repo);
+    let query = |file| dispatch_git_json(&ctx, "xray_git_diff", json!({
+        "repo": repo.to_string_lossy(), "file": file,
+    }));
+    let merged = query("merged.txt");
+    assert_eq!(history_messages(&merged), ["merge"]);
+    assert!(merged["commits"][0]["patch"].as_str().unwrap().contains("+merge-only"));
+    let replaced = query("[id].ts");
+    assert_eq!(history_messages(&replaced), ["bracketed name", "move replacement", "replace", "internal move", "directory"]);
+    assert!(replaced["commits"][2]["patch"].as_str().unwrap().contains("+replacement"));
+    let directory = replaced["commits"][4]["patch"].as_str().unwrap();
+    assert!(directory.contains("+one") && directory.contains("+two"));
+    let filtered = dispatch_git_json(&ctx, "xray_git_diff", json!({
+        "repo": repo.to_string_lossy(), "file": if cfg!(windows) { r".\[id].ts" } else { "./[id].ts" },
+        "message": "internal move",
+    }));
+    let patch = filtered["commits"][0]["patch"].as_str().unwrap();
+    assert_eq!(replaced["commits"][3]["patch"], patch);
+    assert!(patch.contains("rename from folder/one"), "{patch}");
+    assert!(patch.contains("rename to folder/sub/one") && patch.contains("+edited"));
+    assert!(!patch.contains("new file mode"));
+    let glob = dispatch_git_json(&ctx, "xray_git_diff", json!({
+        "repo": repo.to_string_lossy(), "file": "folder/sub/t*", "message": "directory",
+    }));
+    let matches = glob["commits"][0]["patch"].as_str().unwrap();
+    assert!(matches.contains("+two") && matches.contains("+three") && !matches.contains("+unrelated"));
+}
+
+#[test]
+fn test_git_diff_uses_historical_paths_across_renames_and_copy() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    run_fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    let commit = |subject| commit_fixture(&repo, "Fixture", "fixture@example.com", subject);
+    std::fs::write(repo.join("old name.txt"), "initial\n").unwrap();
+    std::fs::write(repo.join("stable.txt"), "unchanged path\n").unwrap();
+    commit("create");
+    std::fs::write(repo.join("old name.txt"), "before moves\n").unwrap();
+    std::fs::write(repo.join("other.txt"), "unrelated sentinel\n").unwrap();
+    commit("early edit");
+    run_fixture_git(&repo, &["mv", "old name.txt", "middle.txt"]);
+    commit("first move");
+    std::fs::write(repo.join("middle.txt"), "between moves\n").unwrap();
+    commit("middle edit");
+    run_fixture_git(&repo, &["mv", "middle.txt", "source.txt"]);
+    commit("second move");
+    std::fs::copy(repo.join("source.txt"), repo.join("final.txt")).unwrap();
+    std::fs::write(repo.join("source.txt"), "independent source edit\n").unwrap();
+    commit("copy");
+    std::fs::write(repo.join("final.txt"), "after copy\n".repeat(250)).unwrap();
+    commit("last edit");
+    let followed = crate::git::git_in(&repo, &["log", "--follow", "--format=", "--name-status", "--", "final.txt"]);
+    assert!(followed.contains("C100\tsource.txt\tfinal.txt"), "{followed}");
+
+    let ctx = make_fixture_ctx(&repo);
+    let query = |file: &str, mut args: Value| {
+        args["repo"] = json!(repo.to_string_lossy());
+        args["file"] = json!(file);
+        dispatch_git_json(&ctx, "xray_git_diff", args)
+    };
+    let result = query("final.txt", json!({}));
+    assert_followed_history_contract(&result);
+    assert_eq!(result["summary"]["file"], "final.txt");
+    assert_eq!(history_messages(&result), [
+        "last edit", "copy", "second move", "middle edit", "first move", "early edit", "create",
+    ]);
+    let patch = |i: usize| result["commits"][i]["patch"].as_str().unwrap();
+    assert!(patch(5).contains("+++ b/old name.txt"), "{}", patch(5));
+    assert!(patch(5).contains("-initial") && patch(5).contains("+before moves"));
+    assert!(patch(6).contains("--- /dev/null") && patch(6).contains("+initial"));
+    assert!(patch(4).contains("rename from old name.txt") && patch(4).contains("rename to middle.txt"));
+    assert!(patch(3).contains("+++ b/middle.txt") && patch(3).contains("+between moves"));
+    assert!(patch(2).contains("rename from middle.txt") && patch(2).contains("rename to source.txt"));
+    assert!(patch(1).contains("copy from source.txt") && patch(1).contains("copy to final.txt"));
+    assert!(patch(0).contains("+++ b/final.txt") && patch(0).contains("+after copy"));
+    assert_eq!(patch(0).lines().count(), 201);
+    assert!(patch(0).ends_with("(truncated at 200 lines)"));
+    for unwanted in ["unrelated sentinel", "independent source edit", "unchanged path"] {
+        assert!(!result["commits"].to_string().contains(unwanted));
+    }
+    let filtered = query("final.txt", json!({"message": "early edit", "maxResults": 1}));
+    assert_eq!(filtered["commits"][0], result["commits"][5]);
+    let stable = query("stable.txt", json!({}));
+    assert!(stable["commits"][0]["patch"].as_str().unwrap().contains("+unchanged path"));
+}
+
+#[test]
 fn test_git_history_and_diff_filter_after_following_rename() {
     let temp = tempfile::TempDir::new().unwrap();
     let repo = crate::canonicalize_test_root(temp.path());
@@ -633,6 +749,67 @@ fn test_git_cache_is_scoped_to_workspace_repo() {
         .as_str()
         .unwrap_or("")
         .contains("cache"));
+}
+
+#[test]
+fn test_git_activity_counts_both_paths_of_renames() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    run_fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    let commit = |when: &str, message: &str| {
+        run_fixture_git(&repo, &["add", "-A"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_DATE", when)
+            .env("GIT_COMMITTER_DATE", when)
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                "commit", "-q", "-m", message])
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    std::fs::write(repo.join("old.txt"), "original\n").unwrap();
+    std::fs::write(repo.join("removed.txt"), "removed\n").unwrap();
+    commit("2026-01-10T12:00:00Z", "add");
+    run_fixture_git(&repo, &["mv", "old.txt", "middle.txt"]);
+    commit("2026-02-10T12:00:00Z", "first rename");
+    run_fixture_git(&repo, &["mv", "middle.txt", "new.txt"]);
+    commit("2026-02-11T12:00:00Z", "second rename");
+    run_fixture_git(&repo, &["rm", "removed.txt"]);
+    commit("2026-02-12T12:00:00Z", "remove");
+
+    let expected: &[(&str, &[&str])] = &[
+        ("old.txt", &["first rename"]),
+        ("middle.txt", &["second rename", "first rename"]),
+        ("removed.txt", &["remove"]),
+    ];
+    for renames in ["true", "false"] {
+        run_fixture_git(&repo, &["config", "diff.renames", renames]);
+        let ctx = make_fixture_ctx(&repo);
+        for (no_cache, source) in [(false, "git-cache"), (true, "git-cli")] {
+            for deleted_only in [true, false] {
+                let mut args = json!({"repo": repo, "from": "2026-02-01", "noCache": no_cache});
+                let mut paths = expected.to_vec();
+                if deleted_only {
+                    args["includeDeleted"] = json!(true);
+                } else {
+                    paths.push(("new.txt", &["second rename"]));
+                }
+                let out = dispatch_git_json(&ctx, "xray_git_activity", args);
+                let files = out["activity"].as_array().unwrap();
+                assert_eq!(out["summary"]["source"], source);
+                assert_eq!(files.len(), paths.len(), "diff.renames={renames}: {out}");
+                assert_eq!(out["summary"]["filesChanged"], paths.len());
+                assert_eq!(out["summary"]["totalEntries"], if deleted_only { 4 } else { 5 });
+                for (path, messages) in paths {
+                    let file = files.iter().find(|f| f["path"] == path).unwrap();
+                    assert_eq!(file["commitCount"], messages.len(), "{out}");
+                    if no_cache {
+                        assert_eq!(history_messages(file), messages);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// xray_git_activity with populated cache returns activity from cache.

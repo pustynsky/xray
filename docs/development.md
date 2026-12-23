@@ -74,6 +74,15 @@ Test files are split by language module to stay maintainable. See [Architecture]
 | Property tests | Tokenizer invariants, posting roundtrip, index consistency, TF-IDF ordering |
 | Benchmarks | Tokenizer throughput, index lookup latency, TF-IDF scoring, regex scan |
 
+## CI validation
+
+Pull requests with ordinary Rust source or test changes run Windows and Linux
+tests and Linux Clippy. Parser/feature-sensitive Rust, installer script,
+dependency, or CI changes also run Windows Clippy, MCP setup, feature-matrix,
+dependency audit, and license checks. Documentation-only changes run the CI
+policy tests. Pushes to `main` run the core checks; the complete suite runs
+weekly and can also be started manually from GitHub Actions.
+
 ## Dependencies
 
 | Crate | Purpose |

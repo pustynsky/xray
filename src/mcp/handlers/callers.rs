@@ -4033,8 +4033,7 @@ fn collect_sql_call_site_postings(
 }
 
 /// Collect all (file_id, line_start) pairs for method definitions matching `method_lower`.
-/// These represent definition sites that should be excluded from caller results
-/// (a method's own definition line is not a call site).
+/// A declaration alone is not evidence of a call.
 fn collect_definition_locations(
     def_idx: &DefinitionIndex,
     method_lower: &str,
@@ -4627,6 +4626,7 @@ impl CallerTreeBuilder<'_> {
                 extension.eq_ignore_ascii_case("ts") || extension.eq_ignore_ascii_case("tsx")
             });
             let is_rust = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("rs"));
+            let is_csharp = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("cs"));
             if !parent_file_matches && !is_typescript { continue; }
 
             let find_file = || {
@@ -4643,7 +4643,9 @@ impl CallerTreeBuilder<'_> {
             for &line in &posting.lines {
                 if caller_map.len() >= collection_limit { break; }
 
-                if definition_locations.contains(&(def_fid, line)) { continue; }
+                // A C# overload can forward on its declaration line: Run() => Run(1).
+                let on_declaration = definition_locations.contains(&(def_fid, line));
+                if on_declaration && !is_csharp { continue; }
 
                 let find_caller = || find_containing_method(self.ctx.def_idx, def_fid, line)
                     .map(|(_, _, _, di)| di);
@@ -4674,6 +4676,7 @@ impl CallerTreeBuilder<'_> {
                 if !parent_file_matches { continue; }
                 let requires_call_site_validation = root_definition.is_some()
                     || parent_class.is_some()
+                    || on_declaration
                     || is_sql
                     || is_typescript
                     || is_rust;
@@ -5963,12 +5966,18 @@ fn resolve_call_site_for_graph_with_evidence(
         structured.retain(|&(id, method)| static_owner_matches(id, method));
     }
 
-    let applicable: Vec<_> = structured.iter().copied()
+    let mut applicable: Vec<_> = structured.iter().copied()
         .filter(|(_, callable)| {
             csharp_static_form_is_possible(def_idx, call, callable, shape)
                 && csharp_candidate_applies(def_idx, callable, shape)
         })
         .collect();
+    csharp_keep_converting_overloads(
+        def_idx, shape, &structured, &mut applicable, false,
+        |candidate, callable| {
+            csharp_converting_call_applies(def_idx, call, caller_def_idx, candidate, callable, shape)
+        },
+    );
     let owner_matches: Vec<_> = applicable.iter()
         .filter(|(candidate, callable)| {
             csharp_receiver_matches(
@@ -6545,13 +6554,22 @@ fn csharp_resolve_extension_call_with(
     owner_matches: &[u32],
     argument_types: CSharpArgumentTypes,
 ) -> Option<CSharpCallResolution> {
-    let extensions: Vec<_> = structured.iter().copied()
+    let mut extensions: Vec<_> = structured.iter().copied()
         .filter(|(_, callable)| {
             csharp_extension_arguments_apply(def_idx, callable, shape, argument_types)
         })
         .collect();
     if extensions.is_empty() {
         return None;
+    }
+    if argument_types == CSharpArgumentTypes::Equal {
+        csharp_keep_converting_overloads(
+            def_idx, shape, structured, &mut extensions, true,
+            |candidate, callable| {
+                csharp_extension_arguments_apply(def_idx, callable, shape, CSharpArgumentTypes::MayConvert)
+                    && csharp_may_be_accessible(def_idx, caller_def_idx, candidate, callable)
+            },
+        );
     }
 
     let mut proven = shape.receiver_form == CSharpReceiverForm::Value;
@@ -6737,12 +6755,63 @@ fn csharp_argument_converts(def_idx: &DefinitionIndex, argument: &str, parameter
 }
 
 fn csharp_argument_may_convert(argument: &str, parameter: &str) -> bool {
+    if parameter.ends_with("[]") && super::csharp_receiver_types::is_predefined_type(argument) {
+        return false;
+    }
     argument == parameter
         || parameter == "System.Object"
         || !super::csharp_receiver_types::is_predefined_type(argument)
         || !super::csharp_receiver_types::is_predefined_type(parameter)
         || super::csharp_receiver_types::is_implicit_numeric_conversion(argument, parameter)
         || super::csharp_receiver_types::is_constant_numeric_conversion(argument, parameter)
+}
+
+// An exact match on the known arguments wins only if it also accepts the
+// same unknown arguments. Otherwise a conversion may be the only viable call.
+fn csharp_keep_converting_overloads<'a>(
+    def_idx: &DefinitionIndex,
+    shape: &CSharpCallSiteShape,
+    structured: &[(u32, &'a CSharpCallableRecord)],
+    applicable: &mut Vec<(u32, &'a CSharpCallableRecord)>,
+    extension: bool,
+    accepts: impl Fn(u32, &CSharpCallableRecord) -> bool,
+) {
+    if applicable.is_empty() || applicable.len() == structured.len()
+        || !shape.arguments.iter().any(|arg| arg.ty == CSharpTypeEvidence::Unknown)
+        || !shape.arguments.iter().any(|arg| matches!(arg.ty, CSharpTypeEvidence::Exact(_)))
+    {
+        return;
+    }
+    let owner = |id, method: &CSharpCallableRecord| {
+        if extension {
+            (method.parameters[0].ty, None, None)
+        } else {
+            (method.qualified_parent, method.explicit_interface, csharp_candidate_owner_is_generic(def_idx, id))
+        }
+    };
+    let unknown_bindings = |method: &CSharpCallableRecord| {
+        let parameters = &method.parameters[usize::from(extension)..];
+        shape.arguments.iter().enumerate()
+            .filter(|(_, arg)| arg.ty == CSharpTypeEvidence::Unknown)
+            .map(|(index, arg)| {
+                if let Some(name) = arg.name {
+                    parameters.iter().find(|p| csharp_same_identifier(def_idx, p.name, name))
+                } else {
+                    parameters.get(index).or_else(|| parameters.last().filter(|p| p.is_params))
+                }.map(|p| (p.ty, p.is_params))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut exact = HashMap::new();
+    for &(id, method) in applicable.iter() {
+        exact.entry(owner(id, method)).or_insert_with(HashSet::new).insert(unknown_bindings(method));
+    }
+    applicable.extend(structured.iter().copied().filter(|&(id, method)| {
+        accepts(id, method)
+            && exact.get(&owner(id, method)).is_some_and(|bindings| {
+                !bindings.contains(&unknown_bindings(method))
+            })
+    }));
 }
 
 fn csharp_candidate_applies(
@@ -6842,7 +6911,8 @@ fn csharp_arguments_apply(
                 };
                 let element_type = parameter_type.strip_suffix("[]")
                     .filter(|_| parameter.is_params);
-                if !accepts(parameter_type) && !element_type.is_some_and(accepts) {
+                let must_expand = element_type.is_some() && shape.arguments.len() > parameters.len();
+                if (must_expand || !accepts(parameter_type)) && !element_type.is_some_and(accepts) {
                     return false;
                 }
                 params_expanded |= parameter.is_params;
