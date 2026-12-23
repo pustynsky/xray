@@ -2,7 +2,8 @@
 
 use super::*;
 use super::parser_typescript::parse_typescript_definitions_with_components;
-use super::parser_csharp::parse_csharp_definitions;  // needed for test_ts_csharp_callers_still_work
+#[cfg(feature = "lang-csharp")]
+use super::parser_csharp::parse_csharp_definitions;
 use std::path::PathBuf;
 
 fn parse_typescript_for_test(
@@ -1073,6 +1074,7 @@ fn test_ts_class_field_type() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_ts_csharp_callers_still_work() {
     let source = r#"
 public class NotificationService {

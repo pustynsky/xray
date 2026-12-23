@@ -250,6 +250,19 @@ jobs:
       # --locked -- -D warnings`) after gating those items with `#[cfg(...)]`.
       - name: cargo check ${{ matrix.features }}
         run: cargo check --workspace ${{ matrix.features }} --locked
+      - name: Check test targets
+        run: cargo check --workspace --tests ${{ matrix.features }} --locked
+      - name: Verify parser availability
+        shell: pwsh
+        run: |
+          $output = cargo test --locked --bin xray ${{ matrix.features }} feature_matrix_ -- --format pretty --color never
+          $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($name in 'feature_matrix_missing_index', 'feature_matrix_parser_availability') {
+            if (-not ($output -cmatch "^test .*::${name} \.\.\. ok$")) {
+              throw "Required test did not pass: $name"
+            }
+          }
 
   audit:
     name: cargo audit

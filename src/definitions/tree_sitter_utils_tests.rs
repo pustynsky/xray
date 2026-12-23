@@ -1,8 +1,11 @@
 #![allow(clippy::field_reassign_with_default)] // tests prefer mutate-after-default for readability
-use super::{node_text, find_child_by_kind, find_descendant_by_kind, find_child_by_field};
+#[cfg(feature = "lang-csharp")]
+use super::{node_text, find_child_by_field};
+#[cfg(any(feature = "lang-csharp", feature = "lang-typescript"))]
+use super::{find_child_by_kind, find_descendant_by_kind};
 
 /// Helper: parse a C# snippet and return the root node + source bytes.
-/// Uses the C# grammar since it's a default feature.
+#[cfg(feature = "lang-csharp")]
 fn parse_csharp_snippet(source: &str) -> (tree_sitter::Tree, Vec<u8>) {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into())
@@ -12,6 +15,7 @@ fn parse_csharp_snippet(source: &str) -> (tree_sitter::Tree, Vec<u8>) {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_node_text_basic() {
     let source = "class UserService {}";
     let (tree, bytes) = parse_csharp_snippet(source);
@@ -20,6 +24,7 @@ fn test_node_text_basic() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_find_child_by_kind_found() {
     let source = "class UserService {}";
     let (tree, _bytes) = parse_csharp_snippet(source);
@@ -29,6 +34,7 @@ fn test_find_child_by_kind_found() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_find_child_by_kind_not_found() {
     let source = "class UserService {}";
     let (tree, _bytes) = parse_csharp_snippet(source);
@@ -38,6 +44,7 @@ fn test_find_child_by_kind_not_found() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_find_descendant_by_kind_found() {
     let source = "class UserService { void Process() { int x = 1; } }";
     let (tree, _bytes) = parse_csharp_snippet(source);
@@ -47,6 +54,7 @@ fn test_find_descendant_by_kind_found() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_find_descendant_by_kind_not_found() {
     let source = "class UserService {}";
     let (tree, _bytes) = parse_csharp_snippet(source);
@@ -56,6 +64,7 @@ fn test_find_descendant_by_kind_not_found() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_find_child_by_field_found() {
     let source = "class UserService {}";
     let (tree, bytes) = parse_csharp_snippet(source);
@@ -67,6 +76,7 @@ fn test_find_child_by_field_found() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_find_child_by_field_not_found() {
     let source = "class UserService {}";
     let (tree, _bytes) = parse_csharp_snippet(source);
@@ -79,6 +89,7 @@ fn test_find_child_by_field_not_found() {
 // ─── walk_code_stats config-driven tests ────────────────────────
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_walk_code_stats_csharp_config_if_else() {
     // Verify the unified walk_code_stats produces correct metrics for C#
     // using CSHARP_CODE_STATS_CONFIG (regression test for the data-driven refactoring).
@@ -114,6 +125,7 @@ void Process(int x) {
 }
 
 #[test]
+#[cfg(feature = "lang-typescript")]
 fn test_walk_code_stats_typescript_config_arrow_function() {
     // Verify that TypeScript lambda_nodes (arrow_function) are counted correctly
     let mut parser = tree_sitter::Parser::new();
@@ -136,6 +148,7 @@ fn test_walk_code_stats_typescript_config_arrow_function() {
 }
 
 #[test]
+#[cfg(feature = "lang-csharp")]
 fn test_walk_code_stats_depth_guard_caps_recursion() {
     // TSU-004 regression: a pathologically deep AST must not blow the worker
     // thread stack via unbounded `walk_code_stats` recursion. We cannot assert
