@@ -341,7 +341,7 @@ fn test_find_def_index_meta_rejects_extension_mismatch() {
 
 #[test]
 fn test_definition_index_version_is_pinned() {
-    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 17);
+    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 18);
 }
 
 fn parser_reuse_save_cache(index: &DefinitionIndex, base: &std::path::Path, sharded: bool, sidecar: bool) {
@@ -785,6 +785,36 @@ fn test_remove_file_definitions_clears_empty_file_ids() {
         idx.empty_file_ids
     );
     assert_eq!(idx.empty_file_ids[0].0, 1, "unrelated file_id must remain");
+}
+
+#[cfg(feature = "lang-csharp")]
+#[test]
+fn test_csharp_generic_comments_preserve_identity_after_update_and_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let file = root.join("Worker.cs");
+    let mut index = DefinitionIndex {
+        root: root.to_string_lossy().to_string(),
+        format_version: crate::definitions::DEFINITION_INDEX_VERSION,
+        extensions: vec!["cs".to_string()],
+        ..Default::default()
+    };
+    let source = "class Worker { void Run<T>(int value) {} void Go() => Run<int>(1); }";
+    std::fs::write(&file, source).unwrap();
+    crate::definitions::update_file_definitions(&mut index, &file);
+    let id = index.csharp_semantics.symbol_id_for_definition(index.name_index["run"][0]).unwrap();
+
+    let edited = source.replace("<T>", "<T // parameter\n>").replace("<int>", "<int /* type */>");
+    std::fs::write(&file, edited).unwrap();
+    crate::definitions::update_file_definitions(&mut index, &file);
+    let base = root.join("index");
+    save_definition_index(&index, &base).unwrap();
+    let loaded = load_definition_index(&index.root, "cs", &base).unwrap();
+    let run = loaded.csharp_semantics.callable_for_definition(loaded.name_index["run"][0]).unwrap();
+    assert_eq!(run.generic_arity, 1);
+    assert_eq!(run.symbol_id, id);
+    let call = loaded.csharp_semantics.call_shape(loaded.name_index["go"][0], 0).unwrap();
+    assert_eq!(call.method_generic_arity, Some(1));
 }
 
 #[cfg(feature = "lang-csharp")]
