@@ -1593,6 +1593,30 @@ fn test_grep_args_respect_git_exclude_flag_set() {
 }
 
 #[test]
+fn serve_rejects_invalid_options() {
+    use clap::{Parser, error::ErrorKind};
+    for (options, kind) in [
+        (["--standalone", "--internal-backend"], ErrorKind::ArgumentConflict),
+        (["--max-response-kb", "invalid"], ErrorKind::ValueValidation),
+    ] {
+        let error = Cli::try_parse_from(["xray", "serve"].into_iter().chain(options)).unwrap_err();
+        assert_eq!(error.kind(), kind, "{error}");
+    }
+}
+
+#[test]
+fn serve_accepts_standalone_with_numeric_budget() {
+    use clap::Parser;
+    for (value, expected) in [("16", 16), ("17", 17)] {
+        let cli = Cli::try_parse_from(["xray", "serve", "--standalone", "--max-response-kb", value]).unwrap();
+        let Commands::Serve(args) = cli.command else { panic!("expected serve") };
+        assert!(args.standalone);
+        assert!(!args.internal_backend);
+        assert_eq!(args.max_response_kb, expected);
+    }
+}
+
+#[test]
 fn test_serve_args_respect_git_exclude_default_false() {
     use clap::Parser;
     let args = super::args::ServeArgs::try_parse_from(["xray"]).unwrap();
