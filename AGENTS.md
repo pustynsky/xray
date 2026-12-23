@@ -10,6 +10,12 @@
   for required checks by surface. During iteration, run the smallest tests that
   can catch the regression. Run all required checks on the candidate patch before
   review, not after every edit. These examples do not expand agent permissions.
+- Keep edits separate from builds and tests. Inspect the completed diff before
+  validation; if a tool call is interrupted, check the worktree before retrying.
+  Repeat a check only after relevant source, configuration, or test changes.
+- Reuse a release binary for functional comparisons on the same revision and
+  build configuration. Rebuild when either changes or when measuring a new
+  release-specific behavior or performance.
 - Match local style by hand. Never run or recommend `cargo fmt` or `rustfmt`,
   including check modes: the repository hook rejects them to avoid unrelated churn.
 - For user-facing changes, update `CHANGELOG.md` and run
@@ -22,6 +28,8 @@
   tests and documentation.
 - `xray-code-reviewer`: Rust, Cargo, MCP/CLI, other documentation, configuration
   and CI, including agent and skill definitions.
+- Launch reviewers and actors in background mode when follow-up may be needed;
+  synchronous agents cannot be resumed with `write_agent`.
 - For mixed changes assign disjoint scopes to both. Report each verdict and gaps;
   reuse unchanged coverage. The [review instructions](.github/instructions/review-agent.instructions.md)
   specify when independent review is required.

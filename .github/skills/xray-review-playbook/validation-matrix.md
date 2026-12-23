@@ -11,6 +11,9 @@ Once required checks pass, repeat only after relevant changes or new evidence.
   early if a failure is unexplained or the impact cannot be isolated. For example,
   compare caller results with the debug CLI; use a release build for performance
   measurements, release-specific behavior or an explicit release requirement.
+  Keep source edits separate from long-running checks, and repeat checks only
+  after a relevant source, configuration, or test change. Reuse a release binary
+  for functional comparisons on the same revision and build configuration.
 - **Before review:** run every applicable gate below on the candidate patch.
   After a correction, rerun affected checks and apply the evidence rules below
   before reusing results. Local checks never replace required CI on the latest head.
