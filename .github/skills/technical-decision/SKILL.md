@@ -17,12 +17,13 @@ publication, or starting a queue. Only the calling workflow can resume execution
 - **Deep**: three separate agents, one per role below. An explicit request for
   all three independent actors always selects Deep.
 - **Adaptive** (before implementing any fix or feature, alone or in a queue): use
-  the highest applicable risk for the unit, including grouped issues. Record the choice and why. Reviewers are separate.
+  the highest applicable risk for the unit, including grouped issues. Record the
+  choice and why. Reviewers are separate.
 
 | Adaptive scope | Independent actors |
 | --- | --- |
-| Mechanical correction such as a typo with no behavior change | None; coordinator verifies the correction |
-| Local parser fix or performance improvement within an existing contract | Architect and QA |
+| Typo, comment or formatting correction; a refactoring is not mechanical | None; coordinator verifies the correction |
+| Local fix, refactoring or performance improvement within an existing contract | Architect and QA |
 | Public behavior or contract change, MCP schema, persisted index, installer, architecture, uncertain impact or departure from the agreed contract | Deep |
 
 Use Deep for ambiguous boundaries. A local fix restoring documented parser

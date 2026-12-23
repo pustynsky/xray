@@ -13,10 +13,13 @@ and new feature, including a single request made in chat:
    changes the risk or the contract, update the decision before continuing.
 3. **Get an independent review** of the final diff, following
    [review routing](#review-routing), before publishing or reporting completion.
+   Corrections from review or CI stay under the same decision unless they change
+   the risk or the contract.
 
 User approval to implement does not replace step 1. Only the mechanical
 corrections defined in that skill skip the actors. If you started without them,
-say so, stop editing and run step 1 without showing the actors your draft.
+say so and stop editing. Keep the draft in a separate worktree and run step 1
+against the clean base revision without showing it to the actors.
 These steps bind the coordinating assistant; actors and reviewers must not start
 other agents.
 
