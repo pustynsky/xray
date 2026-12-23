@@ -260,18 +260,19 @@ fn test_protocol_trace_uses_raw_tools_call_before_validation() {
     assert_eq!(protocol_field(&fields, "name"), "xray_grep");
 }
 
+fn server_replies(mut reader: impl BufRead) -> Vec<Value> {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = make_ctx();
+    ctx.index_base = tmp.path().to_path_buf();
+    let mut output = Vec::new();
+    run_server_with_io(ctx, &mut reader, &mut output, false);
+    String::from_utf8(output).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
 #[test]
 fn test_run_server_with_io_recovers_after_json_rpc_errors() {
-    let run = |lines: &[&str]| -> Vec<Value> {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut ctx = make_ctx();
-        ctx.index_base = tmp.path().to_path_buf();
-        let mut reader = std::io::Cursor::new(lines.join("\n") + "\n");
-        let mut output = Vec::new();
-        run_server_with_io(ctx, &mut reader, &mut output, false);
-        String::from_utf8(output).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).collect()
-    };
+    let run = |lines: &[&str]| server_replies(io::Cursor::new(lines.join("\n") + "\n"));
     let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
     let ping = r#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#;
     let pong = json!({"jsonrpc": "2.0", "id": 77, "result": {}});
@@ -295,6 +296,42 @@ fn test_run_server_with_io_recovers_after_json_rpc_errors() {
         "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be \"2.0\", got \"1.0\""}
     }));
     assert_eq!(responses[2], pong);
+}
+
+#[test]
+fn oversized_request_preserves_following_pings() {
+    const CAP: usize = 10 * 1024 * 1024;
+    let pong = |id| json!({"jsonrpc": "2.0", "id": id, "result": {}});
+    let suffix = "\"}}\n";
+    for (offset, scalar) in [
+        (CAP - suffix.len(), ""),
+        (CAP + 2 - suffix.len(), ""),
+        (CAP + 1 - suffix.len(), ""),
+        (CAP, "\u{20ac}"),
+        (CAP + 8192, "\u{20ac}"),
+    ] {
+        let mut input = br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"padding":""#.to_vec();
+        input.resize(offset, b'x');
+        input.extend_from_slice(scalar.as_bytes());
+        input.extend_from_slice(suffix.as_bytes());
+        let size = input.len();
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\"}\n");
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"ping\"}\n");
+        let mut expected = vec![pong(77), pong(88)];
+        if size == CAP { expected.insert(0, pong(1)); }
+        assert_eq!(server_replies(io::Cursor::new(input)), expected, "wire bytes: {size}");
+    }
+}
+
+#[test]
+fn oversized_request_stops_at_eof_or_drain_limit() {
+    let prefix = 10 * 1024 * 1024 + 1;
+    let drain = 64 * 1024 * 1024;
+    for (length, remaining) in [(prefix + 17, 0), (prefix + drain + 1, 1)] {
+        let mut reader = io::BufReader::new(io::repeat(b'x')).take(length);
+        assert!(server_replies(&mut reader).is_empty());
+        assert_eq!(reader.limit(), remaining);
+    }
 }
 
 #[test]

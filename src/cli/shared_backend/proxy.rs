@@ -1,4 +1,5 @@
 use super::{Configuration, InitializedSession, MAX_INPUT_CHUNK, POLL, STARTUP_TIMEOUT, ServeArgs, Stream, Workspace, connect_or_start_until, platform, retryable, send_payload};
+use crate::mcp::server::{MAX_REQUEST_BYTES, drain_oversized_request};
 use interprocess::local_socket::traits::Stream as _;
 use serde_json::{Value, json};
 use std::{
@@ -7,8 +8,6 @@ use std::{
     thread,
     time::Instant,
 };
-
-const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
 
 enum Event {
     Input(io::Result<Option<String>>),
@@ -22,22 +21,14 @@ struct Pending {
 }
 
 fn read_client_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    let size = reader.by_ref().take(MAX_REQUEST_BYTES as u64 + 1).read_line(&mut line)?;
+    let mut line = Vec::new();
+    let size = reader.by_ref().take(MAX_REQUEST_BYTES as u64 + 1).read_until(b'\n', &mut line)?;
     if size == 0 { return Ok(None); }
     if size > MAX_REQUEST_BYTES {
-        let mut drained = 0;
-        while !line.ends_with('\n') {
-            line.clear();
-            let size = reader.by_ref().take(8192).read_line(&mut line)?;
-            if size == 0 { break; }
-            drained += size;
-            if drained > 64 * 1024 * 1024 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Oversized MCP request exceeded drain limit"));
-            }
-        }
+        drain_oversized_request(reader, &mut line)?;
         return Ok(Some(String::new()));
     }
+    let mut line = String::from_utf8(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if !line.ends_with('\n') { line.push('\n'); }
     Ok(Some(line))
 }
@@ -267,12 +258,15 @@ mod tests {
 
     #[test]
     fn oversized_client_line_does_not_discard_following_request() {
-        let mut input = vec![b'x'; MAX_REQUEST_BYTES + 128];
-        input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
-        let mut reader = io::Cursor::new(input);
-        assert_eq!(read_client_line(&mut reader).unwrap(), Some(String::new()));
-        let next: Value = serde_json::from_str(&read_client_line(&mut reader).unwrap().unwrap()).unwrap();
-        assert_eq!(next["id"], 2);
+        for (extra, tail) in [(128, ""), (0, ""), (0, "\u{20ac}"), (8192, "\u{20ac}")] {
+            let mut input = vec![b'x'; MAX_REQUEST_BYTES + extra];
+            input.extend_from_slice(tail.as_bytes());
+            input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+            let mut reader = io::Cursor::new(input);
+            assert_eq!(read_client_line(&mut reader).unwrap(), Some(String::new()));
+            let next: Value = serde_json::from_str(&read_client_line(&mut reader).unwrap().unwrap()).unwrap();
+            assert_eq!(next["id"], 2);
+        }
     }
 
     #[test]
