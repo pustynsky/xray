@@ -12,9 +12,10 @@ and new feature, including a single request made in chat:
 2. **Implement the agreed decision** with regression tests. If new evidence
    changes the risk or the contract, update the decision before continuing.
 3. **Get acceptance from QA and Product** on the working patch and its validation
-   evidence when it changes public behavior or departs from the agreed decision.
+   evidence when it changes public behavior or departs from the agreed contract.
    Follow [Post-Implementation Acceptance](.github/skills/autonomous-fixes/SKILL.md#post-implementation-acceptance).
-   Otherwise state why it is not needed.
+   That section also applies outside a queue; the rest of that skill does not.
+   Otherwise state why acceptance is not needed.
 4. **Get an independent review** of the final diff, following
    [review routing](#review-routing), before publishing or reporting completion.
    Corrections from review or CI stay under the same decision unless they change
@@ -23,7 +24,7 @@ and new feature, including a single request made in chat:
 User approval to implement does not replace step 1. Only the mechanical
 corrections defined in that skill skip the actors. If you started without them,
 say so and stop editing. Keep the draft in a separate worktree and run step 1
-against the clean base revision without showing it to the actors.
+against the clean base revision without showing the draft to the actors.
 These steps bind the coordinating assistant; actors and reviewers must not start
 other agents.
 
