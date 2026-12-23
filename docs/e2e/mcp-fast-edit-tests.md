@@ -312,7 +312,7 @@ Tests for file name search (`xray_fast`) and file editing (`xray_edit`) MCP tool
 
 **Expected:**
 
-- All files modified atomically (transactional: if any fails, none are written)
+- Validation and edit errors leave all destinations unchanged. A failure during sequential replacement can leave some files changed.
 - `paths` + `path` together → error
 - More than 20 paths → error
 

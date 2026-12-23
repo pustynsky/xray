@@ -143,7 +143,7 @@ Tests for MCP server protocol, async startup, graceful shutdown, LZ4 compression
   - addresses READ, SEARCH, EDIT operations separately inside Q2
 - The pre-flight block contains an `ENFORCEMENT` clause stating `omitting the <thinking> block before a built-in call is itself a violation`
 - The pre-flight block contains a `SELF-AUDIT HOOK` for post-call recovery
-- `COST REALITY` includes the 8-block example: `8 SEARCH/REPLACE blocks` vs `xray_edit(8 edits)` → `8x fewer round-trips`, `atomic rollback`, and an explicit note that `xray_edit does NOT care about --ext for editing`
+- `xray_edit` instructions explain that editing is independent of indexed extensions and batches are best effort. Check destinations, reported committed paths and retained backups before retrying.
 - `ANTI-PATTERNS` contains the extension-based edit-tool entry: `NEVER choose a built-in edit tool based on file extension`
 - All three operation rules (READ / SEARCH / EDIT) continue to use `NEVER` at symmetric severity:
   - READ: `NEVER READ .{ext} FILES DIRECTLY`

@@ -10,6 +10,10 @@
   a different overload while keeping uncertain matches (#610). Calls through
   a base class no longer resolve to a method that hides it with `new`.
 
+- **Clarify recovery after an `xray_edit` error.** MCP guidance now explains
+  that a batch can leave some files changed and what to check before retrying.
+  Write behavior is unchanged ([#594](https://github.com/pustynsky/xray/issues/594)).
+
 - **Keep callers behind a C# overload.** With a `symbolId` and `direction=up`,
   `xray_callers` could stop at an overload of the requested method, or at a method
   of another class with the same name, leave out its callers and still report a

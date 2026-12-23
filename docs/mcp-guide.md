@@ -200,7 +200,7 @@ prompt.
 | `xray_info`                | Show all indexes with status, sizes, age                                                                                                |
 | `xray_reindex`             | Force rebuild + reload content index                                                                                                    |
 | `xray_reindex_definitions` | Force rebuild + reload definition index. Requires `--definitions`                                                                       |
-| `xray_edit`                | Edit files by line-range operations or text-match replacements. Auto-creates new files. Supports multi-file (`paths`), insert after/before, expectedContext. Atomic, returns unified diff |
+| `xray_edit`                | Edit files by line-range operations or text-match replacements. Auto-creates new files. Supports best-effort multi-file edits (`paths`), insert after/before, expectedContext. Returns unified diff |
 | `xray_help`                | Best practices guide, strategy recipes, performance tiers                                                                               |
 | `xray_git_history`         | Fast direct-path history from the workspace cache by default; use `noCache=true` for exact `git --follow` lineage                      |
 | `xray_git_diff`            | Commit history with full diff/patch. Always uses CLI (cache has no patch data)                                                          |
@@ -1632,6 +1632,8 @@ Invalid extensions return an MCP tool error (`isError: true`, text content), bef
 ## `xray_edit` — File Editing
 
 Edit files by line-range operations or text-match replacements. Works on any text file (not limited to `--dir`). Supports multi-file editing, insert after/before, safety checks, and returns unified diff.
+
+**Recovery:** Xray stages a batch before replacing files one at a time. An error does not guarantee rollback. Before retrying, inspect the destinations, any committed paths listed in the error text and any retained backup. On Windows, a failed rollback can leave even the failing destination changed. Retry only outstanding changes.
 
 `xray_edit` is workspace-scope-agnostic by design: it accepts relative paths (resolved against `--dir`) and absolute paths anywhere on disk, so one server instance can edit files across multiple workspaces, scratch directories, or tooling configs without a relaunch. Read-only tools (`xray_grep`, `xray_definitions`, `xray_callers`, `xray_fast`) stay workspace-bound so in-memory indexes stay scoped and workspace topology does not leak to disk.
 

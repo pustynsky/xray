@@ -38,7 +38,7 @@ GIT HISTORY
 └── On the right branch?           → xray_branch_status
 
 WRITE & MAINTAIN
-├── Edit a file safely?            → xray_edit (atomic, dryRun, multi-file)
+├── Edit a file safely?            → xray_edit (dryRun, best-effort multi-file edits)
 ├── File line count / size?        → xray_info
 ├── Force rebuild index?           → xray_reindex / xray_reindex_definitions
 └── Not sure?                      → xray_help
@@ -532,7 +532,7 @@ Things that still require something xray itself does not yet provide:
 
 ## Why xray Makes All of This Possible
 
-**AST index + call graph + inverted text index + git history cache + atomic multi-file editor in one tool**, at **sub-millisecond to low single-digit milliseconds per query** across **66K+ files**.
+**AST index + call graph + inverted text index + git history cache + multi-file editor in one tool**, at **sub-millisecond to low single-digit milliseconds per query** across **66K+ files**.
 
 Without it, each scenario requires minutes of ripgrep per query, manual file navigation, or heavyweight tools like Roslyn/CodeQL with long cold starts.
 

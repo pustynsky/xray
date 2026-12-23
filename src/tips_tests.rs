@@ -1338,8 +1338,34 @@ fn test_instructions_cost_reality_has_multiblock_example() {
         "FILE EDITING DECISION TRIGGER should explicitly say xray_edit has no extension filter");
     assert!(text.contains("xray_edit works on ALL text files"),
         "FILE EDITING DECISION TRIGGER should state xray_edit works on ALL text files");
-    assert!(text.contains("atomic"),
-        "FILE EDITING DECISION TRIGGER should mention atomic semantics");
+    assert!(text.contains("dryRun preview"));
+}
+
+#[test]
+fn test_edit_batch_recovery_guidance() {
+    for extensions in [&[][..], &["rs"][..]] {
+        let text = render_instructions(extensions);
+        let ext: Vec<String> = extensions.iter().map(|s| s.to_string()).collect();
+        let help = tool_help("xray_edit", &ext).unwrap();
+        let priority = tool_priority(&ext).into_iter().find(|item| item.tool == "xray_edit").unwrap();
+        assert!(priority.description.contains("best-effort multi-file"));
+        assert!(!priority.description.contains("atomic"));
+        let tools = crate::mcp::handlers::tool_definitions(&ext);
+        let edit = tools.iter().find(|tool| tool.name == "xray_edit").unwrap();
+        for guidance in [
+            text.as_str(),
+            help["parameters"]["paths"].as_str().unwrap(),
+            edit.description.as_str(),
+            edit.input_schema["properties"]["paths"]["description"].as_str().unwrap(),
+        ] {
+            assert!(!guidance.contains("all-or-nothing") && !guidance.contains("atomic, batch"));
+            assert!(!guidance.contains("`pending` counts") && !guidance.contains("git restore"));
+            assert!(!guidance.contains("Safe to retry after partial/unknown success"));
+            assert!(guidance.contains("best effort") && guidance.contains("one file at a time"));
+            assert!(guidance.contains("committed paths") && guidance.contains("retained backup"));
+            assert!(guidance.contains("before retrying"));
+        }
+    }
 }
 
 #[test]
