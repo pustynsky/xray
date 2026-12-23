@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 
-use super::{required_fragments, FragmentQuery, MAX_FRAGMENTS};
+use super::grep_literal_extract::{required_fragments, FragmentQuery, MAX_FRAGMENTS, MAX_STRING_BYTES};
 
 fn word(text: &str) -> FragmentQuery {
     FragmentQuery::Fragment(text.to_string())
@@ -141,7 +141,7 @@ fn large_patterns_stay_bounded() {
         required_fragments(&pattern).collect_fragments(&mut fragments);
         assert!(!fragments.is_empty() && fragments.len() <= MAX_FRAGMENTS,
             "{} fragments", fragments.len());
-        assert!(fragments.iter().all(|text| text.len() <= super::MAX_STRING_BYTES));
+        assert!(fragments.iter().all(|text| text.len() <= MAX_STRING_BYTES));
     }
 }
 
@@ -212,7 +212,7 @@ proptest! {
 
 #[cfg(test)]
 mod top_level_alternation_tests {
-    use super::super::regex_has_top_level_alternation;
+    use super::super::grep_literal_extract::regex_has_top_level_alternation;
 
     #[test]
     fn pure_alternation_is_detected() {

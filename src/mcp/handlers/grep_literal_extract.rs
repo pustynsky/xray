@@ -33,13 +33,13 @@ pub(super) const MIN_LITERAL_LEN: usize = 3;
 /// Largest set of alternative strings tracked for one part of the pattern.
 const MAX_STRINGS: usize = 64;
 /// Largest string, in bytes, built by joining neighbouring parts.
-const MAX_STRING_BYTES: usize = 256;
+pub(super) const MAX_STRING_BYTES: usize = 256;
 /// Character classes with more members than this are treated as "anything".
 const MAX_CLASS_CHARS: usize = 64;
 /// Copies of a repeated part (`x{n}`) that are spelled out.
 const MAX_REPEAT_COPIES: u32 = 8;
 /// Queries with more distinct fragments than this are not worth looking up.
-const MAX_FRAGMENTS: usize = 256;
+pub(super) const MAX_FRAGMENTS: usize = 256;
 
 /// Stands for one or more characters that split tokens.
 const SEPARATOR: &str = " ";
@@ -467,7 +467,3 @@ fn hir_is_top_level_alternation(hir: &Hir) -> bool {
         _ => false,
     }
 }
-
-#[cfg(test)]
-#[path = "grep_literal_extract_tests.rs"]
-mod tests;

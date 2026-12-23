@@ -146,6 +146,10 @@ fn score_lexical_term(
 
 #[path = "grep_literal_extract.rs"]
 mod grep_literal_extract;
+// Mounted here because the benchmark compiles `grep_literal_extract.rs` alone.
+#[cfg(test)]
+#[path = "grep_literal_extract_tests.rs"]
+mod grep_literal_extract_tests;
 use grep_literal_extract::FragmentQuery;
 
 /// Closed enum of accepted `mode` values for `xray_grep`.
