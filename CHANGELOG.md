@@ -39,6 +39,10 @@
   one worktree no longer exposes another worktree's CLI or VS Code config
   to `git add` ([#552](https://github.com/pustynsky/xray/issues/552)).
 
+- **Report fetch age in linked Git worktrees.** `xray_branch_status` now reads
+  the requested worktree's `FETCH_HEAD` instead of incorrectly reporting it
+  missing ([#546](https://github.com/pustynsky/xray/issues/546)).
+
 - **Avoid false empty caller results at startup.** `xray_callers` now returns
   `INDEX_BUILDING` until both the definition and content indexes are ready.
   Check `xray_info` and retry the same request once both are ready (#609).

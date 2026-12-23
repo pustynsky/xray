@@ -2010,7 +2010,7 @@ Shows whether you're on the right branch before investigating production bugs. R
   "dirtyFileCount": 2,
   "lastFetchTime": "2025-06-15 10:30:00 +0000",
   "fetchAge": "3 hours ago",
-  "fetchWarning": null,
+  "fetchWarning": "Last fetch: 3 hours ago",
   "warning": "Index is built on 'users/dev/my-feature', not on master. Local branch is 47 commits behind remote master.",
   "summary": { "tool": "xray_branch_status", "elapsedMs": 45.2 }
 }
@@ -2019,6 +2019,11 @@ Shows whether you're on the right branch before investigating production bugs. R
 `dirtyFiles` contains exact file names. A renamed file is listed once, under its new path.
 
 ### Fetch age warning thresholds
+
+`lastFetchTime` and `fetchAge` use the modification time of `FETCH_HEAD` in the
+requested worktree. If that file is missing, both fields are `null` and
+`fetchWarning` suggests `git fetch origin`. The tool never fetches or uses
+another worktree's timestamp.
 
 | Time since last fetch | Warning |
 |---|---|
