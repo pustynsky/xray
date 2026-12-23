@@ -402,8 +402,8 @@ cargo test --bin xray initial_build_production_workers_hold_past_300_seconds -- 
 To bound that drift, `start_periodic_rescan` (spawned from `cmd_serve` alongside `start_watcher`) runs a dedicated thread that ticks every `--rescan-interval-sec` seconds (default 300 s, minimum 10 s). Its first interval starts after the initial builds finish, rather than at process startup. This prevents a slow cold build from triggering concurrent whole-repository reconciliation against empty indexes. Each tick:
 
 1. Walks the workspace once via `scan_dir_state` (the same walker the live event loop uses, so `.git/` and ignore-file rules match).
-2. Diffs the result against `ContentIndex` (added / removed / mtime-modified files) and against `FileIndex` (added / removed all-files entries).
-3. If drift is detected, calls the same reconcilers used at startup: `reconcile_content_index` and `definitions::reconcile_definition_index_nonblocking`, and sets `file_index_dirty = true` so the next `xray_fast` rebuilds.
+2. Checks content and file-list drift, Angular template drift, and pending definition work. If content and Angular templates are current, it also compares indexed source file mtimes from the walk with the definition scan watermark.
+3. Reconciles content when it drifts, and reconciles definitions on content drift, definition drift, or pending definition work. Content or file-list drift also marks the file list dirty so the next `xray_fast` rebuilds.
 
 ```mermaid
 sequenceDiagram
@@ -427,9 +427,9 @@ sequenceDiagram
 
 **Sleep granularity.** The thread sleeps in 500 ms slices (`RESCAN_SHUTDOWN_POLL`) and checks `watcher_generation` between slices. This keeps idle CPU at zero while still terminating the thread within ~500 ms of a workspace switch (rather than waiting up to a full interval).
 
-**Observability.** Every drift event increments `WatcherStats::periodic_rescan_drift_events` (exposed via `xray_info["watcher"]["periodicRescanDriftEvents"]`). A non-zero counter in production means the live notify path is missing events — investigate the platform's event source rather than relying on the rescan to paper over the gap.
+**Observability.** Each tick that detects drift increments `WatcherStats::periodic_rescan_drift_events` (exposed via `xray_info["watcher"]["periodicRescanDriftEvents"]`). This is a signal to investigate, not proof of a missed notification: a successfully applied targeted update can still be newer than the last workspace scan watermark.
 
-**Cost.** On the happy path (no drift) each tick is one filesystem walk plus two `HashSet` diffs — internal fast paths in the reconcilers bail out without taking write locks.
+**Cost.** On the happy path (no drift or pending work), the source mtime check reuses the workspace walk and no index reconciliation runs.
 
 **Disabling.** `--no-periodic-rescan` skips the thread entirely. The minimum interval (`MIN_RESCAN_INTERVAL_SEC = 10` s) prevents accidentally scheduling a self-DoS on a large workspace via `--rescan-interval-sec 1`.
 

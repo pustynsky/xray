@@ -173,6 +173,143 @@ mod convergence {
     }
 
     #[test]
+    fn watcher_targeted_definition_update_preserves_missed_edit() {
+        assert_targeted_definition_update_preserves_missed_edit(false, false);
+    }
+
+    #[test]
+    fn sync_targeted_definition_update_preserves_missed_edit() {
+        assert_targeted_definition_update_preserves_missed_edit(true, false);
+    }
+
+    #[test]
+    fn sync_targeted_definition_update_preserves_missed_edit_after_content_recovery() {
+        assert_targeted_definition_update_preserves_missed_edit(true, true);
+    }
+
+    fn assert_targeted_definition_update_preserves_missed_edit(sync_edit: bool, content_first: bool) {
+        fn query(ctx: &HandlerContext, tool: &str, args: Value) -> Value {
+            let result = dispatch_tool(ctx, tool, &args);
+            assert!(!result.is_error, "{tool}: {}", result.content[0].text);
+            serde_json::from_str(&result.content[0].text).unwrap()
+        }
+
+        fn assert_graph(ctx: &HandlerContext, name: &str, caller: Option<&str>) {
+            let definitions = query(ctx, "xray_definitions", json!({"name":[name], "exactNameOnly":true}));
+            assert_eq!(definitions["summary"]["totalResults"], usize::from(caller.is_some()),
+                "definition {name}: {definitions}");
+            let callers = query(ctx, "xray_callers", json!({"method":[name], "depth":1, "ext":["rs"]}));
+            if let Some(caller) = caller {
+                assert_eq!(definitions["definitions"][0]["name"], name);
+                assert_eq!(callers["callTree"].as_array().unwrap().len(), 1, "{name}: {callers}");
+                assert_eq!(callers["callTree"][0]["method"], caller, "{name}: {callers}");
+            } else {
+                assert!(callers["callTree"].as_array().is_none_or(Vec::is_empty), "{name}: {callers}");
+            }
+        }
+
+        fn assert_token(ctx: &HandlerContext, name: &str, present: bool) {
+            let grep = query(ctx, "xray_grep", json!({"terms":[name], "substring":false}));
+            assert_eq!(grep["summary"]["totalFiles"], usize::from(present), "{name}: {grep}");
+        }
+
+        fn reload(f: &mut Fixture) {
+            let base = f.ctx.index_base.clone();
+            crate::save_content_index(&f.ctx.index.read().unwrap(), &base).unwrap();
+            crate::definitions::save_definition_index(
+                &f.ctx.def_index.as_ref().unwrap().read().unwrap(), &base,
+            ).unwrap();
+            let mut ctx = HandlerContext::default();
+            ctx.index_base = base;
+            ctx.workspace.write().unwrap().set_dir(f.dir.clone());
+            ctx.server_ext = "rs".into();
+            ctx.def_extensions = f.extensions.clone();
+            ctx.periodic_rescan_enabled = true;
+            *ctx.index.write().unwrap() = build_watch_index_from(
+                crate::load_content_index(&f.dir, "rs", &ctx.index_base).unwrap(),
+            );
+            ctx.def_index = Some(Arc::new(RwLock::new(
+                crate::definitions::load_definition_index(&f.dir, "rs", &ctx.index_base).unwrap(),
+            )));
+            f.ctx = ctx;
+        }
+
+        let mut f = Fixture::new();
+        let a = f.path();
+        let b = Path::new(&f.dir).join("missed.rs");
+        let c = Path::new(&f.dir).join("control.rs");
+        let original_a = "fn old_a() {}\nfn call_a() { old_a(); }\n";
+        let new_a = "fn new_a() {}\nfn call_a() { new_a(); }\n";
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let set_mtime = |path: &Path, seconds| {
+            std::fs::File::options().write(true).open(path).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+                .unwrap();
+        };
+        for (path, source) in [
+            (&a, original_a),
+            (&b, "fn old_b() {}\nfn call_b() { old_b(); }\n"),
+            (&c, "fn control() {}\nfn call_control() { control(); }\n"),
+        ] {
+            std::fs::write(path, source).unwrap();
+            set_mtime(path, now - 120);
+        }
+        let (mut content, mut definitions) = workspace_scope_indexes(&f.dir);
+        content.created_at = now - 60;
+        definitions.created_at = now - 60;
+        let generation = definitions.definition_generation;
+        *f.ctx.index.write().unwrap() = content;
+        *f.ctx.def_index.as_ref().unwrap().write().unwrap() = definitions;
+        assert_graph(&f.ctx, "old_b", Some("call_b"));
+
+        std::fs::write(&b, "fn new_b() {}\nfn call_b() { new_b(); }\n").unwrap();
+        set_mtime(&b, now - 30);
+        if sync_edit {
+            let edit = query(&f.ctx, "xray_edit", json!({
+                "path": "probe.rs", "edits": [{"search": original_a.trim_end(), "replace": new_a.trim_end()}],
+            }));
+            assert_eq!(edit["reindexStatus"], "completed", "{edit}");
+            assert_eq!(edit["definitionGeneration"], generation + 1, "{edit}");
+        } else {
+            std::fs::write(&a, new_a).unwrap();
+            let mut batch = WatcherBatch::default();
+            let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(a.clone());
+            assert_eq!(f.receive(&mut batch, event, Instant::now()), None);
+            assert!(f.flush(&mut batch));
+        }
+        set_mtime(&a, now - 10);
+        assert_eq!(f.ctx.def_index.as_ref().unwrap().read().unwrap().definition_generation, generation + 1);
+        assert_token(&f.ctx, "new_a", true);
+        assert_graph(&f.ctx, "new_a", Some("call_a"));
+        assert_token(&f.ctx, "new_b", false);
+        assert_graph(&f.ctx, "old_b", Some("call_b"));
+        if content_first {
+            assert_eq!(reconcile_content_index(&f.ctx.index, &f.dir, &f.extensions, false), (0, 2, 0));
+            assert_token(&f.ctx, "new_b", true);
+        }
+
+        reload(&mut f);
+        let persisted = query(&f.ctx, "xray_definitions", json!({"name":["old_b"], "exactNameOnly":true}));
+        assert_eq!(persisted["summary"]["totalResults"], 1, "{persisted}");
+        let outcome = f.tick().unwrap();
+        assert_eq!(outcome.content_modified, if content_first { 0 } else { 2 });
+        let assert_recovered = |ctx: &HandlerContext| {
+            for (name, caller) in [
+                ("new_a", Some("call_a")), ("new_b", Some("call_b")),
+                ("old_a", None), ("old_b", None), ("control", Some("call_control")),
+            ] {
+                assert_token(ctx, name, caller.is_some());
+                assert_graph(ctx, name, caller);
+            }
+        };
+        assert_recovered(&f.ctx);
+        assert!(outcome.index_changed);
+        reload(&mut f);
+        assert_recovered(&f.ctx);
+        assert!(!f.tick().unwrap().index_changed);
+    }
+
+    #[test]
     fn pathless_rescan_needs_periodic_reconciliation() {
         let mut f = Fixture::new();
         let mut batch = WatcherBatch::default();

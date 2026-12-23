@@ -674,7 +674,7 @@ protection uses a separate `content_building` flag with `compare_exchange`.
 
 ---
 
-### T-AGE-HOURS-FRESHNESS: `ageHours` reflects data freshness after reconciliation and watcher updates
+### T-AGE-HOURS-FRESHNESS: `ageHours` measures time since the index scan watermark
 
 **Scenario:**
 1. Start server with `--watch`, load cached index with old `created_at`
@@ -682,12 +682,12 @@ protection uses a separate `content_building` flag with `compare_exchange`.
 3. Call `xray_info` → check `ageHours`
 
 **Expected:**
-- After reconciliation with changes: `ageHours` < 1 minute
-- After watcher incremental update: `ageHours` < debounce interval
-- Reconciliation without changes: `ageHours` unchanged (no reset)
+- After successful reconciliation with changes, age is measured from the scan start.
+- A targeted watcher update does not reset age. Verify the changed results and, for definitions and callers, the new `resultStatus.indexGeneration`.
+- Reconciliation without changes does not reset age.
 - Reconciliation uses `walk_start` (not `now()`) to avoid race condition with files modified during tokenization phase
 
-**Unit tests:** `test_reconcile_adds_new_file` (created_at assertion), `test_reconcile_skips_unchanged_files` (created_at unchanged), `test_reconcile_nonblocking_adds_new_files` (created_at updated from 0), `test_reconcile_nonblocking_no_changes` (created_at stays 0), `test_process_batch_dirty_file` (created_at recent after batch)
+**Unit tests:** `test_reconcile_adds_new_file`, `test_reconcile_skips_unchanged_files`, `test_reconcile_nonblocking_adds_new_files`, `test_reconcile_nonblocking_no_changes`, `test_process_batch_dirty_file` (content watermark preserved), `watcher_targeted_definition_update_preserves_missed_edit` (definition generation advances without hiding a missed edit).
 
 **E2E tests:** `T-RECONCILE` (watcher-startup-reconciliation), `T-BATCH-WATCHER` (batch-watcher-multi-file-update)
 

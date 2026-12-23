@@ -1925,10 +1925,6 @@ fn update_definition_index_batch(
             definitions::compact_definitions_if_needed(&mut index);
 
             if applied_changes {
-                index.created_at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or(std::time::Duration::ZERO)
-                    .as_secs();
                 index.definition_generation = index.definition_generation.saturating_add(1);
             }
 
@@ -2864,7 +2860,7 @@ pub(crate) struct RescanOutcome {
     pub file_index_removed: usize,
     /// Files on disk missing from the file-list view.
     pub file_index_added: usize,
-    /// `true` iff at least one of the above counters is non-zero.
+    /// `true` if content, file-list, or definition drift was detected.
     pub drift_detected: bool,
     /// `true` iff content or definition data changed in memory.
     pub index_changed: bool,
@@ -3128,10 +3124,20 @@ fn periodic_rescan_once_with_scope(
     let file_drift = file_index_added + file_index_removed > 0;
     let angular_definition_paths = angular_template_drift_paths(def_index);
     let angular_definition_drift = !angular_definition_paths.is_empty();
-    let definition_work_pending = def_index.as_ref().and_then(|index| index.read().ok())
-        .is_some_and(|index| index.freshness.needs_retry(!index.pending_definition_inputs.is_empty()));
-    let definition_scan_needed = content_drift || angular_definition_drift || definition_work_pending;
-    let drift_detected = content_drift || file_drift || angular_definition_drift;
+    let (definition_work_pending, definition_source_drift) =
+        def_index.as_ref().and_then(|index| index.read().ok()).map_or((false, false), |index| {
+            let pending = index.freshness.needs_retry(!index.pending_definition_inputs.is_empty());
+            // Content can already cover a missed edit while definitions still need to reconcile it.
+            let threshold = UNIX_EPOCH + Duration::from_secs(index.created_at.saturating_sub(2));
+            let drift = !content_drift && !angular_definition_drift
+                && state.all_files.iter().any(|(path, mtime)| {
+                    *mtime > threshold && index.path_to_id.contains_key(&crate::path_identity_key(path))
+                });
+            (pending, drift)
+        });
+    let definition_drift = angular_definition_drift || definition_source_drift;
+    let definition_scan_needed = content_drift || definition_drift || definition_work_pending;
+    let drift_detected = content_drift || file_drift || definition_drift;
     let mut index_changed = false;
 
     // Any drift — content or file-list — means the file-list index
@@ -3222,6 +3228,7 @@ fn periodic_rescan_once_with_scope(
             file_index_added,
             file_index_removed,
             angular_definition_drift,
+            definition_source_drift,
             "periodic rescan detected drift — notify event stream missed at least one event"
         );
     } else {
