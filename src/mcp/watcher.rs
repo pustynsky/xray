@@ -254,6 +254,87 @@ fn observe_trigram_event(
 }
 
 
+#[derive(Default)]
+struct WatcherBatch {
+    dirty: HashSet<PathBuf>,
+    removed: HashSet<PathBuf>,
+    started: Option<Instant>,
+}
+
+impl WatcherBatch {
+    #[allow(clippy::too_many_arguments)]
+    fn receive(
+        &mut self,
+        event: &Event,
+        stats: &WatcherStats,
+        file_index_dirty: &AtomicBool,
+        def_index: &Option<Arc<RwLock<DefinitionIndex>>>,
+        dir: &str,
+        content_extensions: &[String],
+        definition_extensions: &[String],
+        respect_git_exclude: bool,
+        scope: &code_xray::IndexMutationScope,
+        now: impl FnOnce() -> Instant,
+        flush: impl FnOnce(&mut Self) -> bool,
+    ) -> Option<bool> {
+        const MAX_ACCUMULATE: Duration = Duration::from_secs(3);
+        stats.events_total.fetch_add(1, Ordering::Relaxed);
+        // An empty-path rescan flag is diagnostic, not an immediate full scan.
+        // Missed changes rely on periodic reconciliation when it is enabled.
+        if event.paths.is_empty() {
+            stats.events_empty_paths.fetch_add(1, Ordering::Relaxed);
+            debug!(kind = ?event.kind, "watcher: event with empty paths (cannot invalidate index)");
+        } else {
+            debug!(kind = ?event.kind, paths_len = event.paths.len(), "watcher: event received");
+        }
+        if should_invalidate_file_index(&event.kind)
+            && event.paths.iter().any(|path| !is_inside_git_dir(path))
+        {
+            file_index_dirty.store(true, Ordering::Relaxed);
+        }
+
+        let mut dirty = HashSet::new();
+        let mut removed = HashSet::new();
+        let queued = classify_event_paths(
+            &event.kind, &event.paths,
+            |path| !is_inside_git_dir(path)
+                && (matches_extensions(path, content_extensions)
+                    || def_index.is_some()
+                        && (matches_extensions(path, definition_extensions)
+                            || is_angular_template_path(path))),
+            &mut dirty, &mut removed,
+        );
+        let relevant_dirty: Vec<_> = dirty.iter().filter(|path| {
+            is_definition_update_candidate(path, definition_extensions, def_index)
+        }).cloned().collect();
+        let relevant_dirty = included_paths_by_index_rules(dir, &relevant_dirty, respect_git_exclude, true);
+        let removed_paths: Vec<_> = removed.iter().cloned().collect();
+        let (relevant_removed, _) = inspect_definition_batch(def_index, &removed_paths, &[]);
+        observe_definition_paths(def_index, relevant_dirty.iter().chain(&relevant_removed), Some(scope), true);
+        for path in dirty {
+            self.removed.remove(&path);
+            self.dirty.insert(path);
+        }
+        for path in removed {
+            self.dirty.remove(&path);
+            self.removed.insert(path);
+        }
+        let now = now();
+        if queued && self.started.is_none() {
+            self.started = Some(now);
+        }
+        if now.duration_since(self.started?) < MAX_ACCUMULATE {
+            return None;
+        }
+        self.started = None;
+        Some(flush(self))
+    }
+}
+
+pub(crate) fn periodic_rescan_interval(enabled: bool, seconds: u64) -> Option<u64> {
+    enabled.then_some(seconds)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn start_watcher(
     index: Arc<RwLock<ContentIndex>>,
@@ -395,18 +476,13 @@ pub fn start_watcher(
             index_epoch.fetch_add(1, Ordering::AcqRel);
         }
 
-        let mut batch_start: Option<Instant> = None;
-        const MAX_ACCUMULATE: Duration = Duration::from_secs(3);
-
-        let mut dirty_files: HashSet<PathBuf> = HashSet::new();
-        let mut removed_files: HashSet<PathBuf> = HashSet::new();
-        let flush_batch = |dirty_files: &mut HashSet<PathBuf>,
-                           removed_files: &mut HashSet<PathBuf>| {
+        let mut batch = WatcherBatch::default();
+        let flush_batch = |batch: &mut WatcherBatch| {
             let outcome = process_watcher_batch_with_scope(
                 &index,
                 &def_index,
-                dirty_files,
-                removed_files,
+                &mut batch.dirty,
+                &mut batch.removed,
                 &dir_str,
                 &content_extensions,
                 &definition_extensions,
@@ -456,71 +532,12 @@ pub fn start_watcher(
         loop {
             match rx.recv_timeout(Duration::from_millis(debounce_ms)) {
                 Ok(Ok(event)) => {
-                    // Observability (Phase 0 of periodic-rescan rollout):
-                    // every event we *do* receive is counted, and events with
-                    // an empty `paths` vec are flagged separately because
-                    // they cannot drive any index invalidation downstream.
-                    stats.events_total.fetch_add(1, Ordering::Relaxed);
-                    if event.paths.is_empty() {
-                        stats.events_empty_paths.fetch_add(1, Ordering::Relaxed);
-                        debug!(
-                            kind = ?event.kind,
-                            "watcher: event with empty paths (cannot invalidate index)"
-                        );
-                    } else {
-                        debug!(
-                            kind = ?event.kind,
-                            paths_len = event.paths.len(),
-                            "watcher: event received"
-                        );
-                    }
-                    // Invalidate file-list index before extension filtering because it
-                    // covers every workspace file, not only content/definition extensions.
-                    if should_invalidate_file_index(&event.kind)
-                        && event.paths.iter().any(|path| !is_inside_git_dir(path))
-                    {
-                        file_index_dirty.store(true, Ordering::Relaxed);
-                    }
-
-                    let mut event_dirty = HashSet::new();
-                    let mut event_removed = HashSet::new();
-                    let queued = classify_event_paths(
-                        &event.kind,
-                        &event.paths,
-                        |path| {
-                            !is_inside_git_dir(path)
-                                && (matches_extensions(path, &content_extensions)
-                                    || def_index.is_some()
-                                        && (matches_extensions(path, &definition_extensions)
-                                            || is_angular_template_path(path)))
-                        },
-                        &mut event_dirty,
-                        &mut event_removed,
-                    );
-                    let relevant_dirty: Vec<_> = event_dirty.iter().filter(|path| {
-                        is_definition_update_candidate(path, &definition_extensions, &def_index)
-                    }).cloned().collect();
-                    let relevant_dirty = included_paths_by_index_rules(
-                        &dir_str, &relevant_dirty, respect_git_exclude, true,
-                    );
-                    let removed: Vec<_> = event_removed.iter().cloned().collect();
-                    let (relevant_removed, _) = inspect_definition_batch(&def_index, &removed, &[]);
-                    observe_definition_paths(&def_index, relevant_dirty.iter().chain(&relevant_removed), Some(&scope), true);
-                    for path in event_dirty {
-                        removed_files.remove(&path);
-                        dirty_files.insert(path);
-                    }
-                    for path in event_removed {
-                        dirty_files.remove(&path);
-                        removed_files.insert(path);
-                    }
-                    if queued && batch_start.is_none() {
-                        batch_start = Some(Instant::now());
-                    }
-                    // Force flush if accumulating too long (prevents debounce starvation)
-                    if let Some(start) = batch_start
-                        && start.elapsed() >= MAX_ACCUMULATE {
-                            if !flush_batch(&mut dirty_files, &mut removed_files) {
+                    if let Some(healthy) = batch.receive(
+                        &event, &stats, &file_index_dirty, &def_index, &dir_str,
+                        &content_extensions, &definition_extensions, respect_git_exclude,
+                        &scope, Instant::now, flush_batch,
+                    ) {
+                            if !healthy {
                                 error!("RwLock poisoned, watcher thread exiting");
                                 break;
                             }
@@ -529,7 +546,6 @@ pub fn start_watcher(
                             // the in-RAM index has changes that haven't hit
                             // disk yet. (MCP-WCH-007, PR-B)
                             have_unsaved = true;
-                            batch_start = None;
                             // MCP-WCH-004 + MCP-WCH-007: also check autosave
                             // after a forced flush. Under sustained event
                             // load the `Timeout` branch (where autosave
@@ -563,8 +579,8 @@ pub fn start_watcher(
                         // MCP-WCH-005: drain through the scoped path. A
                         // superseded worker must not touch replacement indexes;
                         // the new worker reconciles changes from disk.
-                        if !dirty_files.is_empty() || !removed_files.is_empty() {
-                            let _ = flush_batch(&mut dirty_files, &mut removed_files);
+                        if !batch.dirty.is_empty() || !batch.removed.is_empty() {
+                            let _ = flush_batch(&mut batch);
                             have_unsaved = true;
                         }
                         // MCP-WCH-007: thread is about to exit — there is no
@@ -577,7 +593,7 @@ pub fn start_watcher(
                         break;
                     }
                     // Debounce window expired — process batch
-                    if dirty_files.is_empty() && removed_files.is_empty() {
+                    if batch.dirty.is_empty() && batch.removed.is_empty() {
                         // Check periodic autosave (idle-tick path: quiet
                         // interval flushes the tail of a recent burst,
                         // max interval is the unconditional ceiling).
@@ -589,14 +605,14 @@ pub fn start_watcher(
                         }
                         continue;
                     }
-                    if !flush_batch(&mut dirty_files, &mut removed_files) {
+                    if !flush_batch(&mut batch) {
                         error!("RwLock poisoned, watcher thread exiting to avoid infinite error loop");
                         break;
                     }
                     // Successful flush of a non-empty batch — see the
                     // matching note on the force-flush path. (MCP-WCH-007)
                     have_unsaved = true;
-                    batch_start = None;
+                    batch.started = None;
                     // MCP-WCH-004 + MCP-WCH-007: opportunistic autosave on
                     // every successful batch flush, not only when the
                     // pending sets are empty. Quiet-interval gate makes the
@@ -615,8 +631,8 @@ pub fn start_watcher(
                     // don't drop incremental updates that the FS already
                     // reported. `process_batch` is best-effort; if the lock
                     // is poisoned we simply give up (same as the live loop).
-                    if !dirty_files.is_empty() || !removed_files.is_empty() {
-                        let _ = flush_batch(&mut dirty_files, &mut removed_files);
+                    if !batch.dirty.is_empty() || !batch.removed.is_empty() {
+                        let _ = flush_batch(&mut batch);
                         have_unsaved = true;
                     }
                     // MCP-WCH-007: thread is about to exit — see matching
@@ -1709,6 +1725,8 @@ fn update_definition_index_batch(
         &changed_paths,
         &existing_owner_keys,
     );
+    #[cfg(all(test, feature = "lang-rust"))]
+    tests::change_prepared_input(&changed_paths);
     let unstable = definitions::validate_prepared_definition_inputs(
         &parsed,
         &angular_updates,

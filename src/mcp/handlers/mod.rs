@@ -2920,7 +2920,7 @@ fn restart_watcher_for_workspace_at_generation(ctx: &HandlerContext, dir: &str, 
     // The previous rescan thread exits on generation change (see
     // `start_periodic_rescan`), so without this call the Phase-3 fail-safe
     // would be permanently disabled after any workspace switch.
-    if ctx.periodic_rescan_enabled {
+    if let Some(interval) = crate::mcp::watcher::periodic_rescan_interval(ctx.periodic_rescan_enabled, ctx.rescan_interval_sec) {
         let watch_dir_rescan = std::fs::canonicalize(dir)
             .unwrap_or_else(|_| std::path::PathBuf::from(dir));
         crate::mcp::watcher::start_periodic_rescan(
@@ -2931,7 +2931,7 @@ fn restart_watcher_for_workspace_at_generation(ctx: &HandlerContext, dir: &str, 
             watch_dir_rescan,
             ext_vec,
             def_ext_vec,
-            ctx.rescan_interval_sec,
+            interval,
             Arc::clone(&ctx.watcher_generation),
             new_gen,
             Arc::clone(&ctx.index_epoch),
