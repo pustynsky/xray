@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Stable candidates for ambiguous C# calls.** `xray_callers` shows at most 10
+  candidates of an ambiguous call, but did not say when it left some out, and
+  `direction=down` could show a different set after the index was rebuilt
+  ([#586](https://github.com/pustynsky/xray/issues/586)). Candidates nearest to
+  the caller now come first, in the same order every time, for both directions.
+  New fields `totalCandidates` and `candidatesTruncated` show whether the list is
+  complete.
+
 - **Avoid full substring-index rebuilds after small saves.** Watcher updates and
   `xray_edit` keep the index ready when only occurrences change. Small vocabulary
   changes are searchable immediately, including by `lineRegex`. Substring searches
