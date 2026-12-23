@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Avoid false empty caller results at startup.** `xray_callers` now returns
+  `INDEX_BUILDING` until both the definition and content indexes are ready.
+  Check `xray_info` and retry the same request once both are ready (#609).
+
 - **Faster, safer interface searches in `xray_callers`.** With `direction=up`,
   a widely implemented interface could take minutes to search or crash the
   server even at `depth=1`. The search now visits each interface once per

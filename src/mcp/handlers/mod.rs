@@ -1244,12 +1244,13 @@ const MULTI_METHOD_RESPONSE_BYTES_PER: usize = 32_768;
 const MULTI_METHOD_RESPONSE_MAX: usize = 131_072;
 
 /// Returns true when a tool requires the content index to be ready.
-fn requires_content_index(tool_name: &str) -> bool {
+fn requires_content_index(ctx: &HandlerContext, tool_name: &str) -> bool {
     // Note: xray_fast uses its own file-list index, not the content index.
     // xray_reindex is NOT included here — it needs to run even when content_ready=false
     // (e.g., after workspace switch). Concurrent build protection is handled by
     // content_building flag inside handle_xray_reindex.
-    matches!(tool_name, "xray_grep")
+    // Without --definitions the callers handler must report that configuration error.
+    tool_name == "xray_grep" || (tool_name == "xray_callers" && ctx.def_index.is_some())
 }
 
 /// Returns true when a tool requires the definition index to be ready.
@@ -1327,11 +1328,11 @@ fn dispatch_inner(
     // Note: xray_reindex and xray_reindex_definitions are NOT in these guards —
     // they need to run even when ready=false (e.g., after workspace switch).
     // Their concurrent build protection uses content_building/def_building flags.
-    if requires_content_index(tool_name) && !ctx.content_ready.load(Ordering::Acquire) {
-        return (build_index_not_ready_response(ctx, "content"), None);
-    }
     if requires_def_index(tool_name) && !ctx.def_ready.load(Ordering::Acquire) {
         return (build_index_not_ready_response(ctx, "definition"), None);
+    }
+    if requires_content_index(ctx, tool_name) && !ctx.content_ready.load(Ordering::Acquire) {
+        return (build_index_not_ready_response(ctx, "content"), None);
     }
 
     // Strict args validation: detect unknown/aliased keys before dispatch.

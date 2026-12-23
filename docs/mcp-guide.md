@@ -314,7 +314,11 @@ Definition discovery can return up to three `recommendedNextQueries` with `opera
 
 Cross-tool navigation uses `summary.nextStepQuery` when the selected target and original restrictions can be represented. Otherwise, the hint explains why no equivalent query was generated. Search alternatives, including punctuation cleanup, token intersection, and literal source-line matching, carry `semanticsChanged: true` outside `args`; they are not equivalent rewrites. Execute only the nested `args` object with its named tool. All hints count toward the final transport limit and may be omitted to preserve result delivery.
 
-### Index build status during a workspace switch
+### Index build status at startup and during a workspace switch
+
+With `--definitions`, `xray_callers` needs both the definition and content indexes.
+If it returns `INDEX_BUILDING`, poll `xray_info` until both entries have no `status`
+field, then retry the same request. A building index is not evidence of zero callers.
 
 During a dynamic workspace switch, an already-running content build follows the latest binding; `contentIndexAction: "build_in_progress"` does not require another request to schedule it. Poll `xray_info` until the content entry has no `status` field (an empty index is also ready). If a build fails for the current workspace, content tools return the JSON error `INDEX_BUILD_FAILED`, and `xray_info` reports content `status: "failed"` with a retry hint. Fix the underlying cause and call `xray_reindex`; polling alone does not retry a failed build. A roots change awaiting explicit reindexing is not a build failure.
 

@@ -1331,6 +1331,44 @@ fn d20_callers_context_extensions(
     }
 }
 
+#[test]
+fn test_dispatch_callers_waits_for_content_then_finds_caller() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let ctx = d20_callers_context_files(&root, &[
+        ("Worker.cs", "class Worker {\n  public void Run(int value) {}\n}\n"),
+        ("Main.cs", "class Main {\n  void Go(Worker w) { w.Run(1); }\n}\n"),
+    ]);
+    let args = json!({"method": ["Run"], "class": "Worker", "direction": "up"});
+    let content = std::mem::take(&mut *ctx.index.write().unwrap());
+    ctx.content_ready.store(false, Ordering::Release);
+    let pending = dispatch_tool(&ctx, "xray_callers", &args);
+    assert!(pending.is_error, "{}", pending.content[0].text);
+    let body: Value = serde_json::from_str(&pending.content[0].text).unwrap();
+    assert_eq!(body["error"], "INDEX_BUILDING");
+    assert_eq!(body["phase"], "content");
+    assert!(body.get("callTree").is_none());
+
+    let definitions = dispatch_tool(&ctx, "xray_definitions", &json!({"name": ["Run"]}));
+    assert!(!definitions.is_error, "{}", definitions.content[0].text);
+
+    *ctx.index.write().unwrap() = content;
+    ctx.content_ready.store(true, Ordering::Release);
+    let ready = dispatch_tool(&ctx, "xray_callers", &args);
+    assert!(!ready.is_error, "{}", ready.content[0].text);
+    let body: Value = serde_json::from_str(&ready.content[0].text).unwrap();
+    assert_eq!(body["callTree"][0]["class"], "Main");
+    assert_eq!(body["callTree"][0]["method"], "Go");
+
+    let empty = dispatch_tool(&ctx, "xray_callers", &json!({"method": ["Go"], "class": "Main"}));
+    assert!(!empty.is_error, "{}", empty.content[0].text);
+    let body: Value = serde_json::from_str(&empty.content[0].text).unwrap();
+    assert_eq!(body["callTree"], json!([]));
+    assert_eq!(body["resultStatus"]["complete"], true);
+}
+
 fn d20_symbol_id(context: &HandlerContext, method: &str, signature_fragment: &str) -> String {
     let index = context.def_index.as_ref().unwrap().read().unwrap();
     let definition_index = index.name_index[&method.to_lowercase()]

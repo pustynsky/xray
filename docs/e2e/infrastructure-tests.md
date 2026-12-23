@@ -280,9 +280,13 @@ Tests for MCP server protocol, async startup, graceful shutdown, LZ4 compression
 
 ---
 
-### T-ASYNC-03: `xray_callers` returns "building" when def index not ready
+### T-ASYNC-03: `xray_callers` waits for both indexes
 
-**Unit test:** `test_dispatch_callers_while_def_index_building`
+**Expected:** `INDEX_BUILDING` with `phase: "definition"` while definitions load,
+then `phase: "content"` if content is still loading. Once both are ready, retrying
+the same request finds the caller.
+
+**Unit tests:** `test_dispatch_callers_while_def_index_building`, `test_dispatch_callers_waits_for_content_then_finds_caller`
 
 ---
 
