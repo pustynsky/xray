@@ -209,7 +209,6 @@ pub fn cmd_info() {
                     age_hours(cache.built_at),
                     filename
                 );
-                save_index_meta(&path, &crate::index::git_cache_meta(&cache));
             }
         }
     }
@@ -399,7 +398,6 @@ pub(crate) fn cmd_info_json_for_dir(dir: &std::path::Path) -> serde_json::Value 
                         "ageHours": (age_secs as f64 / 3600.0 * 10.0).round() / 10.0,
                         "filename": filename,
                     }));
-                    save_index_meta(&path, &crate::index::git_cache_meta(&cache));
                 }
             }
         }

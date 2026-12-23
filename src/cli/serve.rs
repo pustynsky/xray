@@ -1694,6 +1694,7 @@ fn build_git_cache_background(
                                         crate::git::shallow_fingerprint(&bg_dir).as_deref(),
                                     ) {
                                         // Cache is up to date (HEAD + shallow boundaries match)
+                                        disk_cache.backfill_owner_metadata(&cache_path, &repo_path);
                                         cache_hit = true;
                                         let elapsed = start.elapsed();
                                         info!(
@@ -1772,7 +1773,7 @@ fn build_git_cache_background(
                                 ("files", new_cache.file_commits.len().to_string()),
                             ]);
                             // Save to disk
-                            if let Err(e) = new_cache.save_to_disk(&cache_path) {
+                            if let Err(e) = new_cache.save_to_disk(&cache_path, &repo_path) {
                                 warn!(error = %e, "Failed to save git cache to disk");
                             }
                             new_cache
@@ -2332,6 +2333,27 @@ mod serve_git_cache_startup_tests {
 
         let a = commit("root");
         restart(&[&a]);
+        let meta_path = cache_path.with_extension("git-history.meta");
+        let assert_owner = || {
+            let meta = crate::index::load_index_meta(&cache_path).expect("missing Git cache metadata");
+            assert!(crate::path_eq(&meta.root, &dir), "{} != {dir}", meta.root);
+            meta
+        };
+        let mut legacy_meta = assert_owner();
+        let binary_before = std::fs::read(&cache_path).unwrap();
+        let modified_before = std::fs::metadata(&cache_path).unwrap().modified().unwrap();
+        legacy_meta.root.clear();
+        for legacy in ["empty-root", "missing", "malformed"] {
+            match legacy {
+                "empty-root" => crate::index::save_index_meta(&cache_path, &legacy_meta),
+                "missing" => std::fs::remove_file(&meta_path).unwrap(),
+                _ => std::fs::write(&meta_path, b"{").unwrap(),
+            }
+            restart(&[&a]);
+            assert_owner();
+            assert_eq!(std::fs::read(&cache_path).unwrap(), binary_before);
+            assert_eq!(std::fs::metadata(&cache_path).unwrap().modified().unwrap(), modified_before);
+        }
         let b = commit("only B");
         assert!(GitHistoryCache::is_ancestor(repo, &a, &b));
         restart(&[&b, &a]);

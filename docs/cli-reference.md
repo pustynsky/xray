@@ -266,9 +266,11 @@ Index directory: C:\Users\you\AppData\Local\xray
 
 ## `xray cleanup` — Remove Orphaned or Directory-Specific Indexes
 
-Without `--dir`: scans the index directory and removes `.file-list`, `.word-search`, `.code-structure` files whose root directories no longer exist on disk.
+Without `--dir`: removes `.file-list`, `.word-search`, `.code-structure`, and `.git-history` indexes whose recorded roots no longer exist, together with their metadata sidecars. It also removes recognized index staging files at least one hour old. Current staging names are kept if the writer process is still running or its status is unknown. Legacy `.tmp` names have no process ID; stop older Xray writers before sweeping those files.
 
-With `--dir`: removes all index files whose root matches the specified directory (case-insensitive). Indexes for other directories are preserved.
+With `--dir`: removes indexes and their metadata only for the specified directory (case-insensitive on Windows). This mode does not sweep staging files.
+
+Both modes skip Git-history caches without usable ownership metadata. Restarting MCP for an existing repository can add the missing root when it reuses a valid cache, without rebuilding Git history.
 
 ```bash
 # Remove orphaned indexes (root dirs that no longer exist)
