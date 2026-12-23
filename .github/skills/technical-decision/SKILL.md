@@ -1,6 +1,6 @@
 ---
 name: technical-decision
-description: "Analyze a technical choice or suspected defect before implementation. Use Quick for one assessment, Deep for independent evidence, or Adaptive inside an authorized fix queue."
+description: "Analyze a technical choice or suspected defect before implementation. Use Quick for one assessment, Deep for independent evidence, or Adaptive before implementing any fix or feature."
 argument-hint: "[quick|deep] <problem, constraints and decision to make>"
 user-invocable: true
 ---
@@ -12,17 +12,18 @@ publication, or starting a queue. Only the calling workflow can resume execution
 
 ## Choose the assessment
 
-- **Quick** (standalone default): one model considers all three perspectives.
-  Label it a single assessment, not independent agreement.
+- **Quick** (default for a question without implementation): one model considers
+  all three perspectives. Label it a single assessment, not independent agreement.
 - **Deep**: three separate agents, one per role below. An explicit request for
   all three independent actors always selects Deep.
-- **Adaptive** (authorized queue): use the highest applicable risk for the unit,
-  including grouped issues. Record the choice and why. Reviewers are separate.
+- **Adaptive** (before implementing any fix or feature, alone or in a queue): use
+  the highest applicable risk for the unit, including grouped issues. Record the
+  choice and why. Reviewers are separate.
 
 | Adaptive scope | Independent actors |
 | --- | --- |
-| Mechanical correction such as a typo with no behavior change | None; coordinator verifies the correction |
-| Local parser fix or performance improvement within an existing contract | Architect and QA |
+| Typo, comment or formatting correction; a refactoring is not mechanical | None; coordinator verifies the correction |
+| Local fix, refactoring or performance improvement within an existing contract | Architect and QA |
 | Public behavior or contract change, MCP schema, persisted index, installer, architecture, uncertain impact or departure from the agreed contract | Deep |
 
 Use Deep for ambiguous boundaries. A local fix restoring documented parser

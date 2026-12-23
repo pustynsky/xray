@@ -87,7 +87,7 @@ to independent review. Deep alone does not trigger another pass. Always verify
 the agreed criteria, including Product's migration and recovery scenarios,
 and supply their results to the independent reviewer.
 
-When triggered, ensure Deep coverage as in step 6, then send the actual patch
+When triggered, ensure Deep coverage as in step 6 of Implement And Verify, then send the actual patch
 and validation evidence to QA and Product before independent review:
 
 - Critic/QA checks the implemented acceptance criteria, red/green regressions,

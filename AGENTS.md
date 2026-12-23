@@ -1,5 +1,33 @@
 # Xray repository rules
 
+## Every fix and feature
+
+Follow these steps in order for every bug fix, performance improvement, refactoring
+and new feature, including a single request made in chat:
+
+1. **Decide before editing.** Run
+   [technical-decision](.github/skills/technical-decision/SKILL.md) in Adaptive
+   mode. Independent actors get the original problem, not your preferred solution.
+   Reading code and measuring come first when they help to state the problem.
+2. **Implement the agreed decision** with regression tests. If new evidence
+   changes the risk or the contract, update the decision before continuing.
+3. **Get acceptance from QA and Product** on the working patch and its validation
+   evidence when it changes public behavior or departs from the agreed contract.
+   Follow [Post-Implementation Acceptance](.github/skills/autonomous-fixes/SKILL.md#post-implementation-acceptance).
+   That section also applies outside a queue; the rest of that skill does not.
+   Otherwise state why acceptance is not needed.
+4. **Get an independent review** of the final diff, following
+   [review routing](#review-routing), before publishing or reporting completion.
+   Corrections from review or CI stay under the same decision unless they change
+   the risk or the contract.
+
+User approval to implement does not replace step 1. Only the mechanical
+corrections defined in that skill skip the actors. If you started without them,
+say so and stop editing. Keep the draft in a separate worktree and run step 1
+against the clean base revision without showing the draft to the actors.
+These steps bind the coordinating assistant; actors and reviewers must not start
+other agents.
+
 ## Build and validation
 
 - Build the CLI with `cargo build --bin xray`. For a focused regression run
