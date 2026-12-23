@@ -65,6 +65,7 @@ fn test_tokenize_multibyte_min_length_minor_24() {
 #[test]
 fn test_clean_path_strips_prefix() {
     assert_eq!(clean_path(r"\\?\C:\Users\test"), "C:/Users/test");
+    assert_eq!(clean_path(r"\\?\C:\Projects\src\file.cs"), "C:/Projects/src/file.cs");
 }
 
 #[test]
@@ -85,11 +86,6 @@ fn test_clean_path_preserves_forward_slashes() {
 #[test]
 fn test_clean_path_mixed_separators() {
     assert_eq!(clean_path(r"src/Backend\Catalog\file.cs"), "src/Backend/Catalog/file.cs");
-}
-
-#[test]
-fn test_clean_path_unc_prefix_with_normalization() {
-    assert_eq!(clean_path(r"\\?\C:\Projects\src\file.cs"), "C:/Projects/src/file.cs");
 }
 
 // ─── path_eq tests ──────────────────────────────────────────
