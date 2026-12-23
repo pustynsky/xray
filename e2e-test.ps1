@@ -235,185 +235,205 @@ finally {
     Remove-Item -Recurse -Force $rgxDir -ErrorAction SilentlyContinue
 }
 
-# T-SHUTDOWN: save-on-shutdown
-Write-Host -NoNewline "  T-SHUTDOWN save-on-shutdown ... "
-$total++
-try {
-    $t59dir = Join-Path $env:TEMP "search_e2e_shutdown_$PID"
-    if (Test-Path $t59dir) { Remove-Item -Recurse -Force $t59dir }
-    New-Item -ItemType Directory -Path $t59dir | Out-Null
+function Read-CacheTestLine($Reader, $Clock, [string]$Phase) {
+    $remaining = 30000 - $Clock.ElapsedMilliseconds
+    if ($remaining -le 0) { throw "Timed out waiting for $Phase" }
+    $read = $Reader.ReadLineAsync()
+    if (-not $read.Wait([int]$remaining)) { throw "Timed out waiting for $Phase" }
+    if ($null -eq $read.Result) { throw "Server closed its stream while waiting for $Phase" }
+    $read.Result
+}
 
-    $t59file = Join-Path $t59dir "Original.cs"
-    Set-Content -Path $t59file -Value "class Original { void Run() { } }"
+function Invoke-CacheTestRpc($Server, $Clock, [int]$Id, [string]$Method, $Parameters) {
+    $request = @{ jsonrpc = '2.0'; id = $Id; method = $Method; params = $Parameters }
+    $Server.StandardInput.WriteLine(($request | ConvertTo-Json -Compress -Depth 6))
+    do {
+        $reply = Read-CacheTestLine $Server.StandardOutput $Clock "$Method response ($Id)" | ConvertFrom-Json
+    } until ($reply.PSObject.Properties['id'] -and $reply.id -eq $Id)
+    if ($reply.PSObject.Properties['error']) { throw "${Method}: $($reply.error.message)" }
+    $reply.result
+}
 
-    # Find the search binary (installed or debug)
-    $searchBin = (Get-Command xray.exe -ErrorAction SilentlyContinue).Source
-    if (-not $searchBin) { $searchBin = ".\target\debug\xray.exe" }
+function Assert-CacheTestQuery($Server, $Clock, [string]$FixtureFile) {
+    $id = 1
+    foreach ($term in 'cachetestupdated', 'cachetestoriginal') {
+        do {
+            $id++
+            $result = Invoke-CacheTestRpc $Server $Clock $id 'tools/call' @{
+                name = 'xray_grep'
+                arguments = @{ terms = @($term); substring = $false }
+            }
+            $body = $result.content[0].text | ConvertFrom-Json
+            if ($body.PSObject.Properties['error'] -and $body.error -eq 'INDEX_BUILDING') {
+                Start-Sleep -Milliseconds 100
+                continue
+            }
+            if ($result.PSObject.Properties['isError'] -and $result.isError) {
+                throw "xray_grep failed: $($result.content[0].text)"
+            }
+            $files = @($body.files)
+            if ($term -eq 'cachetestoriginal') {
+                if ($files.Count -ne 0) { throw "Old token is still indexed: $($result.content[0].text)" }
+                break
+            }
+            if ($files.Count -ne 0) {
+                if ($files.Count -ne 1 -or [IO.Path]::GetFullPath($files[0].path) -ne $FixtureFile) {
+                    throw "Updated token did not identify the fixture: $($result.content[0].text)"
+                }
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        } while ($Clock.ElapsedMilliseconds -lt 30000)
+        if ($Clock.ElapsedMilliseconds -ge 30000) { throw "Timed out checking indexed token $term" }
+    }
+}
 
-    $ErrorActionPreference = "Continue"
-    & $searchBin content-index -d $t59dir -e cs 2>&1 | Out-Null
-    $ErrorActionPreference = "Stop"
-
+function Invoke-CacheTestServer([string]$Executable, [string]$FixtureDir, [scriptblock]$Check, [switch]$Watch) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $searchBin
-    $psi.Arguments = "serve --dir `"$t59dir`" --ext cs --watch"
+    $psi.FileName = $Executable
+    $psi.WorkingDirectory = $FixtureDir
+    $psi.Arguments = "serve --standalone --dir `"$FixtureDir`" --ext cs"
+    if ($Watch) { $psi.Arguments += ' --watch' }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables['XRAY_CHECK_UPDATES'] = '0'
+    $psi.EnvironmentVariables['XRAY_GUIDANCE_PREFIX'] = '0'
 
-    $t59proc = New-Object System.Diagnostics.Process
-    $t59proc.StartInfo = $psi
-
-    $stderrBuilder = New-Object System.Text.StringBuilder
-    $stdoutBuilder = New-Object System.Text.StringBuilder
-    $errHandler = { if ($EventArgs.Data) { $Event.MessageData.AppendLine($EventArgs.Data) } }
-    $outHandler = { if ($EventArgs.Data) { $Event.MessageData.AppendLine($EventArgs.Data) } }
-
-    $errEvent = Register-ObjectEvent -InputObject $t59proc -EventName ErrorDataReceived -Action $errHandler -MessageData $stderrBuilder
-    $outEvent = Register-ObjectEvent -InputObject $t59proc -EventName OutputDataReceived -Action $outHandler -MessageData $stdoutBuilder
-
-    $t59proc.Start() | Out-Null
-    $t59proc.BeginErrorReadLine()
-    $t59proc.BeginOutputReadLine()
-
-    $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-    $t59proc.StandardInput.WriteLine($initReq)
-
-    # Wait for server startup + watcher init (typically <1.5s)
-    Start-Sleep -Seconds 2
-
-    Set-Content -Path $t59file -Value "class Modified { void Execute() { } }"
-
-    # Wait for watcher debounce (500ms debounce + processing)
-    Start-Sleep -Seconds 2
-
-    $t59proc.StandardInput.Close()
-
-    if (-not $t59proc.WaitForExit(15000)) {
-        $t59proc.Kill()
-        $t59proc.WaitForExit(5000) | Out-Null
+    $server = [Diagnostics.Process]::Start($psi)
+    $stderr = $null
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        if ($Watch) {
+            do {
+                $line = Read-CacheTestLine $server.StandardError $clock 'watcher startup reconciliation'
+            } until ($line -match 'Content index reconciliation: all files up to date')
+        }
+        $stderr = $server.StandardError.ReadToEndAsync()
+        $null = Invoke-CacheTestRpc $server $clock 1 'initialize' @{
+            protocolVersion = '2025-03-26'
+            capabilities = @{}
+            clientInfo = @{ name = 'xray-cache-e2e'; version = '1' }
+        }
+        $server.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        & $Check $server $clock
+        $stdout = $server.StandardOutput.ReadToEndAsync()
+        if ($server.HasExited) { throw "Server exited before stdin was closed (exit=$($server.ExitCode))" }
+        $server.StandardInput.Close()
+        if (-not $server.WaitForExit(15000)) { throw 'Server did not exit after stdin closed' }
+        if (-not ($stderr.Wait(1000) -and $stdout.Wait(1000))) { throw 'Server streams did not close' }
+        if ($server.ExitCode -ne 0) { throw "Server exit=$($server.ExitCode): $($stderr.Result)" }
+        $stderr.Result
     }
-
-    Start-Sleep -Milliseconds 200
-
-    Unregister-Event -SourceIdentifier $errEvent.Name -ErrorAction SilentlyContinue
-    Unregister-Event -SourceIdentifier $outEvent.Name -ErrorAction SilentlyContinue
-
-    $stderrContent = $stderrBuilder.ToString()
-
-    if ($stderrContent -match "Content index saved on shutdown|saving indexes before shutdown") {
-        Write-Host "OK" -ForegroundColor Green
-        $passed++
+    finally {
+        try {
+            if (-not $server.HasExited) {
+                $server.Kill()
+                if (-not $server.WaitForExit(5000)) { throw 'Could not stop the fixture server' }
+            }
+        }
+        finally { $server.Dispose() }
     }
-    else {
-        $cidxFilesAfter = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "xray") -Filter "*.word-search" |
-        Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-1) }
-        if ($cidxFilesAfter) {
-            Write-Host "OK (verified via file timestamp)" -ForegroundColor Green
-            $passed++
+}
+
+foreach ($cacheTest in 'T-SHUTDOWN save-on-shutdown', 'T-FORMAT-VERSION stale-index-rebuild') {
+    Write-Host -NoNewline "  $cacheTest ... "
+    $total++
+    $fixtureParent = $null
+    $fixtureDir = $null
+    $cachePath = $null
+    $cacheBinary = $null
+    try {
+        $cacheBinary = (Get-Command -Name $Binary -CommandType Application).Source
+        $fixtureParent = (New-Item -ItemType Directory -Path (
+            Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
+        )).FullName
+        $fixtureDir = (New-Item -ItemType Directory -Path (Join-Path $fixtureParent 'xray-cache')).FullName
+        $fixtureFile = Join-Path $fixtureDir 'Fixture.cs'
+        Set-Content -LiteralPath $fixtureFile -Value 'class Fixture { void cachetestoriginal() {} }'
+        # A fresh mtime would make startup reconciliation checkpoint the fixture before the edit.
+        [IO.File]::SetLastWriteTimeUtc($fixtureFile, [DateTime]::UtcNow.AddMinutes(-1))
+
+        $shutdown = $cacheTest.StartsWith('T-SHUTDOWN')
+        $seedArgs = @(if ($shutdown) { 'content-index' } else { 'test-create-stale-index', '--version', '0' })
+        $seedPattern = if ($shutdown) { 'Content index saved to (.+\.word-search) \(' } else {
+            'Created stale content index \(version=0\) at (.+\.word-search)$'
+        }
+        $ErrorActionPreference = 'Continue'
+        try {
+            $seedOutput = (& $cacheBinary @seedArgs --dir $fixtureDir --ext cs 2>&1 |
+                ForEach-Object { $_.ToString() }) -join "`n"
+            $seedExit = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = 'Stop' }
+        if ($seedExit -ne 0 -or $seedOutput -notmatch "(?m)$seedPattern") {
+            throw "Could not seed the fixture cache (exit=$seedExit): $seedOutput"
+        }
+        $cachePath = $Matches[1]
+        $seedHash = (Get-FileHash -LiteralPath $cachePath).Hash
+        $updated = 'class Fixture { void cachetestupdated() {} }'
+
+        $versionRejection = '\[content-index\] Format version mismatch \(found 0, expected \d+\)'
+        if ($shutdown) {
+            $null = Invoke-CacheTestServer $cacheBinary $fixtureDir -Watch -Check {
+                param($Server, $Clock)
+                Set-Content -LiteralPath $fixtureFile -Value $updated
+                Assert-CacheTestQuery $Server $Clock $fixtureFile
+                if ((Get-FileHash -LiteralPath $cachePath).Hash -ne $seedHash) {
+                    throw 'Fixture cache changed before graceful shutdown'
+                }
+            }
         }
         else {
-            Write-Host "FAILED (no save-on-shutdown detected)" -ForegroundColor Red
-            Write-Host "    stderr: $stderrContent" -ForegroundColor Yellow
-            $failed++
+            Set-Content -LiteralPath $fixtureFile -Value $updated
+            $rebuildLog = Invoke-CacheTestServer $cacheBinary $fixtureDir -Check {
+                param($Server, $Clock)
+                Assert-CacheTestQuery $Server $Clock $fixtureFile
+                if ((Get-FileHash -LiteralPath $cachePath).Hash -eq $seedHash) {
+                    throw 'Rebuild did not replace the version-0 fixture cache'
+                }
+            }
+            if ($rebuildLog -notmatch $versionRejection) { throw "Version 0 was not rejected: $rebuildLog" }
         }
-    }
 
-    if (!$t59proc.HasExited) { $t59proc.Kill() }
-    $t59proc.Dispose()
-    Remove-Item -Recurse -Force $t59dir -ErrorAction SilentlyContinue
-}
-catch {
-    Write-Host "FAILED (exception: $_)" -ForegroundColor Red
-    $failed++
-    if ($t59proc -and !$t59proc.HasExited) { $t59proc.Kill() }
-    if ($t59proc) { $t59proc.Dispose() }
-    if ($errEvent) { Unregister-Event -SourceIdentifier $errEvent.Name -ErrorAction SilentlyContinue }
-    if ($outEvent) { Unregister-Event -SourceIdentifier $outEvent.Name -ErrorAction SilentlyContinue }
-    Remove-Item -Recurse -Force $t59dir -ErrorAction SilentlyContinue
-}
-
-# T-FORMAT-VERSION: stale index version doesn't crash server
-Write-Host -NoNewline "  T-FORMAT-VERSION stale-index-rebuild ... "
-$total++
-try {
-    $tvDir = Join-Path $env:TEMP "search_e2e_fmtver_$PID"
-    if (Test-Path $tvDir) { Remove-Item -Recurse -Force $tvDir }
-    New-Item -ItemType Directory -Path $tvDir | Out-Null
-    Set-Content -Path (Join-Path $tvDir "hello.cs") -Value "class Hello { void Run() { } }"
-
-    $searchBin2 = (Get-Command xray.exe -ErrorAction SilentlyContinue).Source
-    if (-not $searchBin2) { $searchBin2 = ".\target\debug\xray.exe" }
-
-    # Create a stale index with format_version=0 using the hidden test command
-    $ErrorActionPreference = "Continue"
-    & $searchBin2 test-create-stale-index -d $tvDir -e cs --version 0 2>&1 | Out-Null
-    $ErrorActionPreference = "Stop"
-
-    # Start serve — it should detect version mismatch and rebuild, NOT crash
-    $tvPsi = New-Object System.Diagnostics.ProcessStartInfo
-    $tvPsi.FileName = $searchBin2
-    $tvPsi.Arguments = "serve --dir `"$tvDir`" --ext cs"
-    $tvPsi.UseShellExecute = $false
-    $tvPsi.RedirectStandardInput = $true
-    $tvPsi.RedirectStandardOutput = $true
-    $tvPsi.RedirectStandardError = $true
-    $tvPsi.CreateNoWindow = $true
-
-    $tvProc = New-Object System.Diagnostics.Process
-    $tvProc.StartInfo = $tvPsi
-
-    $tvStderr = New-Object System.Text.StringBuilder
-    $tvErrHandler = { if ($EventArgs.Data) { $Event.MessageData.AppendLine($EventArgs.Data) } }
-    $tvErrEvent = Register-ObjectEvent -InputObject $tvProc -EventName ErrorDataReceived -Action $tvErrHandler -MessageData $tvStderr
-
-    $tvProc.Start() | Out-Null
-    $tvProc.BeginErrorReadLine()
-
-    $tvInitReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-    $tvProc.StandardInput.WriteLine($tvInitReq)
-
-    # Wait for server to start and load/rebuild index
-    Start-Sleep -Seconds 3
-
-    $tvProc.StandardInput.Close()
-    if (-not $tvProc.WaitForExit(10000)) {
-        $tvProc.Kill()
-        $tvProc.WaitForExit(5000) | Out-Null
-    }
-    Start-Sleep -Milliseconds 200
-
-    Unregister-Event -SourceIdentifier $tvErrEvent.Name -ErrorAction SilentlyContinue
-
-    $tvStderrText = $tvStderr.ToString()
-    $tvExitCode = $tvProc.ExitCode
-
-    # Server should detect version mismatch, rebuild, and start successfully.
-    # Exit code -1 is normal when stdin is closed (serve shutdown).
-    if (($tvExitCode -eq 0 -or $tvExitCode -eq -1) -and ($tvStderrText -match "version mismatch|Format version mismatch|Cannot read format version|Building content index|MCP server ready")) {
-        # Verify we see version mismatch OR successful rebuild message
-        Write-Host "OK" -ForegroundColor Green
+        $savedHash = (Get-FileHash -LiteralPath $cachePath).Hash
+        if ($savedHash -eq $seedHash) { throw 'The exact fixture cache was not replaced' }
+        $restartLog = Invoke-CacheTestServer $cacheBinary $fixtureDir -Check {
+            param($Server, $Clock)
+            Assert-CacheTestQuery $Server $Clock $fixtureFile
+            # EOF itself can save even in no-watch mode; check reuse before closing stdin.
+            if ((Get-FileHash -LiteralPath $cachePath).Hash -ne $savedHash) {
+                throw 'Restart rewrote the fixture cache before shutdown'
+            }
+        }
+        if ($restartLog -notmatch 'Content index loaded from disk' -or
+            $restartLog -match 'Format version mismatch|Building content index') {
+            throw "Restart did not reuse the saved fixture cache: $restartLog"
+        }
+        Write-Host 'OK' -ForegroundColor Green
         $passed++
     }
-    else {
-        Write-Host "FAILED (exit=$tvExitCode)" -ForegroundColor Red
-        Write-Host "    stderr: $tvStderrText" -ForegroundColor Yellow
+    catch {
+        Write-Host "FAILED (exception: $_)" -ForegroundColor Red
         $failed++
     }
-
-    if (!$tvProc.HasExited) { $tvProc.Kill() }
-    $tvProc.Dispose()
-    Remove-Item -Recurse -Force $tvDir -ErrorAction SilentlyContinue
-}
-catch {
-    Write-Host "FAILED (exception: $_)" -ForegroundColor Red
-    $failed++
-    if ($tvProc -and !$tvProc.HasExited) { $tvProc.Kill() }
-    if ($tvProc) { $tvProc.Dispose() }
-    if ($tvErrEvent) { Unregister-Event -SourceIdentifier $tvErrEvent.Name -ErrorAction SilentlyContinue }
-    Remove-Item -Recurse -Force $tvDir -ErrorAction SilentlyContinue
+    finally {
+        if ($fixtureDir) {
+            $ErrorActionPreference = 'Continue'
+            try {
+                $cleanupOutput = (& $cacheBinary cleanup --dir $fixtureDir 2>&1 |
+                    ForEach-Object { $_.ToString() }) -join "`n"
+                if ($LASTEXITCODE -ne 0 -or ($cachePath -and (Test-Path -LiteralPath $cachePath))) {
+                    Write-Warning "Fixture cache cleanup failed: $cleanupOutput"
+                    $failed++
+                }
+            }
+            finally { $ErrorActionPreference = 'Stop' }
+        }
+        if ($fixtureParent) { Remove-Item -LiteralPath $fixtureParent -Recurse -Force }
+    }
 }
 
 # T-GREP-STALE: CLI grep refuses to overwrite an incompatible content cache
