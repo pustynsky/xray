@@ -265,7 +265,9 @@ pub struct CallSite {
 /// Loading an index with a different version triggers a rebuild.
 /// Version 15 adds C# extension parameters and receiver forms, and stops reading `=` in a
 /// parameter attribute as a default value.
-pub const DEFINITION_INDEX_VERSION: u32 = 15;
+/// Version 16 adds the receiver type of C# calls like `string.Join()` and `Cache<int>.Create()`,
+/// marks receivers like `app.Log`, and stores the C# base type `Base(value)` as `Base`.
+pub const DEFINITION_INDEX_VERSION: u32 = 16;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {

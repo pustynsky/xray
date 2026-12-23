@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::definitions::{
-    canonical_csharp_type, split_csharp_type_arguments, split_csharp_type_list,
+    canonical_csharp_type, csharp_source_code_only, split_csharp_type_arguments,
+    split_csharp_type_list,
     CSharpExtensionParameter, DefinitionEntry, DefinitionIndex, DefinitionKind,
 };
 
@@ -218,6 +219,57 @@ impl<'a> CSharpReceiverTypes<'a> {
             CSharpInheritance::Unknown
         }
     }
+
+    /// Declarations of the receiver type and its base types.
+    pub(super) fn declarations(&self) -> impl Iterator<Item = &DefinitionEntry> {
+        std::iter::once(short_name(&self.owner))
+            .chain(self.bases.keys().map(String::as_str))
+            .flat_map(|name| indexed_types(self.def_idx, name))
+    }
+
+    /// Whether the receiver inherits the type, or has a base type that is not indexed.
+    pub(super) fn may_inherit(&self, qualified_type: &str) -> bool {
+        !self.complete || self.inheritance(qualified_type) == CSharpInheritance::Yes
+    }
+}
+
+/// Type of a primary constructor parameter, as in `record Item(Log Log)`.
+pub(super) fn primary_parameter_type(
+    declaration: &DefinitionEntry,
+    parameter: &str,
+) -> Option<String> {
+    let signature = csharp_source_code_only(declaration.signature.as_deref()?);
+    let after_name = signature.match_indices(declaration.name.as_str())
+        .find(|(position, _)| {
+            let before = signature[..*position].trim_end();
+            ["class", "struct", "record"].iter().any(|keyword| before.ends_with(keyword))
+        })
+        .map(|(position, name)| &signature[position + name.len()..])?;
+    // Skip the type parameters.
+    let list_start = after_name.find('(')?;
+    if after_name[..list_start].contains([':', '{']) {
+        return None;
+    }
+    let list = &after_name[list_start + 1..];
+    let mut depth = 1_usize;
+    let list_end = list.find(|character| {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    split_csharp_type_list(&list[..list_end]).into_iter().find_map(|declared| {
+        declared.match_indices(parameter).find_map(|(position, name)| {
+            let before = &declared[..position];
+            let after = declared[position + name.len()..].trim_start();
+            (before.ends_with([' ', '@']) && (after.is_empty() || after.starts_with('=')))
+                .then(|| before.trim_end_matches('@').split_whitespace().last())
+                .flatten()
+                .map(str::to_string)
+        })
+    })
 }
 
 /// `None` when the arguments differ but a conversion can still exist.
@@ -269,7 +321,7 @@ fn short_name(type_name: &str) -> &str {
 }
 
 /// One of the names can be written without its namespace or outer type.
-fn same_type_name(left: &str, right: &str) -> bool {
+pub(super) fn same_type_name(left: &str, right: &str) -> bool {
     let is_suffix = |long: &str, short: &str| {
         long.strip_suffix(short).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
     };
@@ -285,6 +337,47 @@ pub(super) fn is_predefined_type(type_name: &str) -> bool {
             | "System.IntPtr" | "System.UIntPtr" | "System.Char" | "System.Single"
             | "System.Double" | "System.Decimal" | "System.String" | "System.Object"
     )
+}
+
+/// Implicit numeric conversions between different predefined types.
+pub(super) fn is_implicit_numeric_conversion(source: &str, target: &str) -> bool {
+    let targets: &[&str] = match source.strip_prefix("System.") {
+        Some("SByte") => &["Int16", "Int32", "Int64", "IntPtr", "Single", "Double", "Decimal"],
+        Some("Byte") => &[
+            "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64", "IntPtr", "UIntPtr",
+            "Single", "Double", "Decimal",
+        ],
+        Some("Int16") => &["Int32", "Int64", "IntPtr", "Single", "Double", "Decimal"],
+        Some("UInt16") => &[
+            "Int32", "UInt32", "Int64", "UInt64", "IntPtr", "UIntPtr", "Single", "Double", "Decimal",
+        ],
+        Some("Char") => &[
+            "UInt16", "Int32", "UInt32", "Int64", "UInt64", "IntPtr", "UIntPtr", "Single",
+            "Double", "Decimal",
+        ],
+        Some("Int32") => &["Int64", "IntPtr", "Single", "Double", "Decimal"],
+        Some("UInt32") => &["Int64", "UInt64", "UIntPtr", "Single", "Double", "Decimal"],
+        Some("IntPtr") => &["Int64", "Single", "Double", "Decimal"],
+        Some("UIntPtr") => &["UInt64", "Single", "Double", "Decimal"],
+        Some("Int64" | "UInt64") => &["Single", "Double", "Decimal"],
+        Some("Single") => &["Double"],
+        _ => &[],
+    };
+    target.strip_prefix("System.").is_some_and(|target| targets.contains(&target))
+}
+
+/// Conversions that C# allows only for a constant whose value fits the target.
+/// The index does not show whether an argument is a constant.
+pub(super) fn is_constant_numeric_conversion(source: &str, target: &str) -> bool {
+    match source {
+        "System.Int32" => matches!(
+            target,
+            "System.SByte" | "System.Byte" | "System.Int16" | "System.UInt16" | "System.UInt32"
+                | "System.UInt64" | "System.UIntPtr"
+        ),
+        "System.Int64" => target == "System.UInt64",
+        _ => false,
+    }
 }
 
 /// External types that a type can convert to without naming them as a base.

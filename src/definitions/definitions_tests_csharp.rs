@@ -2614,3 +2614,14 @@ fn test_deeply_nested_csharp_no_stack_overflow() {
     );
 }
 
+#[test]
+fn test_csharp_base_type_excludes_constructor_arguments() {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()).unwrap();
+    for kind in ["record", "class"] {
+        let source = format!("{kind} Item(int Id) : Base<int>(Id), IItem {{ }}");
+        let (defs, _, _, _) = parse_csharp_definitions(&mut parser, &source, 0);
+        let item = defs.iter().find(|definition| definition.name == "Item").unwrap();
+        assert_eq!(item.base_types, ["Base<int>", "IItem"], "{source}");
+    }
+}

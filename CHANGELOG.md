@@ -9,6 +9,19 @@
   still use the background rebuild. Existing caches remain compatible
   ([#567](https://github.com/pustynsky/xray/issues/567)).
 
+- **Find C# calls whose arguments need a conversion.** `xray_callers` with
+  `direction=down` returned no callee for `Log("text")` when the method was
+  `Log(object value)`, and claimed the answer was complete. The same happened
+  with numeric conversions, base types and interfaces, and such calls were
+  missing from `direction=up` with a `symbolId`
+  ([#568](https://github.com/pustynsky/xray/issues/568)). A single possible
+  method of the receiver's class is now resolved, and several are reported as
+  ambiguous. `Name.Method()` no longer leads to a method of another class when
+  the class `Name` accepts the call. The base type in
+  `record Item(int Id) : Base(Id)` is now indexed as `Base` instead of
+  `Base(Id)`, so searches by base type find the record. The definition cache is
+  rebuilt once after the update.
+
 - **Find C# extension methods called on a value.** `xray_callers` with
   `direction=down` returned no callee for `text.Target()` and claimed the answer
   was complete. The same calls were missing from `direction=up` with a `symbolId`
