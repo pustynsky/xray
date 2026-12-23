@@ -254,7 +254,9 @@ fn test_502_normalized_extensions_across_search_modes_preserve_cache() {
                 ("scope_not_found", false, false), ("scope", true, false), ("^scope_not_found$", false, true),
             ] {
                 let terms = expand_grep_terms(&[pattern.into()], &index, substring, regex).unwrap();
-                let results = score_grep_results(&index, &terms, &ext, &[], &[], grep_score_options(false, 1, false));
+                let results = score_grep_results(&index, &terms.tokens, &ext, &[], &[], GrepScoreOptions {
+                    require_all: false, group_sizes: terms.group_sizes, boost_exact_file_stem: false,
+                });
                 let mut filenames: Vec<_> = results.iter().map(|r| Path::new(&r.file_path).file_name().unwrap().to_str().unwrap()).collect();
                 filenames.sort();
                 let mut expected = expected_names.clone();
@@ -263,7 +265,9 @@ fn test_502_normalized_extensions_across_search_modes_preserve_cache() {
                 assert_eq!(results.iter().map(|r| r.lines.len()).sum::<usize>(), expected.len() * 2);
                 assert!(results.iter().all(|r| r.lines == [1, 2] && r.occurrences == 3));
                 let absent = expand_grep_terms(&["genuinely_absent".into()], &index, substring, regex).unwrap();
-                assert!(score_grep_results(&index, &absent, &ext, &[], &[], grep_score_options(false, 1, false)).is_empty());
+                assert!(score_grep_results(&index, &absent.tokens, &ext, &[], &[], GrepScoreOptions {
+                    require_all: false, group_sizes: absent.group_sizes, boost_exact_file_stem: false,
+                }).is_empty());
             }
             let candidates = find_phrase_candidates(&index, &["scope_not_found".into(), "alpha".into()], &ext, &[], &[]);
             assert_eq!(candidates.len(), expected_names.len());
@@ -945,7 +949,7 @@ fn test_expand_regex_terms_matches_tokens() {
     index_keys.insert("icache".to_string(), vec![]);
 
     let terms = vec!["http.*".to_string()];
-    let result = expand_regex_terms(&terms, &index_keys).unwrap();
+    let result = expand_regex_terms(&terms, &index_keys).unwrap().tokens;
     assert_eq!(result.len(), 2);
     let mut sorted = result.clone();
     sorted.sort();
@@ -958,7 +962,7 @@ fn test_expand_regex_terms_no_match() {
     index_keys.insert("httpclient".to_string(), vec![]);
 
     let terms = vec!["zzzznonexistent".to_string()];
-    let result = expand_regex_terms(&terms, &index_keys).unwrap();
+    let result = expand_regex_terms(&terms, &index_keys).unwrap().tokens;
     assert!(result.is_empty());
 }
 
@@ -978,7 +982,7 @@ fn test_expand_regex_terms_multiple_patterns() {
     index_keys.insert("icache".to_string(), vec![]);
 
     let terms = vec!["http.*".to_string(), "i.*".to_string()];
-    let result = expand_regex_terms(&terms, &index_keys).unwrap();
+    let result = expand_regex_terms(&terms, &index_keys).unwrap().tokens;
     // http.* matches httpclient; i.* matches ilogger, icache
     assert_eq!(result.len(), 3);
 }
@@ -989,7 +993,7 @@ fn test_expand_regex_terms_preserves_overlapping_pattern_duplicates() {
     index_keys.insert("userservice".to_string(), vec![]);
 
     let terms = vec!["user.*".to_string(), ".*service".to_string()];
-    let result = expand_regex_terms(&terms, &index_keys).unwrap();
+    let result = expand_regex_terms(&terms, &index_keys).unwrap().tokens;
 
     assert_eq!(result, vec!["userservice", "userservice"]);
 }
@@ -1001,7 +1005,7 @@ fn test_expand_regex_terms_case_insensitive() {
 
     // Pattern is uppercase but matching is case-insensitive ((?i) is added)
     let terms = vec!["HTTPCLIENT".to_string()];
-    let result = expand_regex_terms(&terms, &index_keys).unwrap();
+    let result = expand_regex_terms(&terms, &index_keys).unwrap().tokens;
     assert_eq!(result.len(), 1);
     assert_eq!(result[0], "httpclient");
 }
@@ -1028,7 +1032,7 @@ fn test_expand_substring_terms_matches_via_trigram() {
 
     // "client" is a substring of "httpclient" only
     let terms = vec!["client".to_string()];
-    let result = expand_substring_terms(&terms, &trigram_idx);
+    let result = expand_substring_terms(&terms, &trigram_idx).tokens;
     assert_eq!(result, vec!["httpclient"]);
 }
 
@@ -1049,7 +1053,7 @@ fn test_expand_substring_terms_matches_multiple() {
 
     // "http" is a substring of both httpclient and httphandler
     let terms = vec!["http".to_string()];
-    let result = expand_substring_terms(&terms, &trigram_idx);
+    let result = expand_substring_terms(&terms, &trigram_idx).tokens;
     let mut sorted = result.clone();
     sorted.sort();
     assert_eq!(sorted, vec!["httpclient", "httphandler"]);
@@ -1067,7 +1071,7 @@ fn test_expand_substring_terms_no_match() {
     let trigram_idx = TrigramIndex { tokens, trigram_map, ..Default::default() };
 
     let terms = vec!["zzzzz".to_string()];
-    let result = expand_substring_terms(&terms, &trigram_idx);
+    let result = expand_substring_terms(&terms, &trigram_idx).tokens;
     assert!(result.is_empty());
 }
 
@@ -1084,7 +1088,7 @@ fn test_expand_substring_terms_short_term_linear_scan() {
 
     // "ax" should match "ax" via linear scan
     let terms = vec!["ax".to_string()];
-    let result = expand_substring_terms(&terms, &trigram_idx);
+    let result = expand_substring_terms(&terms, &trigram_idx).tokens;
     assert_eq!(result, vec!["ax"]);
 }
 
@@ -1093,7 +1097,7 @@ fn test_expand_substring_terms_unicode_short_term_linear_scan() {
     let tokens = vec!["中".to_string(), "中文".to_string(), "abc".to_string()];
     let trigram_idx = TrigramIndex { tokens, ..Default::default() };
 
-    let result = expand_substring_terms(&["中".to_string()], &trigram_idx);
+    let result = expand_substring_terms(&["中".to_string()], &trigram_idx).tokens;
 
     assert_eq!(result, vec!["中", "中文"]);
 }
@@ -1115,7 +1119,7 @@ fn test_expand_grep_terms_exact_mode() {
         "myterm".to_string(),
         "other".to_string(),
     ];
-    let result = expand_grep_terms(&raw, &index, false, false).unwrap();
+    let result = expand_grep_terms(&raw, &index, false, false).unwrap().tokens;
     assert_eq!(result, vec!["myterm", "other"]);
 }
 
@@ -1131,7 +1135,7 @@ fn test_expand_grep_terms_substring_mode() {
     );
     // Substring mode: "http" should expand to matching tokens
     let raw = vec!["http".to_string()];
-    let result = expand_grep_terms(&raw, &index, true, false).unwrap();
+    let result = expand_grep_terms(&raw, &index, true, false).unwrap().tokens;
     let mut sorted = result.clone();
     sorted.sort();
     assert_eq!(sorted, vec!["httpclient", "httphandler"]);
@@ -1149,7 +1153,7 @@ fn test_expand_grep_terms_regex_mode() {
     );
     // Regex mode: "http.*" should match httpclient
     let raw = vec!["http.*".to_string()];
-    let result = expand_grep_terms(&raw, &index, false, true).unwrap();
+    let result = expand_grep_terms(&raw, &index, false, true).unwrap().tokens;
     assert_eq!(result, vec!["httpclient"]);
 }
 
@@ -1294,7 +1298,7 @@ fn grep_score_options(
     raw_term_count: usize,
     boost_exact_file_stem: bool,
 ) -> GrepScoreOptions {
-    GrepScoreOptions { require_all, raw_term_count, boost_exact_file_stem }
+    GrepScoreOptions { require_all, group_sizes: vec![1; raw_term_count], boost_exact_file_stem }
 }
 
 #[test]

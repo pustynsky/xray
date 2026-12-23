@@ -415,7 +415,7 @@ pub struct GrepArgs {
     #[arg(long, default_value = "50")]
     pub max_results: usize,
 
-    /// AND mode: file must contain ALL terms.
+    /// AND mode: file must match every comma-separated term or regex pattern.
     #[arg(long)]
     pub all: bool,
 
