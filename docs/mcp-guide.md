@@ -1923,6 +1923,8 @@ The `path` parameter (or its backward-compatible alias `file`) accepts:
 
 Get activity across files in a repository for a date range. Returns a list of changed files with their commit counts. Useful for answering "what changed this week?" Date filters are recommended to keep results manageable.
 
+A rename counts as a change to both the old and new paths, with or without the cache, regardless of Git's `diff.renames` setting. With `includeDeleted=true`, the old path appears if it is no longer tracked, even if the file was created before the date range.
+
 The optional `path` parameter filters activity to a specific file or directory:
 - **File path:** activity for a single file (e.g., `"path": "src/main.rs"`).
 - **Directory path:** activity across all files in a directory (e.g., `"path": "src/controllers"`).
