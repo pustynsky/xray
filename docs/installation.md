@@ -780,8 +780,23 @@ and exits nonzero.
 
 Uninstall removes local Xray entries, preserves other servers, and deletes
 an otherwise empty generated config and the managed, untracked CLI launcher.
-The launcher's exclude rule is removed even if the file was deleted manually,
-but kept while another linked worktree still has a launcher.
+Git worktrees share `info/exclude`. Uninstall removes each workspace config
+or launcher rule only when that path is absent from every registered worktree.
+When the main checkout is cleaned first and a linked checkout still uses the
+rule, setup leaves a temporary comment in `info/exclude` with a hash of the
+main checkout path. This lets the last linked checkout verify the main path
+before removing the rule and comment. Without that confirmation (for example,
+after a linked-only install), the rule stays. If `git worktree list` shows
+the real main checkout and you also want to uninstall Xray there, retry
+`-Uninstall -KeepBinary` from that checkout.
+If a worktree is unavailable, Git lists only its metadata directory (for
+example, for a submodule), or Git rejects `worktree list --porcelain -z`,
+setup warns and keeps the rule. Retry after restoring access or upgrading Git.
+If Git does not list the actual checkout, retrying will not clear the rule.
+Leave it in place or remove that exact line manually from `info/exclude`
+only after verifying that no checkout still needs it.
+If an earlier uninstall exposed a sibling's
+configs, rerun workspace setup in that sibling before staging changes.
 Dry runs leave the launcher unchanged. `-KeepBinary` retains the executable;
 `-KeepBackups` retains local backups. Existing configs with other servers stay
 locally excluded. If a config changes during uninstall, setup refuses to delete
