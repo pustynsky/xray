@@ -751,6 +751,67 @@ fn test_git_cache_is_scoped_to_workspace_repo() {
         .contains("cache"));
 }
 
+#[test]
+fn test_git_activity_counts_both_paths_of_renames() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let repo = crate::canonicalize_test_root(temp.path());
+    run_fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    let commit = |when: &str, message: &str| {
+        run_fixture_git(&repo, &["add", "-A"]);
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_DATE", when)
+            .env("GIT_COMMITTER_DATE", when)
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                "commit", "-q", "-m", message])
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    std::fs::write(repo.join("old.txt"), "original\n").unwrap();
+    std::fs::write(repo.join("removed.txt"), "removed\n").unwrap();
+    commit("2026-01-10T12:00:00Z", "add");
+    run_fixture_git(&repo, &["mv", "old.txt", "middle.txt"]);
+    commit("2026-02-10T12:00:00Z", "first rename");
+    run_fixture_git(&repo, &["mv", "middle.txt", "new.txt"]);
+    commit("2026-02-11T12:00:00Z", "second rename");
+    run_fixture_git(&repo, &["rm", "removed.txt"]);
+    commit("2026-02-12T12:00:00Z", "remove");
+
+    let expected: &[(&str, &[&str])] = &[
+        ("old.txt", &["first rename"]),
+        ("middle.txt", &["second rename", "first rename"]),
+        ("removed.txt", &["remove"]),
+    ];
+    for renames in ["true", "false"] {
+        run_fixture_git(&repo, &["config", "diff.renames", renames]);
+        let ctx = make_fixture_ctx(&repo);
+        for (no_cache, source) in [(false, "git-cache"), (true, "git-cli")] {
+            for deleted_only in [true, false] {
+                let mut args = json!({"repo": repo, "from": "2026-02-01", "noCache": no_cache});
+                let mut paths = expected.to_vec();
+                if deleted_only {
+                    args["includeDeleted"] = json!(true);
+                } else {
+                    paths.push(("new.txt", &["second rename"]));
+                }
+                let out = dispatch_git_json(&ctx, "xray_git_activity", args);
+                let files = out["activity"].as_array().unwrap();
+                assert_eq!(out["summary"]["source"], source);
+                assert_eq!(files.len(), paths.len(), "diff.renames={renames}: {out}");
+                assert_eq!(out["summary"]["filesChanged"], paths.len());
+                assert_eq!(out["summary"]["totalEntries"], if deleted_only { 4 } else { 5 });
+                for (path, messages) in paths {
+                    let file = files.iter().find(|f| f["path"] == path).unwrap();
+                    assert_eq!(file["commitCount"], messages.len(), "{out}");
+                    if no_cache {
+                        assert_eq!(history_messages(file), messages);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// xray_git_activity with populated cache returns activity from cache.
 #[test]
 fn test_git_activity_cached_returns_files() {

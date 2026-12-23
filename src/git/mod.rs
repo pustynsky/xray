@@ -856,6 +856,7 @@ pub fn repo_activity(
         .arg("log")
         .arg(format!("--format={}", format))
         .arg("--name-only")
+        .arg("--no-renames") // Count both paths of a rename, as the cache does.
         .arg("-z")
         // `log.showSignature` would mix signature text into the records.
         .arg("--no-show-signature");

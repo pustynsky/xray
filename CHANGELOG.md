@@ -30,6 +30,11 @@
   and `xray_git_diff` now follow the file before applying dates, author, message
   and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).
 
+- **Count both paths of a rename in `xray_git_activity`.** Uncached queries now
+  include the old path just like cached queries, regardless of `diff.renames`.
+  This keeps renamed paths visible with `includeDeleted=true` when they are no
+  longer tracked ([#544](https://github.com/pustynsky/xray/issues/544)).
+
 - **Keep MCP configs local across Git worktrees.** Uninstalling Xray in
   one worktree no longer exposes another worktree's CLI or VS Code config
   to `git add` ([#552](https://github.com/pustynsky/xray/issues/552)).
