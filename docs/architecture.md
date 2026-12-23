@@ -411,7 +411,7 @@ sequenceDiagram
 | 2 | `xray_fast` | FileIndex | Pre-built file name search (~35ms) |
 | 3 | `xray_definitions` | DefinitionIndex | Structural code search (classes, methods, etc.) |
 | 4 | `xray_callers` | DefinitionIndex + ContentIndex | Call tree analysis (up/down), DI-aware |
-| 5 | `xray_edit` | Filesystem | Multi-file atomic edits (line-range or text-match), auto-creates files |
+| 5 | `xray_edit` | Filesystem | Best-effort multi-file edits (line-range or text-match), auto-creates files |
 | 6 | `xray_info` | All | Index status, sizes, age |
 | 7 | `xray_help` | — | Best practices guide for LLM agents |
 | 8 | `xray_reindex` | ContentIndex | Force rebuild content index |
@@ -752,7 +752,7 @@ src/
         ├── callers.rs        # handle_xray_callers + caller/callee tree builders + impactAnalysis
         ├── csharp_receiver_types.rs # C# receiver types: extension method fit, inheritance
         ├── git.rs            # Git history MCP handlers (history/diff/authors/activity/blame/branch_status)
-        ├── edit.rs           # handle_xray_edit — atomic multi-file edits, dryRun preview, sync reindex
+        ├── edit.rs           # handle_xray_edit — per-file replacement, dryRun preview, sync reindex
         ├── xml_on_demand.rs  # XML/.csproj/.config on-demand parser (no persisted index)
         ├── arg_validation.rs # Shared MCP-tool argument validation helpers
         ├── advisory_hints.rs # Hint generation for empty/ambiguous tool responses

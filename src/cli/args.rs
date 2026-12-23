@@ -248,7 +248,7 @@ AVAILABLE TOOLS (exposed via MCP):
   xray_branch_status-- Show current git branch status, behind/ahead counts, dirty files
   xray_help        -- Show tips and best practices for effective search tool usage
   xray_edit        -- Edit files by line-range operations or text-match replacements
-                        (atomic, multi-file, dryRun preview, returns a unified diff)
+                        (best-effort multi-file edits, dryRun preview, returns a unified diff)
   xray_reindex_definitions -- Re-index code definitions (AST parser). Requires --definitions
 
 HOW IT WORKS:
