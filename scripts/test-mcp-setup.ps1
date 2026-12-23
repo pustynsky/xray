@@ -2136,11 +2136,11 @@ public static class CliStub {
             param([string]$RepoRoot, [string[]]$Arguments)
             throw "Unexpected Git query during launcher exclusion cleanup: $RepoRoot $Arguments"
         }
-        Remove-CopilotLauncherExclude -RepoRoot $f.Repo -ExcludePath $exclude
+        Remove-UnusedWorktreeExclude -RepoRoot $f.Repo -ExcludePath $exclude -RelativePath 'copilot-xray.cmd'
         Assert-True (-not (Test-Path $exclude)) 'Missing exclude file is not created'
         $text = "# /copilot-xray.cmd`r`n/unrelated-local-file`r`n"
         Write-FixtureFile $exclude $text
-        Remove-CopilotLauncherExclude -RepoRoot $f.Repo -ExcludePath $exclude
+        Remove-UnusedWorktreeExclude -RepoRoot $f.Repo -ExcludePath $exclude -RelativePath 'copilot-xray.cmd'
         Assert-True ([IO.File]::ReadAllText($exclude) -ceq $text) 'Unrelated exclude content is untouched without querying Git'
     }
 
@@ -2155,6 +2155,151 @@ public static class CliStub {
             Assert-True ($result.ExitCode -eq $(if ($tracked) { 1 } else { 0 })) 'Tracked cleanup fails; foreign launcher is not owned'
             Assert-True ([IO.File]::ReadAllText($launcher) -ceq $text) 'Uninstall preserves protected launcher bytes'
         }
+    }
+
+    Test-Case 'worktree config exclusions survive either uninstall order until final cleanup' {
+        foreach ($linkedFirst in @($false, $true)) {
+            $f = New-Fixture
+            $mainRepo = $f.Repo
+            $linked = Join-Path (Split-Path $mainRepo -Parent) 'linked worktree'
+            [void](Invoke-SetupGit $mainRepo @('worktree', 'add', '--quiet', '--detach', $linked))
+            $exclude = Get-ResolvedGitPath $mainRepo 'info/exclude'
+            [void](Add-TextLineNoBom $exclude '/unrelated-local-file')
+            $paths = @('.github/mcp.json', '.vscode/mcp.json', 'copilot-xray.cmd')
+            foreach ($repo in @($mainRepo, $linked)) {
+                $f.Repo = $repo
+                Write-FixtureFile (Join-Path $repo '.mcp.json') '{"mcpServers":{}}'
+                Assert-Success (Invoke-FixtureSetup $f)
+                foreach ($relative in $paths) {
+                    Assert-True (Test-GitIgnoresPath $repo $relative) "Initially ignored: $relative"
+                }
+            }
+            $f.Repo = if ($linkedFirst) { $linked } else { $mainRepo }
+            $other = if ($linkedFirst) { $mainRepo } else { $linked }
+            $before = @{}
+            foreach ($relative in $paths) {
+                $before[$relative] = (Get-FileHash -LiteralPath (Join-Path $other $relative)).Hash
+            }
+            $rules = [IO.File]::ReadAllText($exclude)
+            Assert-Success (Invoke-FixtureSetup $f @{ Uninstall = $true; DryRun = $true })
+            Assert-True ([IO.File]::ReadAllText($exclude) -ceq $rules) 'Dry run keeps shared rules'
+            foreach ($attempt in 1..2) {
+                Assert-Success (Invoke-FixtureSetup $f @{ Uninstall = $true; KeepBinary = $true })
+                foreach ($relative in $paths) {
+                    Assert-True (-not (Test-Path -LiteralPath (Join-Path $f.Repo $relative))) "Removed locally: $relative"
+                    Assert-True ((Get-FileHash -LiteralPath (Join-Path $other $relative)).Hash -eq $before[$relative]) "Sibling unchanged: $relative"
+                    Assert-True (Test-GitIgnoresPath $other $relative) "Sibling still ignored after uninstall ${attempt}: $relative"
+                }
+                $status = Invoke-SetupGit $other (@('status', '--porcelain', '-uall', '--') + $paths)
+                Assert-True ($status.Lines.Count -eq 0) 'Sibling paths stay out of git status'
+            }
+            $f.Repo = $other
+            Assert-Success (Invoke-FixtureSetup $f @{ Uninstall = $true; KeepBinary = $true })
+            $remaining = [IO.File]::ReadAllLines($exclude)
+            foreach ($relative in $paths) {
+                Assert-True ($remaining -cnotcontains "/$relative") "Last uninstall removes shared rule: $relative"
+            }
+            Assert-True (-not ($remaining -match '^# Xray main checkout ')) 'Final cleanup removes temporary checkout evidence'
+            Assert-True ($remaining -ccontains '/unrelated-local-file') 'Unrelated rule preserved'
+        }
+    }
+
+    Test-Case 'worktree cleanup without main checkout evidence requires a retry from main' {
+        $f = New-Fixture
+        $linked = Join-Path (Split-Path $f.Repo -Parent) 'linked'
+        [void](Invoke-SetupGit $f.Repo @('worktree', 'add', '--quiet', '--detach', $linked))
+        $exclude = Get-ResolvedGitPath $f.Repo 'info/exclude'
+        [void](Add-TextLineNoBom $exclude '/.github/mcp.json')
+        Remove-UnusedWorktreeExclude $linked $exclude '.github/mcp.json' -WarningVariable kept
+        Assert-True ($kept.Count -gt 0) 'Unverified main checkout reported'
+        Assert-True (Test-GitIgnoresPath $linked '.github/mcp.json') 'Missing evidence keeps the rule'
+        Remove-UnusedWorktreeExclude $f.Repo $exclude '.github/mcp.json'
+        Assert-True (-not (Test-GitIgnoresPath $linked '.github/mcp.json')) 'Retry from main removes unused rule'
+    }
+
+    foreach ($layout in @('submodule', 'separate-git-dir', 'nested .git', 'nested .git with core.worktree')) {
+        Test-Case "worktree metadata outside the $layout checkout cannot expose sibling configs" {
+            $f = New-Fixture
+            $mainRepo = Join-Path (Split-Path $f.Repo -Parent) 'checkout'
+            if ($layout -eq 'submodule') {
+                $source = New-Fixture
+                [void](Invoke-SetupGit $f.Repo @('-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', '--', $source.Repo, 'sub'))
+                $mainRepo = Join-Path $f.Repo 'sub'
+            }
+            else {
+                $metadata = "$mainRepo.git"
+                if ($layout -like 'nested*') {
+                    $parent = Join-Path (Split-Path $f.Repo -Parent) 'metadata'
+                    New-Item -ItemType Directory -Path $parent | Out-Null
+                    $metadata = Join-Path $parent '.git'
+                }
+                [void](Invoke-SetupGit $f.Repo @('clone', '--quiet', '--separate-git-dir', $metadata, '--', $f.Repo, $mainRepo))
+                if ($layout -like '*core.worktree') {
+                    [void](Invoke-SetupGit $mainRepo @('config', 'core.worktree', $mainRepo))
+                }
+            }
+            $linked = Join-Path (Split-Path $f.Repo -Parent) 'linked'
+            [void](Invoke-SetupGit $mainRepo @('worktree', 'add', '--quiet', '--detach', $linked))
+            foreach ($repo in @($mainRepo, $linked)) {
+                $f.Repo = $repo
+                Write-FixtureFile (Join-Path $repo '.mcp.json') '{"mcpServers":{}}'
+                Assert-Success (Invoke-FixtureSetup $f)
+            }
+            Assert-Success (Invoke-FixtureSetup $f @{ Uninstall = $true; KeepBinary = $true })
+            foreach ($relative in @('.github/mcp.json', '.vscode/mcp.json', 'copilot-xray.cmd')) {
+                Assert-True (Test-GitIgnoresPath $mainRepo $relative) "Protected $layout path: $relative"
+            }
+        }
+    }
+
+    Test-Case 'worktree metadata for a bare repository does not prevent final cleanup' {
+        $f = New-Fixture
+        $bare = Join-Path (Split-Path $f.Repo -Parent) 'bare.git'
+        $linked = Join-Path (Split-Path $f.Repo -Parent) 'linked'
+        [void](Invoke-SetupGit $f.Repo @('clone', '--quiet', '--bare', '--', $f.Repo, $bare))
+        [void](Invoke-SetupGit $bare @('--git-dir', $bare, 'worktree', 'add', '--quiet', '--detach', $linked))
+        $exclude = Get-ResolvedGitPath $linked 'info/exclude'
+        [void](Add-TextLineNoBom $exclude '/.github/mcp.json')
+        Remove-UnusedWorktreeExclude $linked $exclude '.github/mcp.json'
+        Assert-True (-not (Test-GitIgnoresPath $linked '.github/mcp.json')) 'No checkout in bare metadata'
+    }
+
+    Test-Case 'worktree metadata missing or unsupported keeps exclusions with warnings' {
+        $f = New-Fixture
+        $exclude = Get-ResolvedGitPath $f.Repo 'info/exclude'
+        [void](Add-TextLineNoBom $exclude '/.github/mcp.json')
+        function Invoke-SetupGit {
+            param($RepoRoot, $Arguments, $AllowedExitCodes = @(0))
+            if ($RepoRoot -ne $f.Repo -or $Arguments[0] -ne 'worktree' -or $AllowedExitCodes -notcontains $reply.ExitCode) {
+                throw "Unexpected Git call or unhandled exit code: $Arguments"
+            }
+            return $reply
+        }
+        foreach ($reply in @(
+            @{ ExitCode = 0; Lines = @() }
+            @{ ExitCode = 0; Lines = @("worktree $($f.Repo)`0HEAD truncated") }
+            @{ ExitCode = 0; Lines = @("worktree $($f.Repo)`0HEAD abc`0worktree missing`0HEAD def`0`0") }
+            @{ ExitCode = 129; Lines = @('unknown option z') }
+        )) {
+            Remove-UnusedWorktreeExclude $f.Repo $exclude '.github/mcp.json' -WarningVariable kept
+            Assert-True ($kept.Count -gt 0) 'Unverifiable list reported'
+            Assert-True ([IO.File]::ReadAllLines($exclude) -ccontains '/.github/mcp.json') 'Rule retained'
+        }
+    }
+
+    Test-Case 'worktree cleanup keeps rules when a registered sibling is unavailable' {
+        $f = New-Fixture
+        $linked = Join-Path (Split-Path $f.Repo -Parent) 'linked worktree'
+        [void](Invoke-SetupGit $f.Repo @('worktree', 'add', '--quiet', '--detach', $linked))
+        $exclude = Get-ResolvedGitPath $f.Repo 'info/exclude'
+        [void](Add-TextLineNoBom $exclude '/.github/mcp.json')
+        Rename-Item -LiteralPath $linked -NewName 'offline'
+        Remove-UnusedWorktreeExclude $f.Repo $exclude '.github/mcp.json' -WarningVariable kept
+        Assert-True ($kept.Count -gt 0) 'Unavailable sibling reported'
+        Assert-True (Test-GitIgnoresPath $f.Repo '.github/mcp.json') 'Unverified path remains protected'
+        Rename-Item -LiteralPath (Join-Path (Split-Path $linked -Parent) 'offline') -NewName 'linked worktree'
+        Remove-UnusedWorktreeExclude $f.Repo $exclude '.github/mcp.json'
+        Assert-True (-not (Test-GitIgnoresPath $f.Repo '.github/mcp.json')) 'Retry cleans up unused rule'
     }
 
     Test-Case 'worktree launcher cleanup preserves shared exclusions until no launcher remains' {
@@ -2184,6 +2329,8 @@ public static class CliStub {
         Assert-Success (Invoke-FixtureSetup $f @{ Uninstall = $true; KeepBinary = $true })
         $exclude = Get-ResolvedGitPath $worktree 'info/exclude'
         Assert-True ([IO.File]::ReadAllText($exclude) -notmatch '(?m)^/copilot-xray\.cmd\r?$') 'Shared exclude removed when no launcher remains'
+        Assert-True (Test-GitIgnoresPath $mainRepo '.github/mcp.json') 'Unrelated CLI server keeps its config excluded'
+        Assert-True (-not (Test-GitIgnoresPath $mainRepo '.vscode/mcp.json')) 'Unused VS Code rule removed independently'
         Assert-True ([IO.File]::ReadAllText((Join-Path $mainRepo '.mcp.json')) -ceq $rootText) 'Main root config unchanged'
         Assert-True ([IO.File]::ReadAllText((Join-Path $worktree '.mcp.json')) -ceq $rootText) 'Linked root config unchanged'
     }
