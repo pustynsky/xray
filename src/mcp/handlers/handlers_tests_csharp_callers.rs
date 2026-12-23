@@ -2663,6 +2663,146 @@ fn test_csharp_call_with_impossible_argument_is_not_reported() {
 }
 
 #[test]
+fn test_csharp_exact_receiver_rejects_unrelated_static_targets() {
+    let mut failures = Vec::new();
+    for receiver in ["int", "Other<int>", "Config<int>"] {
+        let source = format!(
+            "class Config {{ public static void Target(string value) {{}} }}\n\
+             class Binder {{ public void Caller() {{ {receiver}.Target(\"1\"); }} }}"
+        );
+        let (resolved, ambiguous, _) = csharp_caller_targets(&source);
+        if !resolved.is_empty() || !ambiguous.is_empty() {
+            failures.push((receiver, resolved, ambiguous));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn test_csharp_exact_receiver_keeps_possible_aliases_ambiguous() {
+    for receiver in ["Console", "Ns.Log", "Alias"] {
+        let source = format!(
+            "using Alias = Ns.Config;\n\
+             namespace Ns {{ public class Config {{ public static void Target(string value) {{}} }} }}\n\
+             class Binder {{\n    public void Caller() {{ {receiver}.Target(\"1\"); }}\n}}"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(temp.path());
+        let ctx = d20_callers_context(&root, "Binding.cs", &source);
+        let id = d20_symbol_id(&ctx, "Target", "string value");
+        for (args, kind) in [
+            (json!({"method": ["Caller"], "class": "Binder", "direction": "down"}), "ambiguousCall"),
+            (json!({"targets": [{"symbolId": id}], "direction": "up"}), "ambiguousCaller"),
+        ] {
+            let result = dispatch_tool(&ctx, "xray_callers", &args);
+            assert!(!result.is_error, "{}", result.content[0].text);
+            let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+            let tree = output["callTree"].as_array().unwrap();
+            assert_eq!(tree.len(), 1, "{receiver}: {kind}");
+            assert_eq!(tree[0]["nodeKind"], kind, "{receiver}");
+            assert_eq!(tree[0]["resolution"]["candidates"][0]["line"], 2);
+            assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false);
+        }
+    }
+    let chain = "class Log { public void Target() {} }\n\
+                 class Binder { public void Caller(Item item) { item.Name.Target(); } }";
+    assert_eq!(csharp_caller_targets(chain), (vec![], vec![1], false));
+    let extension = "using Alias = Extensions;\n\
+                     static class Extensions { public static void Target(this string value) {} }\n\
+                     class Binder { public void Caller() { Alias.Target(\"1\"); } }";
+    assert_eq!(csharp_caller_targets(extension), (vec![], vec![2], false));
+}
+
+#[test]
+fn test_csharp_exact_receiver_alias_collision_keeps_both_owners() {
+    let source = "using Alias = Ns.Config;\n\
+                  namespace Ns { public class Config { public static void Target(string first) {} } }\n\
+                  namespace Other { public class Alias { public static void Target(string second) {} } }\n\
+                  class Binder {\n    public void Caller() { Alias.Target(\"1\"); }\n}";
+    assert_eq!(csharp_caller_targets(source), (vec![], vec![2, 3], false));
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let ctx = d20_callers_context(&root, "Binding.cs", source);
+    for parameter in ["string first", "string second"] {
+        let id = d20_symbol_id(&ctx, "Target", parameter);
+        let result = dispatch_tool(&ctx, "xray_callers", &json!({"targets": [{"symbolId": id}]}));
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(output["callTree"][0]["nodeKind"], "ambiguousCaller", "{parameter}");
+        assert_eq!(output["callTree"][0]["resolution"]["totalCandidates"], 2);
+    }
+}
+
+#[test]
+fn test_csharp_exact_receiver_preserves_shared_shape_on_member_chain() {
+    let generic = "class Cache<T> { public void Target() {} }\n\
+                   class Holder { public static Cache<int> Instance { get; } }\n\
+                   class Binder { public void Caller() { Holder.Instance.Target(); } }";
+    assert_eq!(csharp_caller_targets(generic), (vec![1], vec![], true));
+    let non_generic = generic.replace("class Cache<T>", "class Cache");
+    assert_eq!(csharp_caller_targets(&non_generic), (vec![], vec![1], false));
+    let other = "class Cache { public void Target() {} }";
+    for (source, expected) in [
+        (format!("{generic}\n{other}"), 1),
+        (format!("{other}\n{generic}"), 2),
+    ] {
+        assert_eq!(csharp_caller_targets(&source), (vec![expected], vec![], true));
+    }
+
+    for members in [
+        "    public partial void Target();\n    public partial void Target() {}",
+        "#if DEBUG\n    public void Target() {}\n#else\n    public void Target() {}\n#endif",
+    ] {
+        let source = format!(
+            "partial class Worker {{\n{members}\n}}\n\
+             class Holder {{ public static Worker Instance {{ get; }} }}\n\
+             class Binder {{ public void Caller() {{ Holder.Instance.Target(); }} }}"
+        );
+        let (resolved, ambiguous, safe) = csharp_caller_targets(&source);
+        assert_eq!(resolved.len(), 2, "{members}: {ambiguous:?}");
+        assert!(ambiguous.is_empty() && safe);
+    }
+}
+
+#[test]
+fn test_csharp_exact_receiver_preserves_inherited_same_name_member() {
+    let source = "class Log { public void Target(string value) {} }\n\
+                  class Base { protected Log Log { get; } }\n\
+                  class Binder : Base { public void Caller() { Log.Target(\"1\"); } }";
+    assert_eq!(csharp_caller_targets(source), (vec![1], vec![], true));
+}
+
+#[test]
+fn test_csharp_exact_receiver_preserves_static_and_value_targets() {
+    for receiver in ["Config", "Ns.Config", "Derived", "@Config"] {
+        let source = format!(
+            "namespace Ns {{ public class Config {{ public static void Target(string value) {{}} }} }}\n\
+             class Derived : Ns.Config {{}}\n\
+             class Binder {{ public void Caller() {{ {receiver}.Target(\"1\"); }} }}"
+        );
+        assert_eq!(csharp_caller_targets(&source), (vec![1], vec![], true), "{receiver}");
+    }
+    let generic = "namespace Ns { class Cache<T> { public static void Target(string value) {} } }\n\
+                   class Binder { public void Caller() { Ns.Cache<int>.Target(\"1\"); } }";
+    assert_eq!(csharp_caller_targets(generic), (vec![1], vec![], true));
+    for member in ["public Log Name;", "public Log Name { get; }"] {
+        let source = format!(
+            "class Log {{ public void Target() {{}} }}\n\
+             class Binder {{ {member} public void Caller() {{ Name.Target(); }} }}"
+        );
+        assert_eq!(csharp_caller_targets(&source), (vec![1], vec![], true), "{member}");
+    }
+    let source = "class Log { public void Target(string value) {} }\n\
+                  class Other { public void Target(string value) {} }\n\
+                  class Binder { public void Caller() { Find().Target(\"1\"); } }";
+    assert_eq!(csharp_caller_targets(source), (vec![], vec![1, 2], false));
+    let inherited = "class Log { public void Target() {} }\n\
+                     class Base { protected Log Name { get; } }\n\
+                     class Binder : Base { public void Caller() { Name.Target(); } }";
+    assert_eq!(csharp_caller_targets(inherited), (vec![], vec![1], false));
+}
+
+#[test]
 fn test_csharp_converted_argument_overload_selection() {
     type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a str, &'a [u64], &'a [u64]);
     let cases: [Case; 23] = [

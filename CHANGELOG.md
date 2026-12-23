@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Check C# static method owners even for exact argument matches.** `xray_callers`
+  no longer reports an unrelated static method just because its parameters match.
+  A possible instance call through an unproven name stays ambiguous (#584).
+
 - **Find earlier commits across renames.** `xray_git_history` with `noCache=true`
   and `xray_git_diff` now follow the file before applying dates, author, message
   and result limits ([#547](https://github.com/pustynsky/xray/issues/547)).
