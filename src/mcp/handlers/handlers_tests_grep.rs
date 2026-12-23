@@ -3551,18 +3551,130 @@ fn test_mixed_or_count_only_and_pagination_use_merged_results() {
     cleanup_tmp(&tmp);
 }
 
+fn mixed_grep_fixture() -> (HandlerContext, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(tmp.path());
+    std::fs::create_dir_all(root.join("included/skew")).unwrap();
+    for (path, text) in [
+        ("included/Substring.cs", "handlePostMessage\n"),
+        ("included/Phrase.cs", "ADDEVENTLISTENER('MESSAGE\n"),
+        ("included/Both.cs", "HandlePostMessage addEventListener('message\naddEventListener('message\n"),
+        ("included/NearMiss.cs", "addEventListener(\"message\n"),
+        ("Excluded.cs", "handlePostMessage addEventListener('message\n"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    for i in 0..24 {
+        std::fs::write(root.join(format!("included/skew/Dominant{i:02}.cs")), "handlePostMessage\n".repeat(8)).unwrap();
+    }
+    let content_index = crate::build_content_index(&crate::ContentIndexArgs {
+        dir: root.to_string_lossy().to_string(),
+        threads: 1,
+        ..Default::default()
+    }).unwrap();
+    let ctx = HandlerContextBuilder::new()
+        .with_content_index(content_index)
+        .with_server_dir(root.to_string_lossy().to_string())
+        .with_index_base(root.join(".index"))
+        .build();
+    (ctx, tmp)
+}
+
 #[test]
-fn test_mixed_and_returns_validation_error() {
-    let (ctx, tmp) = make_e2e_substring_ctx();
-    let result = dispatch_tool(&ctx, "xray_grep", &json!({
-        "terms": ["private readonly", "connectionfactory"],
-        "mode": "and"
-    }));
+fn test_mixed_and_intersects_case_insensitive_scoped_results() {
+    let (ctx, _tmp) = mixed_grep_fixture();
+    let mut query = json!({
+        "terms": ["pOstMessage", "addEventListener('message", "POSTMESSAGE"],
+        "dir": "included",
+        "excludeDir": ["skew"],
+        "showLines": true,
+        "maxResults": 0,
+    });
+    let or_output = regex_queue_output(&ctx, &query);
+    assert_eq!(or_output["summary"]["totalFiles"], 3);
+    assert_eq!(or_output["summary"]["totalOccurrences"], 5);
+    for name in ["Substring.cs", "Phrase.cs", "Both.cs"] {
+        assert!(or_output["files"].as_array().unwrap().iter()
+            .any(|file| file["path"].as_str().unwrap().ends_with(name)));
+    }
 
-    assert!(result.is_error);
-    assert!(result.content[0].text.contains("Mixed substring and phrase terms"));
+    let substring = json!({"term": "postmessage", "mode": "substring"});
+    let phrase = json!({"term": "addeventlistener('message", "mode": "phrase"});
+    for (terms, plan) in [
+        (json!(["pOstMessage", "addEventListener('message", "POSTMESSAGE"]), json!([substring, phrase])),
+        (json!(["addEventListener('message", "pOstMessage"]), json!([phrase, substring])),
+    ] {
+        query["terms"] = terms;
+        query["mode"] = json!("and");
+        query.as_object_mut().unwrap().remove("countOnly");
+        let output = regex_queue_output(&ctx, &query);
+        let files = output["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0]["path"].as_str().unwrap().ends_with("Both.cs"));
+        assert_eq!(files[0]["occurrences"], 3);
+        assert_eq!(files[0]["lines"], json!([1, 2]));
+        let preview_lines: Vec<u64> = files[0]["lineContent"].as_array().unwrap().iter()
+            .flat_map(|block| block["matchIndices"].as_array().unwrap().iter()
+                .map(move |index| block["startLine"].as_u64().unwrap() + index.as_u64().unwrap()))
+            .collect();
+        assert_eq!(preview_lines, [1, 2]);
+        assert_eq!(output["summary"]["searchMode"], "mixed-and");
+        assert!(output["summary"].get("autoBalance").is_none());
+        assert_eq!(output["execution"]["perTermModes"], plan);
 
-    cleanup_tmp(&tmp);
+        query["countOnly"] = json!(true);
+        let count = regex_queue_output(&ctx, &query);
+        assert_eq!(count["summary"]["totalFiles"], 1);
+        assert_eq!(count["summary"]["totalOccurrences"], 3);
+        assert!(count.get("files").is_none());
+        assert_eq!(count["execution"]["perTermModes"], output["execution"]["perTermModes"]);
+    }
+    assert_eq!(or_output["execution"]["perTermModes"], json!([
+        {"term": "postmessage", "mode": "substring"},
+        {"term": "addeventlistener('message", "mode": "phrase"},
+    ]));
+}
+
+#[test]
+fn test_mixed_or_balances_before_deterministic_cursor_pages() {
+    let (ctx, _tmp) = mixed_grep_fixture();
+    let mut query = json!({
+        "terms": ["addEventListener('message", "postMessage"],
+        "dir": "included",
+        "maxOccurrencesPerTerm": 1,
+        "maxResults": 0,
+    });
+    let unpaged = regex_queue_output(&ctx, &query);
+    let files = unpaged["files"].as_array().unwrap();
+    assert_eq!(unpaged["summary"]["totalFiles"], 27);
+    assert_eq!(unpaged["summary"]["totalOccurrences"], 197);
+    assert_eq!(unpaged["summary"]["autoBalance"]["droppedFiles"], 24);
+    assert_eq!(files.len(), 3);
+    for name in ["Phrase.cs", "Both.cs"] {
+        assert!(files.iter().any(|file| file["path"].as_str().unwrap().ends_with(name)));
+    }
+
+    query["maxResults"] = json!(1);
+    let mut tokens = Vec::new();
+    for pass in 0..2 {
+        query.as_object_mut().unwrap().remove("continuationToken");
+        for (i, expected) in files.iter().enumerate() {
+            let page = regex_queue_output(&ctx, &query);
+            assert_eq!(page["files"].as_array().unwrap().as_slice(), std::slice::from_ref(expected));
+            let token = &page["resultStatus"]["page"]["continuationToken"];
+            if i + 1 == files.len() {
+                assert!(token.is_null());
+            } else {
+                assert!(token.is_string());
+                if pass == 0 {
+                    tokens.push(token.clone());
+                } else {
+                    assert_eq!(*token, tokens[i]);
+                }
+                query["continuationToken"] = token.clone();
+            }
+        }
+    }
 }
 
 /// Multi-phrase OR: explicit phrase:true with comma-separated terms.

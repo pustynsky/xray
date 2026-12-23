@@ -151,11 +151,11 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
                     },
                     "substring": {
                         "type": "boolean",
-                        "description": "Within-token matching; disabled by regex/phrase. Mixed OR plans per term; mixed AND unsupported."
+                        "description": "Within-token matching; disabled by regex/phrase. Mixed OR and AND plan per term: identifiers use substring matching and terms with whitespace or punctuation use literal phrase matching. Mixed responses report execution.perTermModes."
                     },
                     "autoBalance": {
                         "type": "boolean",
-                        "description": "Auto-balance multi-term substring-OR results (default: true). When ONE term has >10× more occurrences than the rarest matched term, dominant-only files are trimmed beyond an auto-derived cap (`min(100, max(20, 2*second_max))`) so rare-term matches stay visible. Files matching ≥2 terms are always kept. Set false to opt out (return raw TF-IDF order). No effect on AND mode, regex, phrase, or single-term queries."
+                        "description": "Auto-balance multi-term substring-OR and mixed-OR results (default: true). When ONE term has >10× more occurrences than the rarest matched term, dominant-only files are trimmed beyond an auto-derived cap (`min(100, max(20, 2*second_max))`) so rare-term matches stay visible. Files matching ≥2 terms are always kept. Set false to opt out (return raw TF-IDF order). No effect on AND mode, regex, phrase-only, or single-term queries."
                     },
                     "maxOccurrencesPerTerm": {
                         "type": "integer",

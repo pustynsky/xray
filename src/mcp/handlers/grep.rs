@@ -695,6 +695,22 @@ fn build_grep_execution(
     execution
 }
 
+fn build_substring_execution(
+    params: &GrepSearchParams,
+    search_mode: &str,
+    raw_terms: &[String],
+    total_files: usize,
+) -> Value {
+    let mut execution = build_grep_execution(params, search_mode, None, false, Some(total_files), None);
+    if effective_mode_family(search_mode) == "mixed" {
+        execution["perTermModes"] = Value::Array(raw_terms.iter().map(|term| {
+            let mode = if has_non_token_chars(term) { "phrase" } else { "substring" };
+            json!({ "term": term, "mode": mode })
+        }).collect());
+    }
+    execution
+}
+
 fn build_grep_result_status(
     returned_files: usize,
     returned_occurrences: usize,
@@ -4074,7 +4090,7 @@ fn build_substring_response(
         if let Some(phrase_diag) = phrase_diag {
             mark_phrase_incomplete_result_status(&mut result_status, phrase_diag);
         }
-        let execution = build_grep_execution(params, &search_mode_label, None, false, Some(total_files), None);
+        let execution = build_substring_execution(params, &search_mode_label, raw_terms, total_files);
         let response_finalize_start = ctx.metrics.then(Instant::now);
         let mut output = finalize_grep_output(
             json!({ "summary": summary }),
@@ -4174,7 +4190,7 @@ fn build_substring_response(
     if let Some(phrase_diag) = phrase_diag {
         mark_phrase_incomplete_result_status(&mut result_status, phrase_diag);
     }
-    let execution = build_grep_execution(params, &search_mode_label, None, false, Some(total_files), None);
+    let execution = build_substring_execution(params, &search_mode_label, raw_terms, total_files);
     let response_finalize_start = ctx.metrics.then(Instant::now);
     let mut output = finalize_grep_output(
         json!({
@@ -4233,27 +4249,20 @@ fn handle_substring_search(
         .count();
     let mixed_terms = phrase_term_count > 0 && phrase_term_count < raw_terms.len();
 
-    if !mixed_terms {
-        if let Some(result) =
+    if !mixed_terms
+        && let Some(result) =
             auto_switch_to_phrase_if_needed(ctx, index, terms, &raw_terms, params, scope)
-        {
-            return result;
-        }
-    } else if params.mode_and {
-        return ToolCallResult::error(
-            "Mixed substring and phrase terms do not support mode='and' yet; split the query or choose phrase=true or lineRegex=true"
-                .to_string(),
-        );
+    {
+        return result;
     }
 
     let trigram_idx = &index.trigram;
     let total_docs = index.files.len() as f64;
-    let search_mode = if mixed_terms {
-        "mixed-or"
-    } else if params.mode_and {
-        "and"
-    } else {
-        "or"
+    let search_mode = match (mixed_terms, params.mode_and) {
+        (true, true) => "mixed-and",
+        (true, false) => "mixed-or",
+        (false, true) => "and",
+        (false, false) => "or",
     };
     if params.trigram_stale {
         debug!(

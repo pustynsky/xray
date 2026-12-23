@@ -356,9 +356,20 @@ environment, unknown args produce an immediate error response — useful in CI
 and for agent test runners that want to surface mistakes loudly. Default is
 warning-only so existing scripts don't break.
 
+## `xray_grep` mixed terms
+
+In the default substring mode, a request can mix identifier substrings with
+literal phrases. For example, `terms=["postMessage","addEventListener('message"]`
+finds `postMessage` inside a token and matches the second term literally.
+Both are case-insensitive. `mode="or"` returns files matching either term;
+`mode="and"` requires both in the same file, not necessarily on the same line.
+Mixed responses report `execution.effectiveMode="mixed"` and
+`execution.perTermModes` in the order of the normalized, deduplicated terms.
+Explicit `phrase=true` still treats every term as a literal phrase.
+
 ## `xray_grep` multi-term auto-balance
 
-Multi-term substring-OR queries (e.g.
+Multi-term substring-OR and mixed-OR queries (e.g.
 `terms=["TODO","clearTimeout","localStorage"]`) auto-balance when ONE term
 contributes ≥10× more total occurrences than the rarest matched term.
 Dominant-only files beyond an auto-derived cap (`min(100, max(20, 2 *
@@ -426,7 +437,7 @@ bound to the original request, not to normalized or compiled patterns.
 | `countOnly`    | boolean | false   | Return counts only — no file list (CLI: `-c/--count`)                                                |
 | `filesOnly`    | boolean | false   | Paths only, no per-file detail (`grep -l`)                                                           |
 | `invert`       | boolean | false   | Return files that do **not** match (`grep -L`). Implies `filesOnly`, requires a scope filter, and is mutually exclusive with `countOnly` |
-| `autoBalance`  | boolean | true    | Trim dominant-term-only files in multi-term substring-OR queries — see [auto-balance](#xray_grep-multi-term-auto-balance) |
+| `autoBalance`  | boolean | true    | Trim dominant-term-only files in multi-term substring-OR and mixed-OR queries — see [auto-balance](#xray_grep-multi-term-auto-balance) |
 | `maxOccurrencesPerTerm` | integer | 0 | Explicit auto-balance cap (0 = derive from the second-largest term)                          |
 
 `file` and `exclude` compare literal, case-insensitive path substrings with
