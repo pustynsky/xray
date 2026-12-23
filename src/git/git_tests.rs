@@ -423,7 +423,7 @@ fn test_parse_commit_record_preserves_field_separator_and_full_body() {
     let full_output = format!(
         "empty\0date0\0name0\0email0\0\0\0{}\0hash\0date\0name\0email\0{subject}\0{full_message}\0{}\0", 1, 2
     );
-    let full_infos: Vec<_> = parse_full_commit_output(&full_output).map(|record| record.unwrap().0).collect();
+    let full_infos: Vec<_> = parse_full_commit_output(&full_output, None).map(|record| record.unwrap().commit).collect();
     assert_eq!(full_infos.len(), 2);
     assert_eq!(full_infos[0].hash, "empty");
     assert_eq!(full_infos[0].message, "");
@@ -1020,7 +1020,7 @@ fn test_get_commit_diff_merge_commit_uses_first_parent() {
     let merge_hash = String::from_utf8(merge_hash).expect("hash utf-8").trim().to_string();
 
     let patch =
-        get_commit_diff(repo_str, &merge_hash, "f.txt").expect("get_commit_diff must succeed");
+        get_commit_diff(repo_str, &merge_hash, "f.txt", None).expect("get_commit_diff must succeed");
     assert!(
         patch.contains("-v2-main") && patch.contains("+v2-merged"),
         "merge commit patch must show first-parent diff (-v2-main / +v2-merged) — \

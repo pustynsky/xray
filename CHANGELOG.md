@@ -10,6 +10,10 @@
   no longer confirms a call based on one exact argument when another argument
   could select an overload that requires a conversion (#585).
 
+- **Show patches under historical filenames.** `xray_git_diff` now returns
+  earlier edits across renames and copies recognized by Git, even when filters
+  hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).
+
 - **Remove unused Roo Code assets.** Removed repository rules, the old Roo
   transcript analyzer, and the manual setup example. The installer's
   `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
