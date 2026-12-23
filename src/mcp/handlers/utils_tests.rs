@@ -3646,7 +3646,9 @@ fn test_validate_search_dir_through_symlinked_subdir() {
 
     // root/personal -> external (the docs/personal pattern)
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&external, root.join("personal")).unwrap();
+    if !crate::try_test_dir_symlink(&external, root.join("personal")) {
+        return;
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&external, root.join("personal")).unwrap();
 
@@ -3699,7 +3701,9 @@ fn test_resolve_dir_to_absolute_through_symlinked_subdir() {
 
     // root/personal -> external (the docs/personal pattern)
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&external, root.join("personal")).unwrap();
+    if !crate::try_test_dir_symlink(&external, root.join("personal")) {
+        return;
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&external, root.join("personal")).unwrap();
 

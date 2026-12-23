@@ -74,6 +74,27 @@ Test files are split by language module to stay maintainable. See [Architecture]
 | Property tests | Tokenizer invariants, posting roundtrip, index consistency, TF-IDF ordering |
 | Benchmarks | Tokenizer throughput, index lookup latency, TF-IDF scoring, regex scan |
 
+### Windows symlink fixtures
+
+On Windows, run the suite with `cargo test --workspace --locked -- --show-output`
+to see fixture diagnostics. If creating a symlink fails with Windows error 1314
+(`ERROR_PRIVILEGE_NOT_HELD`), the affected assertions are skipped and the log
+says why (even if the test harness reports `ok`). Other creation errors fail
+the test. No elevation is required to run the rest of the suite.
+
+To require the real CLI traversal assertions on an already symlink-capable
+Windows environment (for example, with Developer Mode already enabled), run
+this in a fresh PowerShell session:
+
+```powershell
+$env:XRAY_TEST_REQUIRE_SYMLINKS = '1'
+cargo test --locked --test cli_traversal -- --show-output
+```
+
+Expect both tests to pass with zero ignored. The required Windows CI job uses
+the same strict setting for the workspace suite and verifies that both named
+CLI scenarios passed. In strict mode, even error 1314 fails the test.
+
 ## CI validation
 
 Pull requests with ordinary Rust source or test changes run Windows and Linux

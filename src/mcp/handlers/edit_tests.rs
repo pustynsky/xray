@@ -6039,7 +6039,9 @@ fn test_classify_for_sync_reindex_through_symlinked_subdir() {
 
     // root/personal -> external
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&external, root.join("personal")).unwrap();
+    if !crate::try_test_dir_symlink(&external, root.join("personal")) {
+        return;
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&external, root.join("personal")).unwrap();
 
@@ -6058,9 +6060,12 @@ fn test_classify_for_sync_reindex_through_symlinked_subdir() {
 }
 
 
+#[track_caller]
 fn create_test_file_symlink(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(windows)]
-    return std::os::windows::fs::symlink_file(target, link).is_ok();
+    return crate::test_symlinks::created(
+        std::os::windows::fs::symlink_file(target, link), target, link, crate::test_symlinks::required(),
+    );
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link).unwrap();
@@ -6071,9 +6076,10 @@ fn create_test_file_symlink(target: &std::path::Path, link: &std::path::Path) ->
 }
 
 
+#[track_caller]
 fn create_test_dir_symlink(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(windows)]
-    return std::os::windows::fs::symlink_dir(target, link).is_ok();
+    return crate::try_test_dir_symlink(target, link);
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link).unwrap();

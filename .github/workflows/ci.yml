@@ -147,8 +147,19 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test --workspace --locked
-        run: cargo test --workspace --locked
+      - name: cargo test --workspace --locked (require real symlink coverage)
+        shell: pwsh
+        env:
+          XRAY_TEST_REQUIRE_SYMLINKS: '1'
+        run: |
+          cargo test --workspace --locked -- --format pretty --color never | Tee-Object -Variable output
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) { exit $exitCode }
+          foreach ($name in 'grep_normalized_extensions_cli_modes', 'existing_cache_refusal_and_valid_empty_cli_output') {
+            if (@(@($output) -ceq "test $name ... ok").Count -ne 1) {
+              throw "Required real CLI traversal test did not pass exactly once: $name"
+            }
+          }
       - name: Check that tests left no index files in the repository
         shell: pwsh
         run: |

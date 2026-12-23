@@ -1987,11 +1987,8 @@ fn test_xray_fast_invalidate_via_none() {
 #[test]
 fn test_xray_fast_subdir_filter_through_symlinked_subdir() {
     use std::io::Write;
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let tmp_dir = std::env::temp_dir().join(format!("xray_fast_symlink_{}_{}", std::process::id(), id));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let tmp_dir = crate::canonicalize_test_root(&tmp_dir);
+    let fixture = tempfile::Builder::new().prefix("xray_fast_symlink_").tempdir().unwrap();
+    let tmp_dir = crate::canonicalize_test_root(fixture.path());
 
     // Workspace root with a real file under `inner/`.
     let workspace = tmp_dir.join("workspace");
@@ -2011,17 +2008,16 @@ fn test_xray_fast_subdir_filter_through_symlinked_subdir() {
     }
 
     // Symlink workspace/personal -> external (the docs/personal pattern).
-    // Skip the test if symlink creation fails (Windows requires Developer
-    // Mode or admin; CI environments often grant it but we don't want a
-    // permission failure to misclassify the regression).
     let symlink_path = workspace.join("personal");
     #[cfg(windows)]
-    let symlink_result = std::os::windows::fs::symlink_dir(&external, &symlink_path);
+    if !crate::try_test_dir_symlink(&external, &symlink_path) {
+        return;
+    }
     #[cfg(unix)]
     let symlink_result = std::os::unix::fs::symlink(&external, &symlink_path);
+    #[cfg(unix)]
     if symlink_result.is_err() {
         eprintln!("Skipping symlink test: cannot create symlink ({:?})", symlink_result);
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return;
     }
 
@@ -2086,8 +2082,6 @@ fn test_xray_fast_subdir_filter_through_symlinked_subdir() {
         "Subdir filter must EXCLUDE `inner/foo.cs` when dir=`{}`. Payload=`{}`",
         symlink_dir, payload_str
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 // ─── Security: workspace boundary enforcement (MAJOR-14) ────────────────────

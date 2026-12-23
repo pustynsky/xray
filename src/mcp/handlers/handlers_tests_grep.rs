@@ -4052,18 +4052,14 @@ fn test_grep_dir_as_file_auto_convert_does_not_match_nested_same_basename() {
 
 #[test]
 fn test_grep_dir_as_file_auto_convert_preserves_logical_symlink_path() {
-    static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = C.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let tmp_raw = std::env::temp_dir().join(format!("grep_symlink_exact_{}_{}", std::process::id(), id));
-    let _ = std::fs::remove_dir_all(&tmp_raw);
-    std::fs::create_dir_all(&tmp_raw).unwrap();
+    let fixture = tempfile::Builder::new().prefix("grep_symlink_exact_").tempdir().unwrap();
     // Canonicalize the tmp root so all derived paths match the form the
     // indexer records. On Windows CI `std::env::temp_dir()` returns the 8.3
     // short form (`RUNNER~1`) while `WalkBuilder` records the long form
     // (`runneradmin`); without this normalisation the fixture's
     // `logical_norm` (built from the short form) would not equal the indexed
     // path and the sanity assertion would fire spuriously on the runner.
-    let tmp = crate::canonicalize_test_root(&tmp_raw);
+    let tmp = crate::canonicalize_test_root(fixture.path());
     let root = tmp.join("root");
     let external = tmp.join("external");
     std::fs::create_dir_all(&root).unwrap();
@@ -4071,7 +4067,9 @@ fn test_grep_dir_as_file_auto_convert_preserves_logical_symlink_path() {
     std::fs::write(external.join("note.md"), "xraySymlinkExactMarker\n").unwrap();
 
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&external, root.join("personal")).unwrap();
+    if !crate::try_test_dir_symlink(&external, root.join("personal")) {
+        return;
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&external, root.join("personal")).unwrap();
 
@@ -4114,8 +4112,6 @@ fn test_grep_dir_as_file_auto_convert_preserves_logical_symlink_path() {
         scoped_paths);
     assert!(scoped_out["summary"]["dirAutoConverted"].as_str().is_some(),
         "dirAutoConverted note must still be present after logical-path-preserving fix");
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
