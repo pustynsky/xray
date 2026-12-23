@@ -2036,9 +2036,9 @@ fn apply_literal_prefilter_summary(
     //   2. `info.used == false` AND we have a `reason`  → attempted-but-
     //      discarded copy that points the user at `summary.literalPrefilter`
     //      so they understand why narrowing failed (short-circuit, OR-bail,
-    //      fragments-too-short). Without this override, the default copy
+    //      words too common). Without this override, the default copy
     //      installed by `build_grep_base_summary` would falsely claim the
-    //      regex has no extractable required-substring prefix.
+    //      regex requires no word that could narrow the search.
     //   3. `info.used == false` AND no `reason`  → by construction the
     //      prefilter wasn't even attempted (non-lineRegex caller); leave
     //      the default copy untouched.

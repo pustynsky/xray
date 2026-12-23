@@ -7,7 +7,7 @@
   pattern starts with something else. For example, `//\s*(TODO|FIXME)` reads
   only files with `todo` or `fixme`; previously it read every file in scope.
   Results are unchanged and no reindex is needed. Patterns with `Σ` no longer
-  miss words that end in `ς`. Every alternative of a `|` needs a word of at
+  miss words where it lowercases differently (`ς` at the end of a word). Every alternative of a `|` needs a word of at
   least 3 characters. Very common words are ignored in small scopes, where
   looking them up would take longer than reading the files.
 - **Find C# calls through fields declared in another partial class file.**

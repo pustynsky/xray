@@ -84,10 +84,10 @@ spectrum; the main ones are:
 | `\d+`                        | No extractable literal, exits early                           |
 | `(foo|bar|baz|...)*`         | Long OR chain, worst-case literal-set walk                    |
 
-Runtime budget: each pattern should parse + extract in `< 50 µs` on a
-modern CI runner. If a future regression pushes any pattern over `1 ms`
-the prefilter becomes a net loss for small repos and the gating
-threshold needs to be re-tuned.
+Extraction takes tens of microseconds for typical patterns. Extreme ones,
+such as 100 nested groups or thousands of alternatives, take milliseconds.
+Size limits in the extractor keep that cost bounded. Investigate if a
+typical pattern exceeds `1 ms`.
 
 ## Provenance
 
@@ -117,6 +117,9 @@ Cross-session validation by an external MCP-agent against `C:\Repos\Shared`
 - For the no-literal case the round-3 `perfHint` `"attempted but did not narrow"` text fires correctly with `reason` quoted inline.
 
 ### Alternation-split impact (UX gap, motivates follow-up story)
+
+> Historical: since December 2026 the extractor analyses the whole pattern,
+> so this alternation needs both words of each branch without being split.
 
 Same underlying intent as the OR pattern above, restructured by the
 agent during exploration:

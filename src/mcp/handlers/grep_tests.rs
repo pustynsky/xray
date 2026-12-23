@@ -1224,7 +1224,7 @@ fn test_apply_literal_prefilter_summary_attempted_but_discarded_overrides_defaul
     // by `build_grep_base_summary` is misleading -- the regex DID have an
     // extractable literal, the prefilter just chose not to use it.
     // `apply_literal_prefilter_summary` must replace that copy with one that
-    // points the user at `summary.literalPrefilter.reason`.
+    // points the user at `execution.reason`.
     use serde_json::json;
     let mut summary = json!({
         "perfHint": "lineRegex took 5000ms ... could not narrow the search ...",
