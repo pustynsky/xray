@@ -11,7 +11,11 @@ and new feature, including a single request made in chat:
    Reading code and measuring come first when they help to state the problem.
 2. **Implement the agreed decision** with regression tests. If new evidence
    changes the risk or the contract, update the decision before continuing.
-3. **Get an independent review** of the final diff, following
+3. **Get acceptance from QA and Product** on the working patch and its validation
+   evidence when it changes public behavior or departs from the agreed decision.
+   Follow [Post-Implementation Acceptance](.github/skills/autonomous-fixes/SKILL.md#post-implementation-acceptance).
+   Otherwise state why it is not needed.
+4. **Get an independent review** of the final diff, following
    [review routing](#review-routing), before publishing or reporting completion.
    Corrections from review or CI stay under the same decision unless they change
    the risk or the contract.
