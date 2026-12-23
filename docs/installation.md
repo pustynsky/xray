@@ -756,7 +756,9 @@ servers, settings and attributes are preserved. The old single-line snapshot
 form is removed without reformatting the upstream config when possible.
 The script never restores the whole root file from `HEAD` or an old backup.
 
-New setup supports Git worktrees. **Legacy filter removal is refused while
+Setup, restore, and uninstall support Git worktree paths with non-ASCII
+characters on Windows PowerShell 5.1 and PowerShell 7. No console code-page
+change is needed. **Legacy filter removal is refused while
 multiple worktrees share its metadata.** Coordinate cleanup in a single-worktree
 clone before retrying; setup does not edit other worktrees or tear down a filter
 they may still depend on. Cleanup failures are reported without claiming a

@@ -46,8 +46,10 @@ function Write-FixtureFile {
 }
 
 function New-Fixture {
+    param([string]$RepoName = 'repo with spaces')
+
     $directory = Join-Path $root ([Guid]::NewGuid().ToString('N'))
-    $repo = Join-Path $directory 'repo with spaces'
+    $repo = Join-Path $directory $RepoName
     $install = Join-Path $directory 'install with spaces'
     New-Item -ItemType Directory -Path $repo, $install -Force | Out-Null
     Write-FixtureFile -Path (Join-Path $install 'xray.exe') -Text 'test binary; never executed'
@@ -62,13 +64,13 @@ function New-Fixture {
 }
 
 function Invoke-FixtureSetup {
-    param($Fixture, [hashtable]$Parameters = @{}, [switch]$Inline, [string]$Location, [string]$BackupReplacement, [string]$DriveRoot)
+    param($Fixture, [hashtable]$Parameters = @{}, [switch]$Inline, [string]$Location, [string]$BackupReplacement, [string]$DriveRoot, [switch]$OemOutput)
     $arguments = @{
         RepoPath = $Fixture.Repo; InstallDir = $Fixture.Install
         SkipDownload = $true; Extensions = ' .CS, md,cs '; Force = $true
     }
     foreach ($key in $Parameters.Keys) { $arguments[$key] = $Parameters[$key] }
-    $payload = @{ Path = $scriptPath; Arguments = $arguments; Inline = [bool]$Inline; Location = $Location; BackupReplacement = $BackupReplacement; DriveRoot = $DriveRoot } | ConvertTo-Json -Depth 10 -Compress
+    $payload = @{ Path = $scriptPath; Arguments = $arguments; Inline = [bool]$Inline; Location = $Location; BackupReplacement = $BackupReplacement; DriveRoot = $DriveRoot; OemOutput = [bool]$OemOutput } | ConvertTo-Json -Depth 10 -Compress
     $encodedPayload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
     $code = @'
 $ErrorActionPreference = 'Stop'
@@ -88,6 +90,12 @@ if ($payload.BackupReplacement) {
         & $copyItem @PSBoundParameters
     }
 }
+if ($payload.OemOutput) {
+    [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437)
+    $inputCodePage = [Console]::InputEncoding.CodePage
+    $outputCodePage = [Console]::OutputEncoding.CodePage
+    $pipelineCodePage = $OutputEncoding.CodePage
+}
 $global:LASTEXITCODE = 73
 try {
     if ($payload.Inline) {
@@ -105,11 +113,20 @@ catch {
     Write-Output ("Setup failed: " + $_.Exception.Message)
     exit 1
 }
+finally {
+    if ($payload.OemOutput -and $outputCodePage -eq 437 -and
+        [Console]::InputEncoding.CodePage -eq $inputCodePage -and
+        [Console]::OutputEncoding.CodePage -eq $outputCodePage -and
+        $OutputEncoding.CodePage -eq $pipelineCodePage) {
+        Write-Output 'XRAY_FIXTURE_OEM_ENCODING_UNCHANGED'
+    }
+}
 '@.Replace('__PAYLOAD__', $encodedPayload)
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $powerShellExe
     $info.Arguments = '-NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
     $info.UseShellExecute = $false
+    $info.CreateNoWindow = $OemOutput.IsPresent
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.EnvironmentVariables['COPILOT_HOME'] = $Fixture.Home
@@ -1482,6 +1499,91 @@ try {
     }
 
     if (-not $UserMcpOnly) {
+    $useOemOutput = [Environment]::OSVersion.Platform -eq 'Win32NT'
+    if ($useOemOutput) {
+        Test-Case 'Git probes select the first executable on PATH' {
+            $f = New-Fixture
+            $firstGit = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+            $fallback = Join-Path (Split-Path -Parent $f.Repo) 'fallback git\git.exe'
+            Write-FixtureFile $fallback 'test binary; must not be executed'
+            $oldPath = $env:PATH
+            try {
+                $env:PATH = @((Split-Path -Parent $firstGit), (Split-Path -Parent $fallback), $oldPath) -join [IO.Path]::PathSeparator
+                $matchesOnPath = @(Get-Command git -CommandType Application)
+                Assert-True ($matchesOnPath[0].Source -ceq $firstGit -and $matchesOnPath.Source -contains $fallback) 'Two distinct Git applications are discoverable, with the working one first'
+                Assert-Success (Invoke-FixtureSetup $f @{ EnableVSCode = $true })
+            }
+            finally { $env:PATH = $oldPath }
+            Assert-True (Test-Path -LiteralPath (Join-Path $f.Repo '.vscode\mcp.json')) 'Setup wrote the config using the first Git'
+            Assert-True (Test-GitIgnoresPath $f.Repo '.vscode/mcp.json') 'Setup used Git to protect the config'
+        }
+    }
+
+    $gitPathCases = [ordered]@{
+        ASCII = 'ascii'
+        Spaces = 'with spaces'
+        Accented = ('caf' + [char]0xE9)
+        Cyrillic = ([string][char]0x416 + [char]0x438 + [char]0x432)
+    }
+    foreach ($case in $gitPathCases.GetEnumerator()) {
+        Test-Case "Git paths survive OEM decoding ($($case.Key))" {
+            $f = New-Fixture -RepoName "main-$($case.Value)"
+            $main = $f.Repo
+            $linked = Join-Path (Split-Path -Parent $main) "linked-$($case.Value)"
+            [void](Invoke-SetupGit $main @('worktree', 'add', '--quiet', '--detach', $linked))
+            $nested = Join-Path $linked 'nested'
+            New-Item -ItemType Directory -Path $nested | Out-Null
+            $exclude = Join-Path $main '.git\info\exclude'
+            $config = Join-Path $linked '.github\mcp.json'
+            $launcher = Join-Path $linked 'copilot-xray.cmd'
+            $original = '{"mcpServers":{}}'
+            Write-FixtureFile $config $original
+            Write-FixtureFile (Join-Path $linked '.mcp.json') $original
+
+            Assert-Success (Invoke-FixtureSetup $f @{ EnableCopilotCli = $true } -OemOutput:$useOemOutput)
+            $f.Repo = $nested
+            $setupResult = Invoke-FixtureSetup $f @{ EnableCopilotCli = $true } -Inline -OemOutput:$useOemOutput
+            Assert-Success $setupResult
+            Assert-True ((Get-FixtureJson $config).mcpServers.xray.args -ccontains $linked) 'Setup discovered the exact linked root'
+            Assert-True (Test-Path -LiteralPath $launcher) 'Launcher created at the linked root'
+            Assert-True ([IO.File]::ReadAllLines($exclude) -ccontains '/copilot-xray.cmd') 'Setup wrote to the actual shared exclude'
+
+            $f.Repo = $main
+            $mainUninstall = Invoke-FixtureSetup $f @{ Uninstall = $true; KeepBinary = $true } -OemOutput:$useOemOutput
+            Assert-Success $mainUninstall
+            Assert-True ([IO.File]::ReadAllLines($exclude) -ccontains '/copilot-xray.cmd') 'Main uninstall protects the linked launcher'
+            Assert-True (Test-Path -LiteralPath $launcher) 'Main uninstall leaves the linked launcher intact'
+
+            $f.Repo = $nested
+            $restoreResult = Invoke-FixtureSetup $f @{ Restore = $true } -OemOutput:$useOemOutput
+            Assert-Success $restoreResult
+            Assert-True ([IO.File]::ReadAllText($config) -ceq $original) 'Restore recovered the linked backup exactly'
+            Assert-True (-not (Test-Path -LiteralPath $launcher)) 'Restore removed the linked launcher'
+            Assert-True ([IO.File]::ReadAllLines($exclude) -cnotcontains '/copilot-xray.cmd') 'Restore removed the unused shared launcher rule'
+            Assert-True ([IO.File]::ReadAllLines($exclude) -ccontains '/.github/mcp.json') 'Restored config remains protected'
+
+            Remove-Item -LiteralPath $config
+            $linkedUninstall = Invoke-FixtureSetup $f @{ Uninstall = $true; KeepBinary = $true } -OemOutput:$useOemOutput
+            Assert-Success $linkedUninstall
+            Assert-True ([IO.File]::ReadAllLines($exclude) -cnotcontains '/.github/mcp.json') 'Final uninstall removed the unused shared config rule'
+
+            Write-FixtureFile $config $original
+            Write-FixtureFile "$config.bak" $original
+            [void](Invoke-SetupGit $linked @('add', '--force', '--', '.github/mcp.json', '.github/mcp.json.bak'))
+            $index = Get-ResolvedGitPath $linked 'index'
+            $protected = @((Get-FileHash -LiteralPath $config, "$config.bak", $index).Hash) -join ','
+            $rejected = Invoke-FixtureSetup $f @{ EnableCopilotCli = $true } -OemOutput:$useOemOutput
+            Assert-True ($rejected.ExitCode -ne 0 -and $rejected.Output -match '\.github/mcp\.json is tracked') "Setup refuses a tracked config: $($rejected.Output)"
+            Assert-True ((@((Get-FileHash -LiteralPath $config, "$config.bak", $index).Hash) -join ',') -ceq $protected) 'Tracked config, backup and index stay byte-identical'
+
+            if ($useOemOutput) {
+                foreach ($result in @($setupResult, $mainUninstall, $restoreResult, $linkedUninstall, $rejected)) {
+                    Assert-True ($result.Output -match '(?m)^XRAY_FIXTURE_OEM_ENCODING_UNCHANGED\r?$') "Expected unchanged OEM host encoding: $($result.Output)"
+                }
+            }
+        }
+    }
+
     Test-Case 'Git tracing does not change setup probe results' {
         $f = New-Fixture
         $linked = Join-Path (Split-Path -Parent $f.Repo) 'linked worktree'
