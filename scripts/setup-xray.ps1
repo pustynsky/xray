@@ -714,7 +714,8 @@ function Invoke-SetupGit {
     if ($AllowedExitCodes -notcontains $code) {
         throw "git $($Arguments -join ' ') failed (exit $code): $(($output | Out-String).Trim())"
     }
-    return [PSCustomObject]@{ ExitCode = $code; Lines = @($output | ForEach-Object { $_.ToString() }) }
+    # Merged native stderr is wrapped in ErrorRecords, not stdout strings.
+    return [PSCustomObject]@{ ExitCode = $code; Lines = @($output | Where-Object { $_ -is [string] }) }
 }
 
 function Get-GitWorkTreeRoot {

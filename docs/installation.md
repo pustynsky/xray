@@ -657,6 +657,9 @@ and 7.
 
 Tracked target configs or backups are skipped, even with `-Force`.
 `info/exclude` does not protect tracked files, and setup never untracks them.
+Git diagnostics such as `GIT_TRACE=1` do not affect resolved Git paths or
+tracked-file checks. If one of these Git queries fails, setup reports its
+exit code and diagnostic instead of using the diagnostic as data.
 If any selected client cannot be configured, the summary reports an incomplete
 setup and exits nonzero. Successfully configured clients remain available.
 
