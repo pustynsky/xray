@@ -1085,6 +1085,8 @@ impl FileMetadataSnapshot {
         }
         #[cfg(windows)]
         {
+            #[cfg(test)]
+            tests::check_edit_fault(path, tests::EditFault::Metadata)?;
             set_windows_file_attributes(path, self.file_attributes)
         }
         #[cfg(not(any(unix, windows)))]
@@ -2057,6 +2059,9 @@ fn commit_staged_file(
     staged: &Path,
 ) -> Result<(), CommitFailure> {
     validate_source_unchanged(target).map_err(CommitFailure::before_commit)?;
+    #[cfg(test)]
+    tests::check_edit_fault(&target.write_path, tests::EditFault::BeforeReplace)
+        .map_err(CommitFailure::before_commit)?;
     if target.file_existed {
         #[cfg(windows)]
         return rename_replace(staged, &target.write_path, target.metadata.as_ref());
@@ -2409,6 +2414,8 @@ fn rename_replace_windows(src: &Path, dst: &Path) -> Result<PathBuf, String> {
 fn restore_windows_backup(backup: &Path, dst: &Path, staged: &Path) -> Result<(), String> {
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 
+    #[cfg(test)]
+    tests::check_edit_fault(dst, tests::EditFault::Rollback)?;
     let backup_wide = windows_path(backup)?;
     let dst_wide = windows_path(dst)?;
     let staged_wide = windows_path(staged)?;

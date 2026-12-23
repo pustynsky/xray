@@ -6462,6 +6462,165 @@ fn test_commit_rejects_symlink_replaced_by_hard_link_to_same_target() {
     remove_file_best_effort(&staged);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditFault {
+    BeforeReplace,
+    #[cfg(windows)]
+    Metadata,
+    #[cfg(windows)]
+    Rollback,
+}
+
+thread_local! {
+    static EDIT_FAULTS: std::cell::RefCell<Option<(PathBuf, Vec<EditFault>)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn check_edit_fault(path: &Path, point: EditFault) -> Result<(), String> {
+    EDIT_FAULTS.with_borrow_mut(|slot| {
+        if let Some((target, faults)) = slot
+            && target == path && faults.first() == Some(&point)
+        {
+            faults.remove(0);
+            return Err(format!("injected {point:?}"));
+        }
+        Ok(())
+    })
+}
+
+fn edit_with_faults(root: &Path, file: &str, faults: Vec<EditFault>, args: Value) -> String {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EDIT_FAULTS.take();
+        }
+    }
+    assert!(EDIT_FAULTS.replace(Some((root.join(file), faults))).is_none());
+    let _guard = Guard;
+    let result = handle_xray_edit(&make_ctx(root), &args);
+    assert!(result.is_error, "{result:?}");
+    assert!(EDIT_FAULTS.take().unwrap().1.is_empty(), "{result:?}");
+    result.content[0].text.clone()
+}
+
+fn recovery_files(root: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(root).unwrap()
+        .map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn test_edit_recovery_partial_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(tmp.path());
+    let files = ["a.txt", "b.txt", "c.txt"].map(|name| root.join(name));
+    for path in &files {
+        std::fs::write(path, b"old\r\n").unwrap();
+    }
+    let args = json!({
+        "paths": ["a.txt", "b.txt", "c.txt"],
+        "edits": [{"search": "old", "replace": "new"}]
+    });
+    let check = |expected: [&[u8]; 3]| {
+        assert_eq!(recovery_files(&root), files);
+        for (path, bytes) in files.iter().zip(expected) {
+            assert_eq!(std::fs::read(path).unwrap(), bytes, "{path:?}");
+        }
+    };
+    let mut invalid = args.clone();
+    std::fs::create_dir(root.join("not-a-file.txt")).unwrap();
+    invalid["paths"][1] = json!("not-a-file.txt");
+    let rejected = handle_xray_edit(&make_ctx(&root), &invalid);
+    assert!(rejected.is_error, "{rejected:?}");
+    assert!(rejected.content[0].text.contains("not-a-file.txt"), "{rejected:?}");
+    assert!(!rejected.content[0].text.contains("committedFiles"));
+    std::fs::remove_dir(root.join("not-a-file.txt")).unwrap();
+    check([b"old\r\n"; 3]);
+
+    let error = edit_with_faults(&root, "a.txt", vec![EditFault::BeforeReplace], args.clone());
+    assert!(error.contains("File 'a.txt': commit failed after 0 of 3 files committed"), "{error}");
+    assert!(error.ends_with("committedFiles: []"), "{error}");
+    check([b"old\r\n"; 3]);
+
+    let error = edit_with_faults(&root, "b.txt", vec![EditFault::BeforeReplace], args.clone());
+    assert!(error.contains("File 'b.txt': commit failed after 1 of 3 files committed"), "{error}");
+    assert!(error.ends_with(r#"committedFiles: ["a.txt"]"#), "{error}");
+    check([b"new\r\n", b"old\r\n", b"old\r\n"]);
+
+    std::fs::write(&files[0], b"old\r\n").unwrap();
+    let result = handle_xray_edit(&make_ctx(&root), &args);
+    assert!(!result.is_error, "{result:?}");
+    check([b"new\r\n"; 3]);
+}
+
+#[cfg(windows)]
+#[test]
+fn test_edit_recovery_windows_metadata_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(tmp.path());
+    let file = root.join("story.txt");
+    std::fs::write(&file, b"original\r\n").unwrap();
+    let args = json!({
+        "path": "story.txt",
+        "edits": [{"search": "original", "replace": "edited"}]
+    });
+    let error = edit_with_faults(&root, "story.txt", vec![EditFault::Metadata], args.clone());
+    assert!(error.contains("rolled back because metadata restoration failed: injected Metadata"), "{error}");
+    assert!(!error.contains("committedFile"), "{error}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"original\r\n");
+    assert_eq!(recovery_files(&root), std::slice::from_ref(&file));
+
+    let error = edit_with_faults(&root, "story.txt", vec![EditFault::Metadata, EditFault::Rollback], args);
+    assert!(error.contains("metadata restoration and rollback failed: injected Metadata; injected Rollback"), "{error}");
+    let (message, committed) = error.rsplit_once(". committedFile: ").unwrap();
+    assert_eq!(serde_json::from_str::<PathBuf>(committed).unwrap(), file);
+    let backup = message.split_once("recovery backup retained at '").unwrap().1.strip_suffix('\'').unwrap();
+    let backup = PathBuf::from(backup);
+    assert_eq!(std::fs::read(&file).unwrap(), b"edited\r\n");
+    let mut remaining = recovery_files(&root);
+    remaining.retain(|path| path != &file);
+    assert_eq!(remaining, std::slice::from_ref(&backup));
+    assert_eq!(std::fs::read(backup).unwrap(), b"original\r\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn test_edit_recovery_windows_partial_commit_counts_failed_rollback() {
+    for rollback_fails in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(tmp.path());
+        let files = ["a.txt", "b.txt", "c.txt"].map(|name| root.join(name));
+        for (file, bytes) in files.iter().zip([b"old A", b"old B", b"old C"]) {
+            std::fs::write(file, bytes).unwrap();
+        }
+        let mut faults = vec![EditFault::Metadata];
+        if rollback_fails {
+            faults.push(EditFault::Rollback);
+        }
+        let error = edit_with_faults(&root, "b.txt", faults, json!({
+            "paths": ["a.txt", "b.txt", "c.txt"],
+            "edits": [{"search": "old", "replace": "new"}]
+        }));
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"new A");
+        assert_eq!(std::fs::read(&files[2]).unwrap(), b"old C");
+        if rollback_fails {
+            assert!(error.contains("File 'b.txt': commit failed after 2 of 3 files committed"), "{error}");
+            assert!(error.ends_with(r#"committedFiles: ["a.txt","b.txt"]"#), "{error}");
+            assert_eq!(std::fs::read(&files[1]).unwrap(), b"new B");
+            let mut extra = recovery_files(&root);
+            extra.retain(|path| !files.contains(path));
+            assert_eq!(extra.len(), 1);
+            assert!(error.contains(&format!("recovery backup retained at '{}'", extra[0].display())), "{error}");
+            assert_eq!(std::fs::read(&extra[0]).unwrap(), b"old B");
+        } else {
+            assert!(error.contains("File 'b.txt': commit failed after 1 of 3 files committed"), "{error}");
+            assert!(error.ends_with(r#"committedFiles: ["a.txt"]"#), "{error}");
+            assert_eq!(std::fs::read(&files[1]).unwrap(), b"old B");
+            assert_eq!(recovery_files(&root), files);
+        }
+    }
+}
+
 #[test]
 fn test_multi_preflight_detects_conflict_before_any_commit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -9502,6 +9661,23 @@ fn test_line_ending_new_file_defaults_to_lf() {
     assert_eq!(parsed["resultLineEnding"], "LF");
     assert_eq!(parsed["lineEndingDecisionSource"], "fallback-lf");
     assert_pure_lf(&tmp.path().join("new.txt"));
+}
+
+#[test]
+fn test_edit_recovery_crlf_literal_edits_preserve_utf8_prefix() {
+    for prefix in ["\u{feff}", ""] {
+        for (search, expected) in [("first", "X\r\nsecond\r\n"), ("second", "first\r\nX\r\n")] {
+            let (tmp, file, path) = create_temp_file(&format!("{prefix}first\r\nsecond\r\n"));
+            let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+                "path": file, "edits": [{"search": search, "replace": "X"}]
+            }));
+            assert!(!result.is_error, "{result:?}");
+            let output = parse_edit_response(&result);
+            assert_eq!(output["writeStatus"], "committed");
+            assert_eq!(output["resultLineEnding"], "CRLF");
+            assert_eq!(std::fs::read(path).unwrap(), format!("{prefix}{expected}").as_bytes());
+        }
+    }
 }
 
 #[test]
