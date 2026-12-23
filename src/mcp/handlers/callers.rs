@@ -2847,12 +2847,16 @@ fn build_grep_references(
 /// listed definitions are covered, because the key (class, method and line) can be
 /// the same for methods in different files.
 #[derive(Default)]
-struct VisitedMethods(HashMap<String, Option<HashSet<u32>>>);
+struct VisitedMethods {
+    methods: HashMap<String, Option<HashSet<u32>>>,
+    /// C# method the whole `up` query starts from, when it is one exact definition.
+    exact_csharp_root: Option<u32>,
+}
 
 impl VisitedMethods {
     /// Returns `false` if the method was already expanded.
     fn insert(&mut self, key: String, definition: Option<u32>) -> bool {
-        match self.0.entry(key) {
+        match self.methods.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(definition.map(|index| HashSet::from([index])));
                 true
@@ -2865,8 +2869,19 @@ impl VisitedMethods {
     }
 
     fn len(&self) -> usize {
-        self.0.values().map(|definitions| definitions.as_ref().map_or(1, HashSet::len)).sum()
+        self.methods.values().map(|definitions| definitions.as_ref().map_or(1, HashSet::len)).sum()
     }
+}
+
+/// A caller below the exact C# root with the same class and method name as the root.
+struct CSharpNamesake {
+    definition: u32,
+    /// Other methods with this name in the same type.
+    other_overloads: Vec<u32>,
+    /// Other types that declare this method with the same parameters.
+    types_with_same_shape: HashSet<CSharpStringId>,
+    /// Lowercase short names of base types and interfaces whose calls can run this method.
+    reaching_types: HashSet<String>,
 }
 
 fn is_typescript_definition(def_idx: &DefinitionIndex, definition: u32) -> bool {
@@ -4138,6 +4153,9 @@ impl CallerTreeBuilder<'_> {
         call_chain: &[String],
         root_definition: u32,
     ) -> Vec<Value> {
+        if !is_typescript_definition(self.ctx.def_idx, root_definition) {
+            self.visited.exact_csharp_root = Some(root_definition);
+        }
         self.build_with_root(
             method_name,
             parent_class,
@@ -4145,6 +4163,239 @@ impl CallerTreeBuilder<'_> {
             call_chain,
             Some(root_definition),
         )
+    }
+
+    /// An overload of the exact C# root, or a method of another class with the same name.
+    /// A search by class and method name cannot tell it from the root.
+    fn shares_name_with_exact_root(&self, definition: u32) -> bool {
+        let find = |index: u32| self.ctx.def_idx.definitions.get(index as usize);
+        self.visited.exact_csharp_root
+            .and_then(find)
+            .zip(find(definition))
+            .is_some_and(|(root, other)| {
+                root.name.eq_ignore_ascii_case(&other.name)
+                    && root.parent.as_deref().unwrap_or("")
+                        .eq_ignore_ascii_case(other.parent.as_deref().unwrap_or(""))
+            })
+    }
+
+    fn describe_csharp_namesake(
+        &self,
+        definition: u32,
+        method_lower: &str,
+        class: Option<&str>,
+    ) -> CSharpNamesake {
+        let def_idx = self.ctx.def_idx;
+        let parent = |index: u32| def_idx.definitions.get(index as usize)
+            .and_then(|definition| definition.parent.as_deref());
+        let qualified_parent = |index: u32| def_idx.csharp_semantics
+            .callable_for_definition(index)
+            .map(|callable| callable.qualified_parent);
+        let target = def_idx.csharp_semantics.callable_for_definition(definition);
+        let mut other_overloads = Vec::new();
+        let mut types_with_same_shape = HashSet::new();
+        for index in def_idx.name_index.get(method_lower).into_iter().flatten().copied() {
+            if index == definition { continue; }
+            if parent(index) == parent(definition)
+                && qualified_parent(index) == qualified_parent(definition)
+                && csharp_same_declaring_type(def_idx, index, definition)
+            {
+                other_overloads.push(index);
+            } else if target
+                .is_some_and(|target| csharp_callable_matches_candidate(def_idx, index, target))
+            {
+                types_with_same_shape.extend(qualified_parent(index));
+            }
+        }
+
+        let base_names = |type_name: &str| -> Vec<String> {
+            CSharpReceiverTypes::new(def_idx, type_name, true).base_names()
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let expands_interfaces = self.ctx.resolution_policy.expands_interface_implementations();
+        let mut reaching_types: HashSet<String> = HashSet::new();
+        if let Some(class) = class {
+            if csharp_definition_has_modifier(def_idx, definition, "override") {
+                reaching_types.extend(base_names(class));
+                if !expands_interfaces {
+                    let interfaces: Vec<String> = reaching_types.iter()
+                        .filter(|name| is_interface_type(def_idx, name))
+                        .cloned()
+                        .collect();
+                    for interface in interfaces {
+                        for base in base_names(&interface) { reaching_types.remove(&base); }
+                        reaching_types.remove(&interface);
+                    }
+                }
+            } else if expands_interfaces {
+                let class_types = def_idx.name_index.get(&class.to_lowercase())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&index| def_idx.definitions.get(index as usize))
+                    .filter(|definition| {
+                        matches!(
+                            definition.kind,
+                            DefinitionKind::Class | DefinitionKind::Struct | DefinitionKind::Record
+                        )
+                    });
+                for base in class_types.flat_map(|definition| &definition.base_types) {
+                    let (owner, _) = csharp_type_owner_name(base);
+                    let name = owner.rsplit('.').next().unwrap_or(&owner);
+                    if is_interface_type(def_idx, &name.to_lowercase()) {
+                        reaching_types.insert(name.to_lowercase());
+                        reaching_types.extend(base_names(name));
+                    }
+                }
+            }
+        }
+        CSharpNamesake { definition, other_overloads, types_with_same_shape, reaching_types }
+    }
+
+    /// A call on a base type or interface that can run the namesake. The search by name
+    /// only knows the direct base types.
+    fn calls_namesake_through_base(
+        &self,
+        caller_di: u32,
+        call_line: u32,
+        method_lower: &str,
+        namesake: &CSharpNamesake,
+    ) -> bool {
+        let def_idx = self.ctx.def_idx;
+        if namesake.reaching_types.is_empty() { return false; }
+        let Some(call_sites) = def_idx.method_calls.get(&caller_di) else { return false; };
+        call_sites.iter().enumerate()
+            .filter(|(_, call)| {
+                call.line == call_line && call.method_name.to_lowercase() == method_lower
+            })
+            .any(|(ordinal, call)| {
+                let shape = def_idx.csharp_semantics.call_shape(caller_di, ordinal);
+                if shape.is_some_and(|shape| shape.base_receiver) { return false; }
+                let receiver = call.receiver_type.as_deref().or_else(|| {
+                    let shape = shape?;
+                    match shape.receiver {
+                        CSharpTypeEvidence::Exact(receiver) => {
+                            def_idx.csharp_semantics.strings.get(receiver)
+                        }
+                        _ if shape.self_receiver
+                            || shape.receiver_form == CSharpReceiverForm::Implicit =>
+                        {
+                            def_idx.definitions.get(caller_di as usize)?.parent.as_deref()
+                        }
+                        _ => None,
+                    }
+                });
+                receiver.is_some_and(|receiver| {
+                    let (owner, _) = csharp_type_owner_name(receiver);
+                    let name = owner.rsplit('.').next().unwrap_or(&owner);
+                    namesake.reaching_types.contains(&name.to_lowercase())
+                })
+            })
+    }
+
+    /// The search by name takes `Instance` in `Settings.Instance.Run()` for a type. The
+    /// resolver can still find the method when no type has that name.
+    fn resolves_to_namesake(
+        &self,
+        caller_di: u32,
+        call_line: u32,
+        method_lower: &str,
+        namesake: &CSharpNamesake,
+    ) -> bool {
+        let def_idx = self.ctx.def_idx;
+        let has_unknown_receiver = def_idx.method_calls.get(&caller_di).into_iter().flatten()
+            .enumerate()
+            .filter(|(_, call)| {
+                call.line == call_line && call.method_name.to_lowercase() == method_lower
+            })
+            .any(|(ordinal, call)| {
+                let names_a_type = || call.receiver_type.as_ref().is_some_and(|name| {
+                    def_idx.name_index.get(&name.to_lowercase()).into_iter().flatten()
+                        .filter_map(|&index| def_idx.definitions.get(index as usize))
+                        .any(|definition| matches!(
+                            definition.kind,
+                            DefinitionKind::Class | DefinitionKind::Interface
+                                | DefinitionKind::Struct | DefinitionKind::Record
+                        ))
+                });
+                def_idx.csharp_semantics.call_shape(caller_di, ordinal).is_some_and(|shape| {
+                    matches!(
+                        shape.receiver_form,
+                        CSharpReceiverForm::Value | CSharpReceiverForm::Name
+                    ) && !shape.self_receiver
+                        && !matches!(shape.receiver, CSharpTypeEvidence::Exact(_))
+                }) && !names_a_type()
+            });
+        has_unknown_receiver
+            && matches!(
+                resolve_exact_target_reference(
+                    def_idx,
+                    caller_di,
+                    call_line,
+                    method_lower,
+                    namesake.definition,
+                    self.ctx.resolution_policy,
+                    self.ctx.production_only,
+                ),
+                ExactTargetReferenceResolution::Exact
+            )
+    }
+
+    /// Every matching call on the line certainly goes to another overload of the namesake
+    /// or to a method of another class with the same name.
+    fn calls_only_other_namesakes(
+        &self,
+        caller_di: u32,
+        call_line: u32,
+        method_lower: &str,
+        namesake: &CSharpNamesake,
+    ) -> bool {
+        let def_idx = self.ctx.def_idx;
+        let Some(call_sites) = def_idx.method_calls.get(&caller_di) else { return false; };
+        let caller_parent = def_idx.definitions.get(caller_di as usize)
+            .and_then(|definition| definition.parent.as_deref());
+        let callable = |index: u32| def_idx.csharp_semantics.callable_for_definition(index);
+        // Different parameter types alone prove nothing: `IJob<T>.Run(T)` is implemented
+        // by `Run(int)`.
+        let is_for_other_overload = |candidate: u32| {
+            let (Some(target), Some(called)) = (callable(namesake.definition), callable(candidate))
+            else {
+                return false;
+            };
+            target.parameters.len() != called.parameters.len()
+                || target.generic_arity != called.generic_arity
+                || (!csharp_callable_member_shapes_match(target, called)
+                    && (namesake.types_with_same_shape.contains(&called.qualified_parent)
+                        || namesake.other_overloads.iter()
+                            .any(|&other| csharp_callable_matches_candidate(def_idx, other, called))))
+        };
+        call_sites.iter().enumerate()
+            .filter(|(_, call)| {
+                call.line == call_line && call.method_name.to_lowercase() == method_lower
+            })
+            .all(|(ordinal, call)| {
+                let resolution = resolve_call_site_for_graph(
+                    call,
+                    def_idx,
+                    caller_di,
+                    ordinal,
+                    caller_parent,
+                    self.ctx.resolution_policy,
+                    self.ctx.production_only,
+                );
+                let is_resolved = matches!(resolution, CSharpCallResolution::Resolved(_));
+                let (CSharpCallResolution::Resolved(candidates)
+                | CSharpCallResolution::Ambiguous(candidates)) = resolution;
+                if candidates.is_empty() || candidates.contains(&namesake.definition) {
+                    return false;
+                }
+                // A call through an interface resolves to its method and the implementations.
+                (is_resolved
+                    && candidates.iter().any(|index| namesake.other_overloads.contains(index)))
+                    || candidates.iter().all(|&index| {
+                        is_for_other_overload(index) || self.shares_name_with_exact_root(index)
+                    })
+            })
     }
 
     fn record_unverified_member_targets(
@@ -4257,12 +4508,19 @@ impl CallerTreeBuilder<'_> {
         } else {
             format!("{}.{}", method_lower, target_line.unwrap_or(0))
         };
-        // Only TypeScript recursion passes the exact caller. Other languages recurse by name.
+        // Recursion passes the exact caller for TypeScript and for C# methods that share
+        // their name with the exact root. Everything else recurses by name.
         let visited_definition = root_definition
             .filter(|&definition| is_typescript_definition(self.ctx.def_idx, definition));
+        // Below the root, a C# namesake of the root is searched by name with exact exclusions.
+        let csharp_namesake = root_definition
+            .filter(|_| current_depth > 0 && visited_definition.is_none());
         let first_visit = if current_depth == 0 {
             self.visited.insert(visited_key.clone(), visited_definition);
             self.visited.insert(format!("root:{visited_key}"), None)
+        } else if let Some(definition) = csharp_namesake {
+            self.visited.exact_csharp_root != Some(definition)
+                && self.visited.insert(format!("definition:{definition}"), None)
         } else {
             self.visited.insert(visited_key, visited_definition)
         };
@@ -4283,9 +4541,19 @@ impl CallerTreeBuilder<'_> {
             None => return Vec::new(),
         };
 
-        let parent_file_ids: Option<HashSet<u32>> = parent_class.and_then(|cls| {
+        let mut parent_file_ids: Option<HashSet<u32>> = parent_class.and_then(|cls| {
             resolve_parent_file_ids(cls, self.ctx)
         });
+        let namesake = csharp_namesake.map(|definition| {
+            self.describe_csharp_namesake(definition, &method_lower, parent_class)
+        });
+        if let (Some(file_ids), Some(namesake)) = (&mut parent_file_ids, &namesake) {
+            for postings in namesake.reaching_types.iter()
+                .filter_map(|name| self.ctx.content_index.index.get(name))
+            {
+                file_ids.extend(postings.iter().map(|posting| posting.file_id));
+            }
+        }
 
         let definition_locations = collect_definition_locations(self.ctx.def_idx, &method_lower);
 
@@ -4382,7 +4650,32 @@ impl CallerTreeBuilder<'_> {
                 }
                 let mut ambiguous_candidates = Vec::new();
                 if requires_call_site_validation {
-                    if let Some(target_definition) = root_definition {
+                    let matches_by_name = || verify_call_site_target_with_policy(
+                        self.ctx.def_idx,
+                        caller_di,
+                        line,
+                        &method_lower,
+                        parent_class,
+                        None,
+                        self.ctx.production_only,
+                        Some(&self.ctx.extension_methods_lower),
+                        self.ctx.resolution_policy,
+                    );
+                    if let Some(namesake) = &namesake {
+                        // The receiver check is cheap and comes before the call is resolved.
+                        let is_related = matches_by_name()
+                            || self.calls_namesake_through_base(
+                                caller_di, line, &method_lower, namesake,
+                            );
+                        let is_accepted = if is_related {
+                            !self.calls_only_other_namesakes(
+                                caller_di, line, &method_lower, namesake,
+                            )
+                        } else {
+                            self.resolves_to_namesake(caller_di, line, &method_lower, namesake)
+                        };
+                        if !is_accepted { continue; }
+                    } else if let Some(target_definition) = root_definition {
                         match resolve_exact_target_reference(
                             self.ctx.def_idx,
                             caller_di,
@@ -4398,17 +4691,7 @@ impl CallerTreeBuilder<'_> {
                             }
                             ExactTargetReferenceResolution::NotFound => continue,
                         }
-                    } else if !verify_call_site_target_with_policy(
-                        self.ctx.def_idx,
-                        caller_di,
-                        line,
-                        &method_lower,
-                        parent_class,
-                        None,
-                        self.ctx.production_only,
-                        Some(&self.ctx.extension_methods_lower),
-                        self.ctx.resolution_policy,
-                    ) {
+                    } else if !matches_by_name() {
                         continue;
                     }
                 }
@@ -4635,8 +4918,10 @@ impl CallerTreeBuilder<'_> {
             // Recurse with the CALLER's parent class as the class filter.
             let mut next_chain = call_chain.to_vec();
             next_chain.push(info.name.clone());
-            let recursive_root = Some(info.di)
-                .filter(|&definition| is_typescript_definition(self.ctx.def_idx, definition));
+            let recursive_root = Some(info.di).filter(|&definition| {
+                is_typescript_definition(self.ctx.def_idx, definition)
+                    || self.shares_name_with_exact_root(definition)
+            });
             let sub_callers = self.build_with_root(
                 &info.name,
                 info.parent.as_deref(),
@@ -4688,7 +4973,12 @@ impl CallerTreeBuilder<'_> {
         // `name_index[method_lower]` even when the caller's class implements
         // no interface declaring that method. Dedup via `visited` so the same
         // (class, method) pair is not re-expanded across multiple branches.
-        if self.ctx.resolution_policy.expands_interface_implementations() {
+        //
+        // A C# namesake of the exact root skips this: its own search already covers calls
+        // through interfaces and base types, and the expansion would mix its overloads again.
+        if self.ctx.resolution_policy.expands_interface_implementations()
+            && csharp_namesake.is_none()
+        {
             let should_expand = if current_depth == 0 {
                 true
             } else if let Some(pc) = parent_class {

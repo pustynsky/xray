@@ -1236,6 +1236,8 @@ fn extract_csharp_argument_shapes(
     };
     let mut cursor = argument_list.walk();
     argument_list.named_children(&mut cursor)
+        // Comments and directives between arguments are named children too.
+        .filter(|argument| !argument.is_extra())
         .map(|argument| {
             let expression = if argument.kind() == "argument" {
                 find_child_by_field(argument, "expression")

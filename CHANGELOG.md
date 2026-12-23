@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Keep callers behind a C# overload.** With a `symbolId` and `direction=up`,
+  `xray_callers` could stop at an overload of the requested method, or at a method
+  of another class with the same name, leave out its callers and still report a
+  complete answer. For example, the chain `Go()` -> `Run()` -> `Run(int)` ended at
+  `Run()`. Most of these callers are now shown, and below the first level calls that
+  certainly go to another overload are no longer listed under the wrong one
+  ([#597](https://github.com/pustynsky/xray/issues/597)). Other C# callers below
+  the first level are still searched by class and method name. A comment between
+  call arguments no longer counts as an argument, which could hide the call or show
+  it under another overload. The definition index is rebuilt once after the update.
+
 - **Separate callers with the same name and line.** When two methods in different
   files had the same class name, method name and start line, `xray_callers` showed
   only one of them, listed the call lines of both under it, and still reported a
@@ -9,7 +20,7 @@
   lines, also with `direction=down`
   ([#589](https://github.com/pustynsky/xray/issues/589)). Deeper levels of
   `direction=up` in C# are still searched by class name, so they appear under only
-  one of these methods.
+  one of these methods, unless they share their name with a requested `symbolId`.
 
 - **Stable candidates for ambiguous C# calls.** `xray_callers` shows at most 10
   candidates of an ambiguous call, but did not say when it left some out, and
