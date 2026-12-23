@@ -708,23 +708,53 @@ function Invoke-SetupGit {
         [int[]]$AllowedExitCodes = @(0)
     )
 
-    $ErrorActionPreference = 'Continue'
-    $output = @(& git -C $RepoRoot @Arguments 2>&1)
-    $code = $LASTEXITCODE
-    if ($AllowedExitCodes -notcontains $code) {
-        throw "git $($Arguments -join ' ') failed (exit $code): $(($output | Out-String).Trim())"
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $gitArguments = @('-C', $RepoRoot) + $Arguments
+    if ($start.PSObject.Properties['ArgumentList']) {
+        foreach ($argument in $gitArguments) { $start.ArgumentList.Add($argument) }
     }
-    # Merged native stderr is wrapped in ErrorRecords, not stdout strings.
-    return [PSCustomObject]@{ ExitCode = $code; Lines = @($output | Where-Object { $_ -is [string] }) }
+    else {
+        # .NET Framework has no ArgumentList. Double backslashes before quotes and the closing quote.
+        $start.Arguments = ($gitArguments | ForEach-Object {
+            '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+        }) -join ' '
+    }
+
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $code = $process.ExitCode
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+    }
+    finally { $process.Dispose() }
+
+    if ($AllowedExitCodes -notcontains $code) {
+        throw "git $($Arguments -join ' ') failed (exit $code): $("$stdout`n$stderr".Trim())"
+    }
+    $reader = [IO.StringReader]::new($stdout)
+    try {
+        $lines = @(while ($null -ne ($line = $reader.ReadLine())) { $line })
+    }
+    finally { $reader.Dispose() }
+    return [PSCustomObject]@{ ExitCode = $code; Lines = $lines }
 }
 
 function Get-GitWorkTreeRoot {
     param([Parameter(Mandatory)] [string]$RepoRoot)
 
-    $ErrorActionPreference = 'Continue'
-    $top = & git -C $RepoRoot rev-parse --show-toplevel 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $top) { return $null }
-    return (Resolve-Path -LiteralPath ($top | Select-Object -First 1)).ProviderPath
+    $result = Invoke-SetupGit -RepoRoot $RepoRoot -Arguments @('rev-parse', '--show-toplevel') -AllowedExitCodes @(0, 128)
+    if ($result.ExitCode -ne 0 -or -not $result.Lines.Count) { return $null }
+    return (Resolve-Path -LiteralPath $result.Lines[0]).ProviderPath
 }
 
 function Find-GitMetadataRoot {

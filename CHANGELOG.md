@@ -78,6 +78,10 @@
   one worktree no longer exposes another worktree's CLI or VS Code config
   to `git add` ([#552](https://github.com/pustynsky/xray/issues/552)).
 
+- **Handle non-ASCII Git paths in PowerShell setup.** Setup, restore, and
+  uninstall now resolve repository and worktree paths regardless of the console
+  code page, without changing its encoding ([#554](https://github.com/pustynsky/xray/issues/554)).
+
 - **Report fetch age in linked Git worktrees.** `xray_branch_status` now reads
   the requested worktree's `FETCH_HEAD` instead of incorrectly reporting it
   missing ([#546](https://github.com/pustynsky/xray/issues/546)).
