@@ -33,7 +33,7 @@ pub use incremental::*;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use ignore::WalkBuilder;
@@ -1363,6 +1363,7 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
     let start = Instant::now();
 
     // ─── Collect all matching source files ─────────────────────
+    let scan_start = crate::index::build_timestamp(&dir);
     let collect_start = Instant::now();
     let (files, walk_gaps) = walk_definition_sources(&dir, &extensions, args.threads, args.respect_git_exclude);
     let collect_elapsed = collect_start.elapsed();
@@ -1665,10 +1666,9 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
         index.code_stats.len(),
     );
 
-    index.created_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
+    #[cfg(test)]
+    crate::index::build_counts::after_read(&dir, true);
+    index.created_at = scan_start;
     index.definition_generation = 1;
 
     index.freshness.set_walk_gaps(walk_gaps);

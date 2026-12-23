@@ -306,6 +306,15 @@ Reconciliation details:
    - **Deleted** files: exist in `path_to_id` but not on disk → remove
 3. Both content index and definition index are reconciled independently
 
+Full builds record the start of the scan in `created_at`, so reconciliation can
+catch an edit made after the builder read a file. A targeted edit or watcher
+batch does not advance this scope-wide watermark. Content rebuilds use a
+separate in-memory revision: a rebuild stages its cache off-lock and replaces
+the cache and live index only if both the workspace and content revision still
+match. If `xray_reindex` reports that the content index changed during rebuild,
+retry the command; the newer live index remains available. A queued watcher
+batch can cause this conflict even after a synchronous `xray_edit` is visible.
+
 This runs synchronously on the watcher thread. File events arriving during reconciliation are buffered in the `mpsc::channel` and processed in the next debounce cycle.
 
 ### Debounce Strategy

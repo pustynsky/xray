@@ -1164,6 +1164,44 @@ where
     H: serde::Serialize,
     T: serde::Serialize,
 {
+    prepare_sharded(path, head, entries, label)?.publish()
+}
+
+struct PreparedShard {
+    path: PathBuf,
+    temporary: PathBuf,
+    published: bool,
+}
+
+impl PreparedShard {
+    fn publish(mut self) -> Result<(), SearchError> {
+        fs::rename(&self.temporary, &self.path)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for PreparedShard {
+    fn drop(&mut self) {
+        if !self.published
+            && let Err(error) = fs::remove_file(&self.temporary)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = %self.temporary.display(), %error, "Failed to remove unpublished index shard");
+        }
+    }
+}
+
+fn prepare_sharded<H, T>(
+    path: &std::path::Path,
+    head: &H,
+    entries: Vec<T>,
+    label: &str,
+) -> Result<PreparedShard, SearchError>
+where
+    H: serde::Serialize,
+    T: serde::Serialize,
+{
     use bincode::Options;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1207,22 +1245,10 @@ where
         parent.join(format!(".{file_name}.xray_tmp.{pid}.{nanos}.{counter}"))
     };
 
-    // Drop guard: remove temp file on any early exit.
-    struct TempFileGuard<'a> {
-        path: &'a std::path::Path,
-        disarmed: bool,
-    }
-    impl Drop for TempFileGuard<'_> {
-        fn drop(&mut self) {
-            if !self.disarmed {
-                let _ = std::fs::remove_file(self.path);
-            }
-        }
-    }
-    let mut guard = TempFileGuard { path: &tmp_path, disarmed: false };
+    let prepared = PreparedShard { path: path.to_path_buf(), temporary: tmp_path, published: false };
 
     let serialize_start = Instant::now();
-    let file = std::fs::File::create(&tmp_path)?;
+    let file = std::fs::File::create(&prepared.temporary)?;
     let mut writer = BufWriter::with_capacity(1 << 20, file);
 
     // 3. Write magic + head_size placeholder.
@@ -1288,10 +1314,7 @@ where
     }
     writer.flush()?;
 
-    let compressed_size = std::fs::metadata(&tmp_path)?.len();
-
-    std::fs::rename(&tmp_path, path)?;
-    guard.disarmed = true;
+    let compressed_size = writer.get_ref().metadata()?.len();
 
     let elapsed = start.elapsed();
 
@@ -1317,7 +1340,7 @@ where
         ("path", format_debug_path(path)),
     ]);
 
-    eprintln!("[{}] Saved {:.1} MB (compressed, {} shards) in {:.2}s to {} (serializeMs={:.2}s)",
+    eprintln!("[{}] Wrote {:.1} MB (compressed, {} shards) in {:.2}s for {} (serializeMs={:.2}s)",
         label,
         compressed_size as f64 / 1_048_576.0,
         shard_count,
@@ -1325,7 +1348,7 @@ where
         path.display(),
         serialize_loop_ms / 1000.0);
 
-    Ok(())
+    Ok(prepared)
 }
 
 struct PositionedShardReader<'a> {
@@ -1633,17 +1656,48 @@ pub fn content_index_path_for(dir: &str, exts: &str, index_base: &std::path::Pat
 }
 
 pub fn save_content_index(index: &ContentIndex, index_base: &std::path::Path) -> Result<(), SearchError> {
+    let prepared = prepare_content_index(index, index_base)?;
+    #[cfg(test)]
+    let path = prepared.shard.path.clone();
+    prepared.publish()?;
+    #[cfg(test)]
+    build_counts::after_content_save(&index.root, &path);
+    Ok(())
+}
+
+pub(crate) struct PreparedContentIndex {
+    shard: PreparedShard,
+    meta: IndexMeta,
+}
+
+impl PreparedContentIndex {
+    pub(crate) fn reload(&self, _root: &str) -> Result<ContentIndex, SearchError> {
+        #[cfg(test)]
+        build_counts::after_content_save(_root, &self.shard.temporary);
+        load_content_index_at_path(&self.shard.temporary)
+    }
+
+    pub(crate) fn publish(self) -> Result<(), SearchError> {
+        let Self { shard, meta } = self;
+        let path = shard.path.clone();
+        shard.publish()?;
+        save_index_meta(&path, &meta);
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_content_index(
+    index: &ContentIndex,
+    index_base: &std::path::Path,
+) -> Result<PreparedContentIndex, SearchError> {
     fs::create_dir_all(index_base)?;
     let exts_str = index.extensions.join(",");
     let path = content_index_path_for(&index.root, &exts_str, index_base);
     let head = index.build_head();
     // Borrowed entries — cheap O(n) pointer collect, no per-entry clone.
     let entries: Vec<(&String, &Vec<Posting>)> = index.index.iter().collect();
-    save_sharded(&path, &head, entries, "content-index")?;
-    save_index_meta(&path, &content_index_meta(index));
-    #[cfg(test)]
-    build_counts::after_content_save(&index.root, &path);
-    Ok(())
+    let shard = prepare_sharded(&path, &head, entries, "content-index")?;
+    Ok(PreparedContentIndex { shard, meta: content_index_meta(index) })
 }
 
 pub fn load_content_index(dir: &str, exts: &str, index_base: &std::path::Path) -> Result<ContentIndex, SearchError> {
@@ -2175,7 +2229,11 @@ pub(crate) mod build_counts {
     struct Counts {
         calls: [usize; 2],
         remove_saved_content: bool,
+        clock: Option<u64>,
+        after_read: [Option<ReadBarrier>; 2],
     }
+
+    type ReadBarrier = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
     static COUNTS: LazyLock<Mutex<HashMap<PathBuf, Counts>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -2200,6 +2258,18 @@ pub(crate) mod build_counts {
         pub(crate) fn remove_next_saved_content(&self) {
             COUNTS.lock().unwrap().get_mut(&self.root).unwrap().remove_saved_content = true;
         }
+
+        pub(crate) fn set_clock(&self, timestamp: u64) {
+            COUNTS.lock().unwrap().get_mut(&self.root).unwrap().clock = Some(timestamp);
+        }
+
+        pub(crate) fn pause_after_read(&self, definition: bool) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (reached, entered) = std::sync::mpsc::channel();
+            let (resume, release) = std::sync::mpsc::channel();
+            COUNTS.lock().unwrap().get_mut(&self.root).unwrap().after_read[usize::from(definition)] =
+                Some((reached, release));
+            (entered, resume)
+        }
     }
 
     impl Drop for Probe {
@@ -2222,6 +2292,27 @@ pub(crate) mod build_counts {
             std::fs::remove_file(path).unwrap();
         }
     }
+
+    pub(crate) fn clock(root: &Path) -> Option<u64> {
+        COUNTS.lock().unwrap().get(root).and_then(|counts| counts.clock)
+    }
+
+    pub(crate) fn after_read(root: &Path, definition: bool) {
+        let barrier = COUNTS.lock().unwrap().get_mut(root)
+            .and_then(|counts| counts.after_read[usize::from(definition)].take());
+        if let Some((reached, release)) = barrier {
+            reached.send(()).unwrap();
+            release.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        }
+    }
+}
+
+pub(crate) fn build_timestamp(_root: &std::path::Path) -> u64 {
+    #[cfg(test)]
+    if let Some(timestamp) = build_counts::clock(_root) {
+        return timestamp;
+    }
+    crate::current_unix_secs().unwrap_or_default()
 }
 
 pub fn build_content_index(args: &ContentIndexArgs) -> Result<ContentIndex, SearchError> {
@@ -2239,6 +2330,7 @@ pub fn build_content_index(args: &ContentIndexArgs) -> Result<ContentIndex, Sear
         extensions.join(", ")
     );
     let start = Instant::now();
+    let scan_start = build_timestamp(&root);
 
     let mut builder = WalkBuilder::new(&root);
     builder.follow_links(true);
@@ -2481,15 +2573,12 @@ pub fn build_content_index(args: &ContentIndexArgs) -> Result<ContentIndex, Sear
         read_errors, lossy_file_count
     );
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
-
+    #[cfg(test)]
+    build_counts::after_read(&root, false);
     Ok(ContentIndex {
         root: root_str,
         format_version: CONTENT_INDEX_VERSION,
-        created_at: now,
+        created_at: scan_start,
         max_age_secs: args.max_age_hours * 3600,
         files,
         index,
@@ -2501,6 +2590,7 @@ pub fn build_content_index(args: &ContentIndexArgs) -> Result<ContentIndex, Sear
         trigram,
         trigram_dirty: false,
         trigram_generation: 0,
+        publication_generation: 0,
         path_to_id: None,
         read_errors,
         lossy_file_count,

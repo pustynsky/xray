@@ -355,7 +355,7 @@ fn test_workspace_completion_companion_publication_ownership() {
         let old_index = ctx.index.write().unwrap();
         std::thread::scope(|threads| {
             let result = threads.spawn(|| super::publish_companion_content_index(
-                &ctx, &a, 0, crate::ContentIndex { root: a.clone(), ..Default::default() }, false,
+                &ctx, &a, 0, 0, crate::ContentIndex { root: a.clone(), ..Default::default() },
             ));
             {
                 let mut ws = ctx.workspace.write().unwrap();
@@ -375,8 +375,8 @@ fn test_workspace_completion_companion_publication_ownership() {
             (ws.dir.clone(), ws.generation)
         };
         assert!(super::publish_companion_content_index(
-            &ctx, &dir, generation,
-            crate::ContentIndex { root: dir.clone(), ..Default::default() }, false,
+            &ctx, &dir, generation, 0,
+            crate::ContentIndex { root: dir.clone(), ..Default::default() },
         ));
         assert!(ctx.content_ready.load(Ordering::Acquire));
     }
@@ -804,6 +804,27 @@ fn test_cross_load_content_index_latest_cache_wins_or_appears_before_followup() 
         assert!(fixture.ctx.index.read().unwrap().index.contains_key("current_marker"));
         assert!(!fixture.ctx.index.read().unwrap().index.contains_key("must_not_rebuild"));
     }
+}
+
+#[test]
+fn rebuild_freshness_background_does_not_replace_newer_same_workspace_cache() {
+    let mut fixture = ContentBuildFixture::new();
+    let dir = fixture.dirs[0].clone();
+    fixture.pause_preparation(&dir);
+    fixture.start(true);
+    fixture.reached(0);
+
+    std::fs::write(std::path::Path::new(&dir).join("probe.rs"), "fn newer_cache_marker() {}\n").unwrap();
+    fixture.cache(&dir);
+    assert_eq!(super::cross_load_content_index_with_options(&fixture.ctx, &dir, 1, None, None),
+        Some("loaded_cache"));
+    fixture.release(0);
+    fixture.finish();
+
+    assert!(fixture.ctx.index.read().unwrap().index.contains_key("newer_cache_marker"));
+    let persisted = crate::load_content_index(&dir, "rs", &fixture.ctx.index_base).unwrap();
+    assert!(persisted.index.contains_key("newer_cache_marker"));
+    assert!(!persisted.index.contains_key("outgoing_marker"));
 }
 
 #[test]
@@ -1270,8 +1291,10 @@ fn reindex_watcher_extension_scope(ext: &str, same_workspace: bool, periodic: bo
     let b = if same_workspace { a.clone() } else { tmp.path().join("b") };
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(&b).unwrap();
-    std::fs::write(b.join("probe.rs"), "fn rsmarker() {}\n").unwrap();
-    std::fs::write(b.join("probe.cs"), "class CsMarker {}\n").unwrap();
+    if !same_workspace {
+        std::fs::write(b.join("probe.rs"), "fn rsmarker() {}\n").unwrap();
+        std::fs::write(b.join("probe.cs"), "class CsMarker {}\n").unwrap();
+    }
     let a = crate::clean_path(&std::fs::canonicalize(a).unwrap().to_string_lossy());
     let b = std::fs::canonicalize(b).unwrap();
     let mut ctx = HandlerContext::default();
@@ -1305,6 +1328,14 @@ fn reindex_watcher_extension_scope(ext: &str, same_workspace: bool, periodic: bo
     } else {
         assert_eq!(ctx.watcher_generation.load(Ordering::Acquire), old_generation);
     }
+    if same_workspace {
+        // Keep the reindex free of indexed watcher events. Then exercise both
+        // creation and modification with the resulting watcher scope.
+        std::fs::write(b.join("probe.rs"), "fn rsmarker() {}\n").unwrap();
+        std::fs::write(b.join("probe.cs"), "class CsMarker {}\n").unwrap();
+        let initial = if ext == "rs" { "rsmarker" } else { "csmarker" };
+        assert!(wait_until(|| ctx.index.read().unwrap().index.contains_key(initial)));
+    }
     std::fs::write(b.join("probe.rs"), "fn rsmarker_updated() {}\n").unwrap();
     std::fs::write(b.join("probe.cs"), "class CsMarkerUpdated {}\n").unwrap();
     let expected = if ext == "rs" { "rsmarker_updated" } else { "csmarkerupdated" };
@@ -1330,7 +1361,7 @@ fn reindex_watcher_extension_scope(ext: &str, same_workspace: bool, periodic: bo
         index.index.contains_key("createdmarker") && !index.index.contains_key(expected)
     }), "watcher did not track create/delete after reindex");
     let index = ctx.index.read().unwrap();
-    super::save_content_index(&index, &ctx.index_base).unwrap();
+    crate::save_content_index(&index, &ctx.index_base).unwrap();
     let loaded = super::load_content_index(&ctx.server_dir(), ext, &ctx.index_base).unwrap();
     assert_eq!(loaded.extensions, vec![ext.to_string()]);
     assert!(loaded.index.contains_key("createdmarker"));
@@ -2084,10 +2115,11 @@ fn test_507_content_real_reload_failure_build_counts() {
     let index_base = tmp.path().join("indexes");
     let probe = crate::index::build_counts::Probe::new(&root);
     probe.remove_next_saved_content();
-    let (index, action) = super::build_or_load_content_index(
+    let (index, action, prepared) = super::build_or_load_content_index(
         &root, " RS ,rs ", &index_base, false, true,
     ).unwrap();
     assert_eq!(action, "rebuilt");
+    assert!(prepared.is_none());
     assert_eq!(index.extensions, ["rs", "rs"]);
     assert!(index.index.contains_key("reload_failure_marker"));
     assert_eq!(probe.counts(), [2, 0]);
@@ -2133,9 +2165,10 @@ fn content_507_build_matrix(seed_cache: bool) {
             if populated && seed_cache {
                 std::fs::write(workspace.join("seed.rs"), "fn fresh_marker() {}\n").unwrap();
             }
-            let (index, action) = super::build_or_load_content_index(
+            let (index, action, prepared) = super::build_or_load_content_index(
                 &root, ext, &index_base, false, seed_cache,
             ).unwrap();
+            prepared.unwrap().publish().unwrap();
             assert_eq!(probe.counts(), [1, 0], "ext={ext:?}, populated={populated}, forced={seed_cache}");
             assert_eq!(action, "rebuilt");
             assert_eq!(index.extensions, expected);
@@ -2149,9 +2182,10 @@ fn content_507_build_matrix(seed_cache: bool) {
             let disk = crate::index::load_content_index(&root, &key, &index_base).unwrap();
             assert_eq!(disk.extensions, expected);
             assert_eq!(serde_json::to_value(&disk.index).unwrap(), serde_json::to_value(&index.index).unwrap());
-            let (cached, action) = super::build_or_load_content_index(
+            let (cached, action, prepared) = super::build_or_load_content_index(
                 &root, ext, &index_base, false, false,
             ).unwrap();
+            assert!(prepared.is_none());
             assert_eq!(action, "loaded_cache");
             assert_eq!(cached.extensions, expected);
             assert_eq!(serde_json::to_value(&cached.index).unwrap(), serde_json::to_value(&index.index).unwrap());
@@ -2181,7 +2215,7 @@ fn test_build_or_load_content_index_force_false_uses_cache() {
     }).unwrap();
     crate::index::save_content_index(&cache, &index_base).unwrap();
 
-    let (_idx, action) = super::build_or_load_content_index(
+    let (_idx, action, _) = super::build_or_load_content_index(
         &workspace_str, "rs", &index_base, false, /* force_rebuild = */ false,
     ).expect("cached index should load");
     assert_eq!(action, "loaded_cache",
@@ -2208,7 +2242,7 @@ fn test_build_or_load_content_index_force_true_ignores_cache() {
     }).unwrap();
     crate::index::save_content_index(&cache, &index_base).unwrap();
 
-    let (_idx, action) = super::build_or_load_content_index(
+    let (_idx, action, _) = super::build_or_load_content_index(
         &workspace_str, "rs", &index_base, false, /* force_rebuild = */ true,
     ).expect("force-rebuild should still produce an index");
     assert_eq!(action, "rebuilt",
@@ -2316,13 +2350,14 @@ fn test_build_or_load_content_index_save_failure_keeps_fresh_in_memory_index() {
     std::fs::write(&index_base_file, b"placeholder").unwrap();
     let probe = crate::index::build_counts::Probe::new(&workspace_str);
 
-    let (idx, action) = super::build_or_load_content_index(
+    let (idx, action, prepared) = super::build_or_load_content_index(
         &workspace_str,
         " RS ",
         &index_base_file,
         false,
         /* force_rebuild = */ true,
     ).expect("force-rebuild must yield an in-memory index even when save fails");
+    assert!(prepared.is_none());
 
     assert_eq!(
         action, "rebuilt",
@@ -2963,11 +2998,8 @@ fn definition_rebuild_freshness_preserves_newer_publication() {
     let ctx = std::sync::Arc::new(ctx);
     let args = json!({"dir": roots[1], "ext": ["rs"]});
     assert!(!handle_xray_reindex_definitions_inner(&ctx, &args).is_error);
-    let (reached, entered) = std::sync::mpsc::channel();
-    let (resume, release) = std::sync::mpsc::channel();
-    super::PRIMARY_REINDEX_BARRIERS.lock().unwrap().insert(
-        roots[1].clone(), super::ContentCrossBuildBarrier { reached, resume: release },
-    );
+    let probe = crate::index::build_counts::Probe::new(&roots[1]);
+    let (entered, resume) = probe.pause_after_read(true);
     let older = std::thread::spawn({
         let ctx = ctx.clone();
         let args = args.clone();
@@ -2978,7 +3010,6 @@ fn definition_rebuild_freshness_preserves_newer_publication() {
     std::fs::write(&path, "pub fn newer_publication() {}\n").unwrap();
     let newer = handle_xray_reindex_definitions_inner(&ctx, &args);
     assert!(!newer.is_error, "{newer:?}");
-    std::fs::write(&path, "pub fn rejected_candidate() {}\n").unwrap();
     resume.send(()).unwrap();
     let rejected = older.join().unwrap();
     assert!(rejected.is_error);
@@ -2987,6 +3018,53 @@ fn definition_rebuild_freshness_preserves_newer_publication() {
     assert!(live.name_index.contains_key("newer_publication"));
     let persisted = crate::definitions::load_definition_index(&roots[1], "rs", &ctx.index_base).unwrap();
     assert!(persisted.name_index.contains_key("newer_publication"));
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn rebuild_freshness_preserves_index_after_incremental_edit() {
+    let (_temp, ctx, roots) = definition_switch_fixture();
+    let dir = &roots[1];
+    let args = json!({"dir": dir, "ext": ["rs"]});
+    let rebuild = || super::dispatch_tool(&ctx, "xray_reindex", &args);
+    assert!(!rebuild().is_error);
+    {
+        let mut live = ctx.index.write().unwrap();
+        *live = crate::mcp::watcher::build_watch_index_from(std::mem::take(&mut *live));
+    }
+    let grep_count = |ctx: &HandlerContext, term| {
+        let result = super::dispatch_tool(ctx, "xray_grep", &json!({
+            "terms": [term], "substring": false, "countOnly": true,
+        }));
+        assert!(!result.is_error, "{result:?}");
+        let body: serde_json::Value = serde_json::from_str(&result.content[0].text).unwrap();
+        body["summary"]["totalOccurrences"].as_u64().unwrap_or_else(|| panic!("{body}"))
+    };
+    assert_eq!(grep_count(&ctx, "from_a"), 1);
+    let probe = crate::index::build_counts::Probe::new(dir);
+    std::thread::scope(|scope| {
+        let (entered, resume) = probe.pause_after_read(false);
+        let older = scope.spawn(rebuild);
+        entered.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let path = std::path::Path::new(dir).join("a.rs");
+        let edit = super::dispatch_tool(&ctx, "xray_edit", &json!({
+            "path": path, "operations": [
+                {"startLine": 1, "endLine": 1, "content": "pub fn newer_publication() {}"},
+            ],
+        }));
+        assert!(!edit.is_error, "{edit:?}");
+        assert_eq!(grep_count(&ctx, "newer_publication"), 1);
+        crate::save_content_index(&ctx.index.read().unwrap(), &ctx.index_base).unwrap();
+        resume.send(()).unwrap();
+        let result = older.join().unwrap();
+        assert_eq!(grep_count(&ctx, "newer_publication"), 1, "{result:?}");
+        assert_eq!(grep_count(&ctx, "from_a"), 0);
+        assert!(result.is_error, "{result:?}");
+    });
+    let persisted = crate::load_content_index(dir, "rs", &ctx.index_base).unwrap();
+    assert!(persisted.index.contains_key("newer_publication"));
+    assert!(!persisted.index.contains_key("from_a"));
+    assert!(!rebuild().is_error);
 }
 
 #[test]
