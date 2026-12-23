@@ -41,6 +41,10 @@ Load deferred tools via tool search. Each actor inspects relevant sources itself
 `xray_fast` for paths, `xray_grep` for text, `xray_definitions` with `includeBody`
 for logic and `xray_callers` for impact. Check revision-sensitive evidence with
 `xray_branch_status`. Report `Xray unavailable` with the exact error on failure.
+If Xray initialization fails, retry once; if it still fails, report the exact
+error and continue with permitted direct reads rather than retrying unchanged.
+Launch actors in background mode when same-task follow-up may be needed; a
+synchronous actor cannot be resumed with `write_agent`.
 Use permitted document reads for unindexed Markdown. Mark missing or mismatched
 evidence explicitly; never infer behavior from unavailable code.
 
