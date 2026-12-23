@@ -1023,6 +1023,48 @@ fn test_primary_content_owner_hands_off_after_new_definition_commit() {
 }
 
 #[test]
+fn test_workspace_git_cache_rebind_backfills_owner_without_rewriting_binary() {
+    use crate::git::{cache::GitHistoryCache, git_in};
+    use std::{fs, sync::atomic::Ordering, time::{Duration, Instant}};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    let indexes = fixture.path().join("indexes");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(&indexes).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("alpha.rs"), "pub fn alpha() {}").unwrap();
+    git_in(&repo, &["add", "alpha.rs"]);
+    git_in(&repo, &["commit", "--no-gpg-sign", "-m", "initial"]);
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let root = crate::clean_path(&repo.canonicalize().unwrap().to_string_lossy());
+    let path = GitHistoryCache::cache_path_for(&root, &indexes);
+    let cache = GitHistoryCache::build(&repo, "main").unwrap();
+    crate::index::save_compressed(&path, &cache, "git-history").unwrap();
+    let before = fs::read(&path).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+    let ctx = HandlerContext { index_base: indexes, ..HandlerContext::default() };
+    let generation = {
+        let mut workspace = ctx.workspace.write().unwrap();
+        workspace.set_dir(root.clone());
+        workspace.generation
+    };
+    super::rebuild_git_cache_for_workspace(&ctx, &root, generation);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ctx.git_cache_ready.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "Git cache rebind timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let published = ctx.git_cache.read().unwrap();
+    assert_eq!(published.as_ref().expect("Git cache missing").head_hash, head);
+    let meta = crate::index::load_index_meta(&path).expect("Git ownership metadata not backfilled");
+    assert!(crate::path_eq(&meta.root, &root));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
 fn test_workspace_completion_git_readiness_ownership() {
     use std::sync::atomic::Ordering;
     let ctx = HandlerContext::default();

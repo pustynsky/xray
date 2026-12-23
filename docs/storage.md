@@ -100,6 +100,10 @@ Header readers (`read_root_from_index_file`, `read_format_version_from_index_fil
 dispatch by magic so both layouts coexist on disk and the lightweight metadata
 lookups (`xray info`, find-by-root scans) stay zero-copy regardless of layout.
 
+The Git-history binary header does not contain a workspace root. Cleanup reads
+its normalized root from `.git-history.meta` instead. A valid legacy cache hit
+can restore missing ownership metadata without changing the binary payload.
+
 ### Definition-cache recovery
 
 Definition-cache version **13** invalidates results produced before independent

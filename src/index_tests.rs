@@ -1473,6 +1473,126 @@ fn test_find_content_index_meta_rejects_extension_mismatch() {
 
 // ─── cleanup_stale_same_root_indexes tests ─────
 
+#[test]
+fn test_cleanup_524_git_history_respects_ownership() {
+    use crate::git::cache::GitHistoryCache;
+    use crate::index::{git_cache_meta, save_compressed, save_index_meta};
+    use crate::{clean_path, cleanup_indexes_for_dir, cleanup_orphaned_indexes};
+    use std::{fs, path::Path};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let indexes = tmp.path().join("indexes");
+    fs::create_dir(&indexes).unwrap();
+    let meta_path = |path: &Path| path.with_extension("git-history.meta");
+    let fixture = |parent: &str| {
+        let repo = tmp.path().join(parent).join("project");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["-c", "user.name=Xray Test", "-c", "user.email=xray@example.invalid",
+              "commit", "--allow-empty", "--no-gpg-sign", "-qm", "initial"],
+        ] {
+            let output = crate::background_command("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let root = clean_path(&repo.canonicalize().unwrap().to_string_lossy());
+        let cache = GitHistoryCache::build(&repo, "main").unwrap();
+        let path = GitHistoryCache::cache_path_for(&root, &indexes);
+        save_compressed(&path, &cache, "git-history").unwrap();
+        let meta = git_cache_meta(&cache, root.clone());
+        save_index_meta(&path, &meta);
+        (repo, root, path, meta)
+    };
+    let (_, explicit_root, explicit, meta) = fixture("explicit");
+    let (orphan_root, _, orphan, _) = fixture("orphan");
+    let (_, _, unrelated, _) = fixture("unrelated");
+    let (removed_root, removed_root_arg, removed_root_cache, _) = fixture("removed");
+
+    let missing_meta = indexes.join("missing_12345678.git-history");
+    let empty_root = indexes.join("empty_12345678.git-history");
+    let invalid_root = indexes.join("invalid_12345678.git-history");
+    let malformed_meta = indexes.join("malformed_12345678.git-history");
+    for path in [&missing_meta, &empty_root, &invalid_root, &malformed_meta] {
+        fs::copy(&explicit, path).unwrap();
+    }
+    let mut legacy_meta = meta;
+    legacy_meta.root.clear();
+    save_index_meta(&empty_root, &legacy_meta);
+    legacy_meta.root = "relative/not-a-workspace".into();
+    save_index_meta(&invalid_root, &legacy_meta);
+    fs::write(meta_path(&malformed_meta), b"{").unwrap();
+
+    let explicit_arg = if cfg!(windows) { explicit_root.to_ascii_uppercase() } else { explicit_root };
+    assert_eq!(cleanup_indexes_for_dir(&explicit_arg, &indexes), 1);
+    assert!(!explicit.exists() && !meta_path(&explicit).exists());
+    assert!(orphan.exists() && meta_path(&orphan).exists());
+    fs::rename(&removed_root, tmp.path().join("moved-explicit")).unwrap();
+    assert_eq!(cleanup_indexes_for_dir(&removed_root_arg, &indexes), 1);
+    assert!(!removed_root_cache.exists() && !meta_path(&removed_root_cache).exists());
+    fs::rename(&orphan_root, tmp.path().join("moved-orphan")).unwrap();
+    assert_eq!(cleanup_orphaned_indexes(&indexes), 1);
+    assert!(!orphan.exists() && !meta_path(&orphan).exists());
+    for path in [&unrelated, &empty_root, &invalid_root, &malformed_meta] {
+        assert!(path.exists() && meta_path(path).exists(), "{}", path.display());
+    }
+    assert!(missing_meta.exists());
+    assert_eq!(cleanup_orphaned_indexes(&indexes), 0);
+}
+
+#[test]
+fn test_cleanup_524_reclaims_only_abandoned_index_staging() {
+    use crate::cleanup_stale_tmp_files;
+    use std::{fs, time::{Duration, SystemTime}};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let old = SystemTime::now() - Duration::from_secs(7200);
+    let seed = |name: &str, stale: bool| {
+        let path = tmp.path().join(name);
+        fs::write(&path, b"staging fixture").unwrap();
+        if stale {
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        }
+        path
+    };
+    let dead = i32::MAX;
+    let live = std::process::id();
+    let mut abandoned = Vec::new();
+    let mut retained = Vec::new();
+    for ext in ["file-list", "word-search", "code-structure", "git-history"] {
+        abandoned.push(seed(&format!(".project_12345678.{ext}.xray_tmp.{dead}.1.0"), true));
+        abandoned.push(seed(&format!("project_12345678.{ext}.tmp"), true));
+        retained.push(seed(&format!(".fresh_12345678.{ext}.xray_tmp.{dead}.1.0"), false));
+        retained.push(seed(&format!(".live_12345678.{ext}.xray_tmp.{live}.1.0"), true));
+    }
+    abandoned.push(seed(&format!(
+        "..nested_12345678.git-history.xray_tmp.{dead}.1.0.xray_tmp.{dead}.2.0"
+    ), true));
+    for name in [
+        format!(".project_12345678.git-history.xray_tmp.{dead}.1.0.bak"),
+        format!(".project_12345678.git-history.xray_tmp.{dead}..0"),
+        format!(".project_12345678.unknown.xray_tmp.{dead}.1.0"),
+        format!("project_12345678.git-history.xray_tmp.{dead}.1.0"),
+        format!("..project_12345678.file-list.xray_tmp.{dead}.1.0.xray_tmp.{dead}.2.0"),
+        format!("..live_12345678.git-history.xray_tmp.{live}.1.0.xray_tmp.{live}.2.0"),
+        format!("..project_12345678.git-history.xray_tmp.{live}.1.0.xray_tmp.{dead}.2.0"),
+        "unrelated.git-history.tmp".to_string(),
+        "project_12345678.git-history.meta".to_string(),
+    ] {
+        retained.push(seed(&name, true));
+    }
+    let dir = tmp.path().join(format!(".dir_12345678.git-history.xray_tmp.{dead}.1.0"));
+    fs::create_dir(&dir).unwrap();
+    retained.push(dir);
+
+    assert_eq!(cleanup_stale_tmp_files(tmp.path(), Duration::from_secs(3600)), abandoned.len());
+    for path in abandoned {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in retained {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
 /// Verify that cleanup_stale_same_root_indexes removes old indexes for the same root.
 #[test]
 fn test_cleanup_stale_same_root_removes_old_index() {
