@@ -333,6 +333,7 @@ pub struct DefinitionIndex {
     /// read root as the first bincode field.
     #[serde(default)]
     pub format_version: u32,
+    /// Workspace scan watermark; targeted graph publications leave it unchanged.
     pub created_at: u64,
     pub extensions: Vec<String>,
     /// file_id -> file path

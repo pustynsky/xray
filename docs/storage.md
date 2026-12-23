@@ -384,6 +384,13 @@ Caches saved by an older version after it already advanced the watermark past
 a failed file may need a one-time rebuild; the lost retry information cannot be
 recovered from that cache.
 
+For the definition index, targeted watcher and synchronous-edit updates advance
+the graph's publication generation, not its persisted `created_at` scan watermark.
+Periodic reconciliation can catch missed changes to indexed source files even
+when the content index is already current. No cache format change is required.
+If an older definition cache already hid a missed change behind an advanced
+watermark, rebuild it once with `xray_reindex_definitions`.
+
 ## Index discovery
 
 When loading a content index, the system tries two strategies:
