@@ -15,6 +15,18 @@ pub struct JsonRpcRequest {
     pub params: Option<Value>,
 }
 
+pub(crate) fn is_client_response(raw: &Value) -> bool {
+    raw.get("method").is_none() && (raw.get("result").is_some() || raw.get("error").is_some())
+}
+
+pub(crate) fn correlatable_request_id(raw: &Value) -> Option<&Value> {
+    raw.get("id").filter(|id| id.is_string() || id.is_number())
+}
+
+pub(crate) fn request_params_are_structured(raw: &Value) -> bool {
+    raw.get("params").is_none_or(|params| params.is_object() || params.is_array())
+}
+
 /// Outgoing JSON-RPC response
 #[derive(Serialize, Debug)]
 pub struct JsonRpcResponse {

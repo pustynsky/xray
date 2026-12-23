@@ -2134,3 +2134,9 @@ xray serve --dir . --ext rs --definitions
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"xray_definitions","arguments":{"name":["GetProductEntriesAsync"],"includeBody":true,"maxBodyLines":10}}}
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"xray_git_history","arguments":{"repo":".","file":"Cargo.toml","maxResults":5}}}
 ```
+
+To check error recovery, send `{"id":8,"method":"ping"}` (missing `jsonrpc`)
+and then `{"jsonrpc":"2.0","id":9,"method":"ping"}` on the same connection.
+Expect Invalid Request (`-32600`) followed by the normal ping result. Invalid
+JSON syntax still returns Parse error (`-32700`), and valid notifications do
+not receive a reply.

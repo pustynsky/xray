@@ -94,6 +94,10 @@
   that a batch can leave some files changed and what to check before retrying.
   Write behavior is unchanged ([#594](https://github.com/pustynsky/xray/issues/594)).
 
+- **Reply to malformed MCP requests.** Xray returns JSON-RPC Invalid Request
+  (`-32600`) instead of dropping invalid request structures, and continues
+  handling messages in the same session ([#478](https://github.com/pustynsky/xray/issues/478)).
+
 - **Keep requests after an oversized MCP message.** Xray no longer drops the
   next request when the size check already read the newline, or ends the session
   when a read splits a UTF-8 character in the discarded message
