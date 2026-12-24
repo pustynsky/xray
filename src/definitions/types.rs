@@ -273,7 +273,8 @@ pub struct CallSite {
 /// Version 21 records TypeScript module bindings, exports, and project configuration.
 /// Version 22 records TypeScript optional members and parameter positions.
 /// Version 23 records TypeScript method declarations, overloads, and invocation evidence.
-pub const DEFINITION_INDEX_VERSION: u32 = 23;
+/// Version 24 records the canonical TypeScript callable identity facts.
+pub const DEFINITION_INDEX_VERSION: u32 = 24;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
@@ -571,6 +572,9 @@ impl DefinitionIndex {
                     definitions.get(ordinal as usize).filter(|def| def.file_id == id)?;
                     Some(ordinal)
                 };
+                if facts.symbols.keys().any(|&local| entry(local).is_none()) {
+                    return Err("TypeScript symbol identity has an invalid definition");
+                }
                 for (&local, &implementation) in &facts.method_declarations {
                     if entry(local).is_none() || implementation.is_some_and(|implementation| {
                         entry(implementation).is_none()

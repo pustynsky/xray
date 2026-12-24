@@ -622,7 +622,7 @@ with that marker (omitted if none), including on callable fields whose
 signatures display only the field name or type. Both fields are available in
 regular and `containsLine` results. A type that includes `null` or `undefined`
 does not make the declaration optional; existing modifiers such as `readonly`
-are preserved. Definition cache v23 rejects older caches. Restart a server
+are preserved. The current definition cache (v24) rejects older caches. Restart a server
 with definitions enabled to rebuild, or run `xray_reindex_definitions`.
 
 TypeScript method signatures are `method` definitions (class constructor
@@ -682,7 +682,7 @@ Angular `@Component` metadata is parsed from the TypeScript AST. Static inline a
 }
 ```
 
-For an exact C# overload, first read `symbolId` from `xray_definitions`, then reuse it as the root:
+For an exact C# or TypeScript callable, first read `symbolId` from `xray_definitions` or an ambiguity candidate, then reuse it as the root:
 
 ```json
 {
@@ -692,6 +692,21 @@ For an exact C# overload, first read `symbolId` from `xray_definitions`, then re
 }
 ```
 
+TypeScript IDs use the declaring module, not its import alias or barrel path. They
+are stable across line moves, trivia, and unrelated edits. Distinguishable overload
+declarations have separate IDs; declarations that cannot be distinguished without
+source positions do not get an ID. A downward query can follow a shared implementation;
+an upward query includes an overload's callers only when the indexed invocation
+evidence distinguishes it. Incomplete evidence leaves the result partial.
+Calls through the declared receiver can be exact; possible interface or base-class
+dispatch without enough evidence is reported as `typescript_unverified_dispatch`,
+not as a confirmed caller of the selected declaration.
+
+TypeScript target errors include `invalid_symbol_id`, `unsupported_symbol_id_version`,
+`stale_symbol_id`, or `symbol_id_out_of_scope`. Refresh the definition index if
+needed and run `xray_definitions` again for a stale ID; adjust the query filters
+for an out-of-scope target. Definition index v23 caches rebuild automatically.
+
 Legacy `method + class` discovery remains supported. When it matches multiple C# symbols, the default response contains `rootResolution.status="ambiguous"`, bounded candidates, and an empty exact traversal.
 
 ### Parameters
@@ -699,7 +714,7 @@ Legacy `method + class` discovery remains supported. When it matches multiple C#
 | Parameter            | Description                                                                                                                                         |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `method` (one of)   | Method name to trace, as an array of strings. Multi-element array enables legacy multi-method batch mode. Mutually exclusive with `targets`. |
-| `targets` (one of)  | Exact C# root selector: `[{"symbolId":"cs:v1:<64 lowercase hex>"}]`. Get the ID from `xray_definitions`. One target is supported in this version; mutually exclusive with `method` and `class`. |
+| `targets` (one of)  | Exact root selector: `[{"symbolId":"cs:v1:<64 lowercase hex>"}]` or `[{"symbolId":"ts:v1:<64 lowercase hex>"}]`. One target is supported; mutually exclusive with `method` and `class`. |
 | `class`              | Scope to a specific class. DI-aware: `class: "UserService"` also finds callers using `IUserService`. Works for both `"up"` and `"down"` directions. See [DI Support](di-support.md) for the full list of resolved patterns and supported containers. |
 | `direction`          | `"up"` = find callers (default), `"down"` = find callees                                                                                            |
 | `depth`              | Max recursion depth (default: 3, max: 10)                                                                                                           |

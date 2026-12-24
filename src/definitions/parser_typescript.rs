@@ -1,11 +1,12 @@
 //! TypeScript AST parser using tree-sitter: extracts definitions and call sites.
 
 use std::collections::{BTreeMap, HashMap};
+use sha2::{Digest, Sha256};
 
 use super::types::*;
 use super::typescript_modules::{
     ExportFact, ExportTarget, ImportFact, ImportKind, ModuleFacts, TsInvocationShape,
-    TsOverloadGroup, TsOverloadSignature,
+    TsOverloadGroup, TsOverloadSignature, TsSymbolFacts,
 };
 use super::tree_sitter_utils::{find_child_by_kind, find_descendant_by_kind, find_child_by_field, count_named_children, walk_code_stats, warn_ast_depth_exceeded_at, MAX_PARSE_SOURCE_BYTES, PARSE_TIMEOUT_MICROS, TYPESCRIPT_CODE_STATS_CONFIG};
 
@@ -103,6 +104,16 @@ fn parse_typescript_definitions_impl(
         }
     }
 
+    link_ts_function_overloads(&method_nodes, &defs, &mut facts, source);
+    for &(local, node) in &method_nodes {
+        record_ts_symbol(&mut facts, local, node, &defs[local], source);
+    }
+    let mut counts = HashMap::new();
+    for symbol in facts.symbols.values() {
+        *counts.entry(symbol.digest).or_insert(0usize) += 1;
+    }
+    facts.symbols.retain(|_, symbol| counts[&symbol.digest] == 1);
+
     // Build per-class field type maps from the collected defs
     let mut class_field_types: HashMap<String, HashMap<String, String>> = HashMap::new();
 
@@ -138,6 +149,9 @@ fn parse_typescript_definitions_impl(
     // Extract call sites from pre-collected method nodes
     let mut call_sites: Vec<(usize, Vec<CallSite>)> = Vec::new();
     for &(def_local_idx, method_node) in &method_nodes {
+        if facts.method_declarations.contains_key(&def_local_idx) {
+            continue;
+        }
         let def = &defs[def_local_idx];
         let parent_name = def.parent.as_deref().unwrap_or("");
         let field_types = class_field_types.get(parent_name)
@@ -166,6 +180,9 @@ fn parse_typescript_definitions_impl(
 
     let mut code_stats_entries: Vec<(usize, CodeStats)> = Vec::new();
     for &(def_local_idx, method_node) in &method_nodes {
+        if facts.method_declarations.contains_key(&def_local_idx) {
+            continue;
+        }
         record_ts_optional_parameters(&mut facts.optional_parameters, def_local_idx, method_node);
         let mut stats = compute_code_stats_typescript(method_node, source);
         stats.call_count = call_count_map.get(&def_local_idx).copied().unwrap_or(0);
@@ -619,9 +636,13 @@ fn walk_typescript_node_collecting<'a>(
                 return;
             }
         }
-        "function_declaration" => {
+        "function_declaration" | "function_signature" => {
             if let Some(def) = extract_ts_function_def(node, source, file_id, parent_name) {
                 let idx = defs.len();
+                if kind == "function_signature" {
+                    record_ts_optional_parameters(&mut facts.optional_parameters, idx, node);
+                    facts.method_declarations.insert(idx, None);
+                }
                 defs.push(def);
                 method_nodes.push((idx, node));
                 return;
@@ -639,6 +660,7 @@ fn walk_typescript_node_collecting<'a>(
             if let Some(def) = extract_ts_abstract_method_sig(node, source, file_id, parent_name) {
                 record_ts_optional_parameters(&mut facts.optional_parameters, defs.len(), node);
                 facts.method_declarations.insert(defs.len(), None);
+                method_nodes.push((defs.len(), node));
                 defs.push(def);
                 return;
             }
@@ -648,6 +670,7 @@ fn walk_typescript_node_collecting<'a>(
                 record_ts_optional_parameters(&mut facts.optional_parameters, defs.len(), node);
                 if def.kind != DefinitionKind::Property {
                     facts.method_declarations.insert(defs.len(), None);
+                    method_nodes.push((defs.len(), node));
                 }
                 defs.push(def);
                 return;
@@ -1020,6 +1043,160 @@ fn ts_provably_required(node: tree_sitter::Node, source: &str, depth: usize) -> 
         }
         _ => false,
     }
+}
+
+fn link_ts_function_overloads(
+    nodes: &[(usize, tree_sitter::Node<'_>)],
+    defs: &[DefinitionEntry],
+    facts: &mut ModuleFacts,
+    source: &str,
+) {
+    let scope = |node: tree_sitter::Node<'_>| {
+        let parent = node.parent()?;
+        if parent.kind() == "export_statement" { parent.parent() } else { Some(parent) }
+            .map(|scope| scope.id())
+    };
+    let mut declarations = HashMap::<_, Vec<_>>::new();
+    for &(local, node) in nodes {
+        if node.kind() == "function_signature" && let Some(scope) = scope(node) {
+            declarations.entry((scope, defs[local].name.as_str())).or_default()
+                .push((local, ts_overload_signature(node, source)));
+        }
+    }
+    if declarations.is_empty() { return; }
+    let mut bodies = HashMap::<_, Vec<_>>::new();
+    for &(local, node) in nodes {
+        if node.kind() == "function_declaration" && let Some(scope) = scope(node) {
+            let key = (scope, defs[local].name.as_str());
+            if declarations.contains_key(&key) {
+                bodies.entry(key).or_default().push(local);
+            }
+        }
+    }
+    for (key, signatures) in declarations {
+        let locals = signatures.iter().map(|(local, _)| *local);
+        let representative = match bodies.get(&key).map(Vec::as_slice) {
+            Some([implementation]) => {
+                for local in locals {
+                    facts.method_declarations.insert(local, Some(*implementation));
+                }
+                *implementation
+            }
+            None => {
+                let first = signatures[0].0;
+                for local in locals.skip(1) {
+                    facts.declaration_group_members.insert(local, first);
+                }
+                first
+            }
+            _ => continue,
+        };
+        facts.overloads.insert(representative, TsOverloadGroup {
+            owner: representative,
+            signatures: signatures.into_iter().map(|(_, shape)| shape).collect(),
+        });
+    }
+}
+
+fn record_ts_symbol(
+    facts: &mut ModuleFacts, local: usize, node: tree_sitter::Node<'_>,
+    definition: &DefinitionEntry, source: &str,
+) {
+    let callable = ts_arrow_function_value(node).unwrap_or(node);
+    let mut owners = Vec::new();
+    let mut ancestor = node.parent();
+    while let Some(owner) = ancestor {
+        match owner.kind() {
+            "class_declaration" | "abstract_class_declaration" | "interface_declaration"
+            | "internal_module" | "module" | "function_declaration" | "generator_function_declaration"
+            | "method_definition" => {
+                let Some(name) = owner.child_by_field_name("name") else { return };
+                owners.push((owner, name));
+            }
+            "arrow_function" | "function_expression" | "generator_function" => {
+                let name = owner.child_by_field_name("name").or_else(|| {
+                    let binding = owner.parent()?;
+                    (matches!(binding.kind(), "variable_declarator" | "public_field_definition")
+                        && binding.child_by_field_name("value") == Some(owner))
+                        .then(|| binding.child_by_field_name("name")).flatten()
+                });
+                let Some(name) = name else { return };
+                owners.push((owner, name));
+            }
+            _ => {}
+        }
+        ancestor = owner.parent();
+    }
+
+    let mut hash = Sha256::new();
+    for (owner, name) in owners.into_iter().rev() {
+        ts_hash_part(&mut hash, owner.kind().as_bytes());
+        ts_hash_tokens(&mut hash, name, source);
+        ts_hash_callable_header(&mut hash, owner, source);
+    }
+    ts_hash_part(&mut hash, b"callable");
+    ts_hash_part(&mut hash, definition.kind.as_str().as_bytes());
+    if let Some(name) = node.child_by_field_name("name")
+        && matches!(node.kind(), "method_definition" | "method_signature" | "abstract_method_signature")
+    {
+        ts_hash_tokens(&mut hash, name, source);
+    } else {
+        ts_hash_part(&mut hash, definition.name.as_bytes());
+    }
+    ts_hash_part(&mut hash, callable.kind().as_bytes());
+    for modifier in ["static", "get", "set", "?", "async", "*"] {
+        if has_ts_token(node, modifier) || (node != callable && has_ts_token(callable, modifier)) {
+            ts_hash_part(&mut hash, modifier.as_bytes());
+        }
+    }
+    ts_hash_callable_header(&mut hash, callable, source);
+    facts.symbols.insert(local, TsSymbolFacts {
+        digest: hash.finalize().into(),
+        overload: facts.method_declarations.contains_key(&local)
+            .then(|| ts_overload_signature(callable, source)),
+    });
+}
+
+fn ts_hash_callable_header(hash: &mut Sha256, node: tree_sitter::Node<'_>, source: &str) {
+    for field in ["type_parameters", "parameters", "parameter", "return_type"] {
+        ts_hash_part(hash, field.as_bytes());
+        if let Some(value) = node.child_by_field_name(field) {
+            ts_hash_tokens(hash, value, source);
+        }
+    }
+}
+
+fn ts_hash_part(hash: &mut Sha256, part: &[u8]) {
+    hash.update((part.len() as u64).to_le_bytes());
+    hash.update(part);
+}
+
+fn ts_hash_tokens(hash: &mut Sha256, node: tree_sitter::Node<'_>, source: &str) {
+    let mut tokens = Sha256::new();
+    let mut pending = vec![node];
+    while let Some(part) = pending.pop() {
+        if part.kind() == "comment" || part.is_missing() { continue; }
+        if part.child_count() == 0 {
+            if matches!(part.kind(), "," | ";")
+                && part.parent().is_some_and(|parent| parent.kind() == "object_type")
+            {
+                continue;
+            }
+            if part.kind() == "," {
+                let mut next = part.next_sibling();
+                while let Some(comment) = next.filter(|node| node.kind() == "comment") {
+                    next = comment.next_sibling();
+                }
+                if next.is_some_and(|node| matches!(node.kind(), ")" | "]" | "}" | ">")) {
+                    continue;
+                }
+            }
+            ts_hash_part(&mut tokens, node_text(part, source).as_bytes());
+        } else {
+            pending.extend((0..part.child_count()).rev().filter_map(|i| part.child(i)));
+        }
+    }
+    ts_hash_part(hash, &tokens.finalize());
 }
 
 fn ts_overload_signature(node: tree_sitter::Node, source: &str) -> TsOverloadSignature {
@@ -2898,13 +3075,19 @@ fn walk_ts_for_invocations(
                 context.lexical_model,
                 scope,
             ) {
-                let shape = matches!(call.call_kind,
-                    CallSiteKind::TypeScriptMember)
-                    .then(|| {
+                let shape = match call.call_kind {
+                    CallSiteKind::TypeScriptMember => {
                         let mut shape = ts_invocation_shape(node, context.source, None);
                         shape.static_receiver = ts_static_member_receiver(node, scope, context);
-                        shape
-                    });
+                        Some(shape)
+                    }
+                    CallSiteKind::TypeScriptSameFile { .. }
+                    | CallSiteKind::TypeScriptLocalCallable { .. }
+                    | CallSiteKind::TypeScriptModuleCall { .. } => {
+                        Some(ts_invocation_shape(node, context.source, None))
+                    }
+                    _ => None,
+                };
                 calls.push((call, shape));
             }
         }

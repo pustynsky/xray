@@ -350,6 +350,221 @@ mod typescript {
             && site["resolution"]["reason"] == "typescript_export_unsupported"), "{output}");
     }
 
+    #[test]
+    fn typescript_symbol_ids_select_module_and_overload_after_reload() {
+        let fixture = Fixture::empty("ts404-symbols-", "ts,tsx");
+        put(&fixture, "a.ts", concat!(
+            "function leafA() {}\n",
+            "export class Target {\n",
+            "  run(x: string): void;\n",
+            "  run(x: number): void;\n",
+            "  run(x: unknown) { leafA(); }\n",
+            "}\n",
+            "export function textCall(t: Target) { t.run('ok'); }\n",
+            "export function numberCall(t: Target) { t.run(1); }\n",
+            "export function unknownCall(t: Target, x: any) { t.run(x); }\n",
+            "export function mixedCall(t: Target, x: any) { t.run('ok'); t.run(x); }\n",
+        ));
+        put(&fixture, "b.ts", concat!(
+            "export class Target { run(x: unknown) {} }\n",
+            "export function otherCall(t: Target) { t.run(1); }\n",
+        ));
+        put(&fixture, "api.d.ts", concat!(
+            "export declare class Api {\n",
+            "  run(x: string): void;\n",
+            "  run(x: number): void;\n",
+            "}\n",
+        ));
+        let definitions = |server: &mut Server| {
+            server.call("xray_definitions", json!({"name": ["run"], "exactNameOnly": true}))
+        };
+        let id_at = |output: &Value, file: &str, line: u64| {
+            let prefix = format!("{line}-");
+            let entry = output["definitions"].as_array().unwrap().iter()
+                .find(|entry| entry["file"].as_str().is_some_and(|path| path.ends_with(file))
+                    && entry["lines"].as_str().is_some_and(|lines| lines.starts_with(&prefix)))
+                .unwrap_or_else(|| panic!("missing {file}:{line}: {output}"));
+            let id = entry["symbolId"].as_str().unwrap_or_else(|| panic!("missing ID: {entry}"));
+            let hash = id.strip_prefix("ts:v1:").unwrap_or_else(|| panic!("{entry}"));
+            assert_eq!(hash.len(), 64, "{entry}");
+            assert!(hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+            id.to_owned()
+        };
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        let initial = definitions(&mut server);
+        let text = id_at(&initial, "a.ts", 3);
+        let number = id_at(&initial, "a.ts", 4);
+        let implementation = id_at(&initial, "a.ts", 5);
+        let other = id_at(&initial, "b.ts", 1);
+        let declared = id_at(&initial, "api.d.ts", 3);
+        assert_eq!([&text, &number, &implementation, &other, &declared].into_iter()
+            .collect::<std::collections::BTreeSet<_>>().len(), 5);
+        let located = server.call("xray_definitions", json!({"file": ["a.ts"], "containsLine": 3}));
+        assert_eq!(located["containingDefinitions"][0]["symbolId"], text, "{located}");
+        let ambiguous = server.call("xray_callers", json!({"method": ["run"], "class": "Target"}));
+        let candidates = ambiguous["rootResolution"]["candidates"].as_array().unwrap();
+        let other_candidate = &candidates.iter().find(|candidate| candidate["file"] == "b.ts")
+            .unwrap_or_else(|| panic!("{ambiguous}"))["symbolId"];
+        assert_eq!(*other_candidate, other);
+
+        let exact = |server: &mut Server, id: &str, direction| {
+            let result = server.call("xray_callers", json!({
+                "targets": [{"symbolId": id}], "direction": direction, "depth": 1, "includeBody": true,
+            }));
+            assert_eq!(result["rootResolution"]["status"], "exact", "{result}");
+            assert_eq!(result["rootResolution"]["symbolId"], id, "{result}");
+            result
+        };
+        let up = exact(&mut server, &text, "up");
+        assert_eq!(up["summary"]["unresolvedCallReasons"]["typescript_unverified_overload"], 2, "{up}");
+        let callers = |output: &Value| {
+            output["callTree"].as_array().unwrap().iter()
+                .map(|node| node["method"].as_str().unwrap().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(callers(&up), ["textCall".to_string(), "mixedCall".to_string()].into(), "{up}");
+        assert_eq!(up["resultStatus"]["status"], "partial", "{up}");
+        assert_edge(&exact(&mut server, &number, "up"), "numberCall", "a.ts");
+        assert_edge(&exact(&mut server, other_candidate.as_str().unwrap(), "up"), "otherCall", "b.ts");
+        let linked = exact(&mut server, &text, "down");
+        assert_edge(&linked, "leafA", "a.ts");
+        assert_eq!(linked["rootMethod"]["line"], 5, "{linked}");
+        assert!(linked["rootMethod"]["body"].as_array().unwrap().iter()
+            .any(|line| line.as_str().is_some_and(|line| line.contains("leafA();"))), "{linked}");
+        let bodyless = exact(&mut server, &declared, "down");
+        assert_eq!(bodyless["callTree"], json!([]), "{bodyless}");
+        assert!(bodyless["rootMethod"]["body"].is_null(), "{bodyless}");
+        for (id, code, extra) in [
+            ("ts:v1:BAD".to_string(), "invalid_symbol_id", json!({})),
+            (format!("ts:v2:{}", "0".repeat(64)), "unsupported_symbol_id_version", json!({})),
+            (format!("ts:v1:{}", "0".repeat(64)), "stale_symbol_id", json!({})),
+            (text.clone(), "symbol_id_out_of_scope", json!({"excludeFile": ["a.ts"]})),
+        ] {
+            let mut args = extra;
+            args["targets"] = json!([{"symbolId": id}]);
+            let result = server.request("tools/call", json!({"name": "xray_callers", "arguments": args}));
+            assert_eq!(result["isError"], true, "{result}");
+            let payload: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["code"], code, "{payload}");
+        }
+        drop(server);
+
+        let mut restarted = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        restarted.wait_ready();
+        let loaded = definitions(&mut restarted);
+        assert_eq!(id_at(&loaded, "a.ts", 3), text);
+        assert_eq!(id_at(&loaded, "a.ts", 4), number);
+        assert_eq!(callers(&exact(&mut restarted, &text, "up")), callers(&up));
+    }
+
+    #[test]
+    fn typescript_symbol_ids_apply_to_imported_function_overloads() {
+        let fixture = Fixture::empty("ts404-imports-", "ts");
+        put(&fixture, "origin.ts", concat!(
+            "export function pick(x: string): void;\n",
+            "export function pick(x: number): void;\n",
+            "export function pick(x: unknown) {}\n",
+        ));
+        put(&fixture, "barrel.ts", "export { pick as routed } from './origin';\n");
+        put(&fixture, "tsconfig.json", r#"{"compilerOptions":{"paths":{"@route":["./barrel"]}}}"#);
+        put(&fixture, "consumer.ts", concat!(
+            "import { routed as alias } from '@route';\n",
+            "import { pick as direct, pick } from './origin';\n",
+            "export function textAlias() { alias('text'); }\n",
+            "export function textDirect() { direct('text'); }\n",
+            "export function numberAlias() { alias(1); }\n",
+            "export function unknownType(x: unknown) { pick(x); }\n",
+        ));
+        let old_cache = bincode::serialize(&(
+            code_xray::clean_path(&fixture.root.to_string_lossy()), 23u32,
+        )).unwrap();
+        fs::write(&fixture.definitions, &old_cache).unwrap();
+
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let definitions = server.call("xray_definitions", json!({"name": ["pick"], "exactNameOnly": true}));
+        let declarations = definitions["definitions"].as_array().unwrap();
+        assert_eq!(declarations.len(), 3, "{definitions}");
+        let id_at = |line: &str| {
+            declarations.iter().find(|entry| entry["lines"] == line)
+                .and_then(|entry| entry["symbolId"].as_str())
+                .unwrap_or_else(|| panic!("missing ID on {line}: {definitions}"))
+        };
+        let text = server.call("xray_callers", json!({"targets": [{"symbolId": id_at("1-1")}], "depth": 1}));
+        let methods = text["callTree"].as_array().unwrap().iter()
+            .map(|entry| entry["method"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(methods, ["textAlias", "textDirect"].into_iter().collect(), "{text}");
+        assert_eq!(text["summary"]["unresolvedCallReasons"]["typescript_unverified_overload"], 1, "{text}");
+        assert_eq!(text["rootResolution"]["file"], "origin.ts", "{text}");
+        let number = server.call("xray_callers", json!({"targets": [{"symbolId": id_at("2-2")}], "depth": 1}));
+        assert_edge(&number, "numberAlias", "consumer.ts");
+        assert_eq!(&fs::read(&fixture.definitions).unwrap()[..4], b"XRYS");
+    }
+
+    #[test]
+    fn typescript_symbol_ids_preserve_overloads_through_interface_dispatch() {
+        let fixture = Fixture::empty("ts404-dispatch-", "ts");
+        put(&fixture, "dispatch.ts", concat!(
+            "interface Port {\n",
+            "  send(value: string): void;\n",
+            "  send(value: number): void;\n",
+            "}\n",
+            "class Service implements Port {\n",
+            "  send(value: string): void;\n",
+            "  send(value: number): void;\n",
+            "  send(value: unknown) {}\n",
+            "}\n",
+            "function portText(p: Port) { p.send('ok'); }\n",
+            "function portNumber(p: Port) { p.send(1); }\n",
+            "function serviceText(s: Service) { s.send('ok'); }\n",
+            "function serviceNumber(s: Service) { s.send(1); }\n",
+            "function entry(p: Port) { portText(p); }\n",
+            "class Base { refresh() {} }\n",
+            "class Derived extends Base { refresh() {} }\n",
+            "function baseCall(b: Base) { b.refresh(); }\n",
+            "function baseEntry(b: Base) { baseCall(b); }\n",
+            "class Widget { constructor() {} }\n",
+            "function createWidget() { return new Widget(); }\n",
+        ));
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let exact = |server: &mut Server, line| {
+            let definition = server.call("xray_definitions", json!({
+                "file": ["dispatch.ts"], "containsLine": line,
+            }));
+            let id = definition["containingDefinitions"].as_array().unwrap().iter()
+                .find_map(|entry| entry["symbolId"].as_str())
+                .unwrap_or_else(|| panic!("{definition}"));
+            let result = server.call("xray_callers", json!({
+                "targets": [{"symbolId": id}], "depth": 2,
+            }));
+            assert_eq!(result["rootResolution"]["symbolId"], id, "{result}");
+            result
+        };
+        let port = exact(&mut server, 2);
+        let service = exact(&mut server, 6);
+        for result in [&port, &service] {
+            let roots = result["callTree"].as_array().unwrap();
+            assert!(!roots.iter().any(|root| root["nodeKind"] == "caller"
+                && (root["method"] == "portNumber" || root["method"] == "serviceNumber")),
+                "sibling overload was reported as a confirmed caller: {result}");
+        }
+        assert_edge(&service, "serviceText", "dispatch.ts");
+        let direct = port["callTree"].as_array().unwrap().iter()
+            .find(|root| root["method"] == "portText").unwrap_or_else(|| panic!("{port}"));
+        assert_eq!(direct["nodeKind"], "caller", "{port}");
+        assert!(direct["callers"].as_array().is_some_and(|nodes| nodes.iter()
+            .any(|node| node["method"] == "entry")), "{port}");
+        assert_eq!(port["summary"]["unresolvedCallReasons"]["typescript_unverified_dispatch"], 1, "{port}");
+        let base = exact(&mut server, 15);
+        assert_edge(&base, "baseCall", "dispatch.ts");
+        assert!(base["callTree"][0]["callers"].as_array().is_some_and(|nodes| nodes.iter()
+            .any(|node| node["method"] == "baseEntry")), "{base}");
+        assert_edge(&exact(&mut server, 19), "createWidget", "dispatch.ts");
+    }
+
     #[cfg(feature = "lang-csharp")]
     #[test]
     fn typescript_modules_do_not_downgrade_unrelated_upward_queries() {

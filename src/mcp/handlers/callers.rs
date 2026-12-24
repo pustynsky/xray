@@ -820,6 +820,17 @@ fn inject_exact_root_resolution(
     let Some(definition) = index.definitions.get(definition_index as usize) else {
         return;
     };
+    if let Some(symbol_id) = index.ts_symbol_id(definition_index) {
+        output["query"]["targets"] = json!([{ "symbolId": symbol_id }]);
+        output["rootResolution"] = json!({
+            "status": "exact",
+            "symbolId": symbol_id,
+            "signature": definition.signature,
+            "file": index.ts_symbol_module(definition.file_id),
+            "line": definition.line_start,
+        });
+        return;
+    }
     let Some(callable) = index.csharp_semantics.callable_for_definition(definition_index) else {
         return;
     };
@@ -874,6 +885,37 @@ fn read_symbol_target(args: &Value) -> Result<Option<String>, String> {
     let symbol_id = target["symbolId"].as_str()
         .ok_or_else(|| "targets[0].symbolId must be a string".to_string())?;
     Ok(Some(symbol_id.to_string()))
+}
+
+fn symbol_target_error(code: &str, message: &str) -> ToolCallResult {
+    ToolCallResult::error(json!({"error": message, "code": code}).to_string())
+}
+
+fn resolve_typescript_symbol(index: &DefinitionIndex, value: &str) -> Result<Option<u32>, ToolCallResult> {
+    if value.starts_with("cs:v1:") { return Ok(None); }
+    let parts = value.split_once(':').and_then(|(lang, rest)| {
+        let (version, digest) = rest.split_once(':')?;
+        Some((lang, version, digest))
+    });
+    let Some((_, version, _)) = parts.filter(|(language, version, digest)| {
+        matches!(*language, "ts" | "cs")
+            && version.strip_prefix('v').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            && digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }) else {
+        return Err(symbol_target_error("invalid_symbol_id",
+            "Use a cs:v1 or ts:v1 symbolId with 64 lowercase hexadecimal digits from xray_definitions."));
+    };
+    if version != "v1" {
+        return Err(symbol_target_error("unsupported_symbol_id_version",
+            "This server supports cs:v1 and ts:v1. Run xray_definitions to obtain a supported symbolId."));
+    }
+    index.ts_definition_for_symbol(value).map(Some).ok_or_else(|| {
+        symbol_target_error("stale_symbol_id",
+            "TypeScript symbolId is not in the active index. Refresh the definition index if needed, then run xray_definitions to obtain a current symbolId.")
+    })
 }
 
 fn resolve_symbol_root(
@@ -1284,14 +1326,22 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         Err(e) => return ToolCallResult::error(format!("Failed to acquire definition index lock: {}", e)),
     };
 
-    let exact_root_definition = if let Some(ref symbol_id) = target_symbol_id {
-        let definition_index = match resolve_symbol_root(
-            &def_idx,
-            symbol_id,
-            production_only,
-        ) {
+    let exact_ts_definition = if let Some(ref symbol_id) = target_symbol_id {
+        match resolve_typescript_symbol(&def_idx, symbol_id) {
             Ok(value) => value,
-            Err(error) => return ToolCallResult::error(error),
+            Err(result) => return result,
+        }
+    } else {
+        None
+    };
+    let exact_root_definition = if let Some(ref symbol_id) = target_symbol_id {
+        let definition_index = if let Some(definition) = exact_ts_definition {
+            definition
+        } else {
+            match resolve_symbol_root(&def_idx, symbol_id, production_only) {
+                Ok(value) => value,
+                Err(error) => return ToolCallResult::error(error),
+            }
         };
         let Some(definition) = def_idx.definitions.get(definition_index as usize) else {
             return ToolCallResult::error(format!("symbolId points outside definition index: {symbol_id}"));
@@ -1351,6 +1401,17 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         .map(|s| utils::normalize_path_sep(s).to_lowercase())
         .collect();
     let ext_filter_list = super::utils::prepare_ext_filter(&ext_filter);
+    if let Some(exact) = exact_ts_definition {
+        let definition = &def_idx.definitions[exact as usize];
+        let file = &def_idx.files[definition.file_id as usize];
+        if !passes_caller_file_filters(file, production_only, &exclude_patterns,
+            &exclude_file_lower, &ext_filter_list)
+            || (production_only && excluded_from_production(definition, file))
+        {
+            return symbol_target_error("symbol_id_out_of_scope",
+                "The selected TypeScript callable is excluded by the query filters. Adjust the filters or select another symbolId.");
+        }
+    }
     let template_traversal = TemplateTraversalContext {
         def_idx: &def_idx,
         scope: TemplateTraversalScope {
@@ -1363,15 +1424,16 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
 
     // ─── Angular template tree (check before standard call tree) ─────
     let is_down = direction == "down";
-    let angular_class_query = is_known_angular_component(&method_name, &def_idx);
+    let angular_class_query = exact_ts_definition.is_none() && is_known_angular_component(&method_name, &def_idx);
     let class_template_roots = if angular_class_query {
         angular_template_roots(&method_name, &template_traversal)
     } else {
         Vec::new()
     };
     let class_root_in_scope = !class_template_roots.is_empty();
-    let known_selector_query = is_known_angular_selector(&method_name, &def_idx);
-    let selector_query = known_selector_query || (!is_down && method_name.contains('-'));
+    let known_selector_query = exact_ts_definition.is_none() && is_known_angular_selector(&method_name, &def_idx);
+    let selector_query = exact_ts_definition.is_none()
+        && (known_selector_query || (!is_down && method_name.contains('-')));
     let template_roots = if class_root_in_scope {
         class_template_roots
     } else if is_down && known_selector_query {
@@ -1647,23 +1709,32 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
             production_only,
         );
     }
+    let exact_graph_root = exact_ts_definition.map(|declaration| def_idx.ts_symbol_graph_root(declaration))
+        .or(exact_root_definition);
     let traversal_root_definition = if legacy_typescript_ambiguous_root {
         None
     } else {
-        exact_root_definition.or_else(|| selected_typescript_roots.first().copied())
+        exact_graph_root.or_else(|| selected_typescript_roots.first().copied())
     };
     let root_body_definition = if legacy_typescript_ambiguous_root {
         None
     } else {
-        exact_root_definition.or_else(|| {
+        exact_graph_root.or_else(|| {
             typescript_roots.root_body_definition(selected_typescript_roots)
         })
     };
     let legacy_ambiguous_root =
         legacy_csharp_ambiguous_root || legacy_typescript_ambiguous_root;
-    let suppress_root_body = exact_root_definition.is_none()
-        && root_body_definition.is_none()
-        && typescript_roots.has_typescript();
+    let suppress_root_body = if exact_ts_definition.is_some() {
+        root_body_definition.is_some_and(|root| {
+            let file = def_idx.definitions[root as usize].file_id;
+            def_idx.ts_method_declaration(file, root).is_some()
+        })
+    } else {
+        exact_root_definition.is_none()
+            && root_body_definition.is_none()
+            && typescript_roots.has_typescript()
+    };
     let root_method = if include_body && !suppress_root_body {
         build_root_method_info(
             &method_lower,
@@ -1688,7 +1759,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         let mut builder = CallerTreeBuilder {
             ctx: &caller_ctx,
             max_depth,
-            visited: VisitedMethods::default(),
+            visited: VisitedMethods { exact_ts_definition, ..VisitedMethods::default() },
             file_cache,
             total_body_lines_emitted,
             root_accounted_callers: HashSet::new(),
@@ -2905,6 +2976,7 @@ struct VisitedMethods {
     methods: HashMap<String, Option<HashSet<u32>>>,
     /// C# method the whole `up` query starts from, when it is one exact definition.
     exact_csharp_root: Option<u32>,
+    exact_ts_definition: Option<u32>,
 }
 
 impl VisitedMethods {
@@ -3302,6 +3374,9 @@ struct InterfaceWalk {
     overload: Option<CSharpNamesake>,
     excluded_calls: HashMap<(u32, usize), bool>,
     containing_methods: HashMap<(u32, u32), Option<u32>>,
+    exact_ts_graph_root: Option<u32>,
+    unverified_ts_overloads: HashSet<(u32, usize)>,
+    unverified_ts_dispatch: HashSet<(u32, usize)>,
 }
 
 impl InterfaceWalk {
@@ -3443,6 +3518,7 @@ fn collect_substring_file_ids(
 enum ExactTargetReferenceResolution {
     Exact,
     Ambiguous(Vec<u32>),
+    TypeScript { confirmed: bool, overloads: Vec<usize>, dispatch: Vec<usize> },
     NotFound,
 }
 
@@ -3490,10 +3566,11 @@ fn resolve_exact_target_reference(
     caller_di: u32,
     call_line: u32,
     method_name: &str,
-    target_definition: u32,
+    target: (u32, Option<u32>),
     policy: ResolutionPolicy,
     production_only: bool,
 ) -> ExactTargetReferenceResolution {
+    let (target_definition, selected_ts) = target;
     let Some(call_sites) = def_idx.method_calls.get(&caller_di) else {
         return ExactTargetReferenceResolution::NotFound;
     };
@@ -3501,9 +3578,31 @@ fn resolve_exact_target_reference(
         .and_then(|definition| definition.parent.as_deref());
     let method_name_lower = method_name.to_lowercase();
     let mut ambiguous = Vec::new();
+    let mut confirmed_ts = false;
+    let mut unverified_overloads = Vec::new();
+    let mut unverified_dispatch = Vec::new();
     for (ordinal, call) in call_sites.iter().enumerate().filter(|(_, call)| {
         call.line == call_line && call.method_name.to_lowercase() == method_name_lower
     }) {
+        if selected_ts.is_some() {
+            let target = &def_idx.definitions[target_definition as usize];
+            if target.kind == DefinitionKind::Constructor && def_idx.ts_overload_group(target_definition).is_none() {
+                if let Some(owner_line) = def_idx.ts_invocation_shape(caller_di, ordinal)
+                    .and_then(|shape| shape.constructor_owner_line)
+                    && def_idx.definitions[caller_di as usize].file_id == target.file_id
+                    && target.parent.as_deref() == Some(call.method_name.as_str())
+                    && def_idx.file_index.get(&target.file_id).into_iter().flatten().any(|&id| {
+                        let owner = &def_idx.definitions[id as usize];
+                        owner.kind == DefinitionKind::Class && owner.name == call.method_name
+                            && owner.line_start == owner_line && owner.line_start <= target.line_start
+                            && owner.line_end >= target.line_end
+                    })
+                {
+                    confirmed_ts = true;
+                }
+                continue;
+            }
+        }
         match resolve_call_site_for_graph(
             call,
             def_idx,
@@ -3514,15 +3613,53 @@ fn resolve_exact_target_reference(
             production_only,
         ) {
             CSharpCallResolution::Resolved(candidates) if candidates.contains(&target_definition) => {
-                return ExactTargetReferenceResolution::Exact;
+                if let Some(selected) = selected_ts {
+                    match def_idx.ts_symbol_overload_matches(selected, target_definition, caller_di, ordinal) {
+                        Some(true) => {}
+                        Some(false) => continue,
+                        None => {
+                            unverified_overloads.push(ordinal);
+                            continue;
+                        }
+                    }
+                    let direct = |id: u32| {
+                        let definition = &def_idx.definitions[id as usize];
+                        is_typescript_definition(def_idx, id) && call.receiver_type.as_deref()
+                            .and_then(|receiver| receiver.split('<').next()) == definition.parent.as_deref()
+                            && definition.parent.is_some()
+                    };
+                    let unique = candidates.len() == 1
+                        && (call.call_kind != CallSiteKind::TypeScriptMember || call.receiver_type.is_none());
+                    let declared = direct(target_definition)
+                        && candidates.iter().copied().filter(|&id| direct(id)).count() == 1;
+                    if !unique && !declared {
+                        unverified_dispatch.push(ordinal);
+                        continue;
+                    }
+                    confirmed_ts = true;
+                } else {
+                    return ExactTargetReferenceResolution::Exact;
+                }
             }
             CSharpCallResolution::Ambiguous(candidates) if candidates.contains(&target_definition) => {
-                ambiguous.extend(candidates);
+                if let Some(selected) = selected_ts {
+                    match def_idx.ts_symbol_overload_matches(selected, target_definition, caller_di, ordinal) {
+                        Some(true) => unverified_dispatch.push(ordinal),
+                        Some(false) => {}
+                        None => unverified_overloads.push(ordinal),
+                    }
+                } else {
+                    ambiguous.extend(candidates);
+                }
             }
             _ => {}
         }
     }
-    if ambiguous.is_empty() {
+    if selected_ts.is_some() {
+        ExactTargetReferenceResolution::TypeScript {
+            confirmed: confirmed_ts, overloads: unverified_overloads, dispatch: unverified_dispatch,
+        }
+    } else if ambiguous.is_empty() {
         ExactTargetReferenceResolution::NotFound
     } else {
         ambiguous.sort_unstable();
@@ -4430,7 +4567,7 @@ impl CallerTreeBuilder<'_> {
                     caller_di,
                     call_line,
                     method_lower,
-                    namesake.definition,
+                    (namesake.definition, None),
                     self.ctx.resolution_policy,
                     self.ctx.production_only,
                 ),
@@ -4597,7 +4734,10 @@ impl CallerTreeBuilder<'_> {
             self.record_rust_analysis_gaps();
         }
 
-        let mut walk = InterfaceWalk::default();
+        let mut walk = InterfaceWalk {
+            exact_ts_graph_root: root_definition.filter(|_| current_depth == 0 && self.visited.exact_ts_definition.is_some()),
+            ..InterfaceWalk::default()
+        };
         let mut callers = self.build_for_target(
             &method_lower, parent_class, current_depth, call_chain, root_definition, &mut walk,
         );
@@ -4608,7 +4748,13 @@ impl CallerTreeBuilder<'_> {
         }
         while let Some(di) = walk.pending.pop() {
             if self.total_limit_hit { break; }
-            let class = &self.ctx.def_idx.definitions[di as usize].name;
+            let definition = &self.ctx.def_idx.definitions[di as usize];
+            if walk.exact_ts_graph_root.is_some() && (!is_typescript_definition(self.ctx.def_idx, di)
+                || parent_class.is_some_and(|class| class == definition.name))
+            {
+                continue;
+            }
+            let class = &definition.name;
             callers.extend(self.build_for_target(
                 &method_lower, Some(class), current_depth, call_chain, None, &mut walk,
             ));
@@ -4659,7 +4805,8 @@ impl CallerTreeBuilder<'_> {
             return Vec::new();
         }
 
-        let constructor_name = root_definition.filter(|&id| self.ctx.def_idx.ts_overload_group(id).is_some())
+        let selected_ts = (current_depth == 0).then_some(self.visited.exact_ts_definition).flatten();
+        let constructor_name = root_definition.filter(|&id| selected_ts.is_some() || self.ctx.def_idx.ts_overload_group(id).is_some())
             .and_then(|id| self.ctx.def_idx.definitions.get(id as usize))
             .filter(|def| def.kind == DefinitionKind::Constructor)
             .and_then(|def| def.parent.as_ref()).map(|owner| owner.to_lowercase());
@@ -4726,7 +4873,7 @@ impl CallerTreeBuilder<'_> {
             collect_definition_locations(self.ctx.def_idx, method_lower)
         });
         let mut collection_capped = false;
-        if !self.ctx.def_idx.typescript_inputs.is_empty() {
+        if !self.ctx.def_idx.typescript_inputs.is_empty() && (selected_ts.is_none() || root_definition.is_some()) {
             let index = self.ctx.def_idx;
             let imports = index.typescript_import_graph();
             let eligible_file = |caller: u32| -> Option<&String> {
@@ -4843,6 +4990,19 @@ impl CallerTreeBuilder<'_> {
                 let Some(sites) = imports.by_target.get(target) else { continue };
                 for &(caller, ordinal) in sites {
                     let Some(file) = eligible_file(caller) else { continue };
+                    if let Some(selected) = selected_ts {
+                        match index.ts_symbol_overload_matches(selected, *target, caller, ordinal) {
+                            Some(true) => {}
+                            Some(false) => continue,
+                            None => {
+                                if walk.unverified_ts_overloads.insert((caller, ordinal)) {
+                                    *self.unresolved_call_reasons.entry("typescript_unverified_overload".into())
+                                        .or_default() += 1;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let line = index.method_calls[&caller][ordinal].line;
                     if let Some(existing) = caller_map.get_mut(&caller) {
                         if !existing.call_sites.contains(&line) {
@@ -4956,6 +5116,30 @@ impl CallerTreeBuilder<'_> {
                 if is_typescript {
                     self.record_unresolved_call_reasons(caller_di, line, method_lower);
                 }
+                if root_definition.is_none() && let (Some(selected), Some(graph_root)) = (selected_ts, walk.exact_ts_graph_root) {
+                    // The legacy name walk suggests dispatch but cannot prove that it reaches this declaration.
+                    let index = self.ctx.def_idx;
+                    if is_typescript && let Some(calls) = index.method_calls.get(&caller_di) {
+                        for (ordinal, call) in calls.iter().enumerate().filter(|(_, call)| {
+                            call.line == line && call.method_name.eq_ignore_ascii_case(method_lower)
+                                && call.call_kind == CallSiteKind::TypeScriptMember
+                                && call.receiver_type.as_deref().and_then(|receiver| receiver.split('<').next()) == parent_class
+                        }) {
+                            if index.ts_symbol_overload_matches(selected, graph_root, caller_di, ordinal) == Some(false) {
+                                continue;
+                            }
+                            if matches!(resolve_call_site_for_graph(call, index, caller_di, ordinal,
+                                caller.parent.as_deref(), self.ctx.resolution_policy, self.ctx.production_only),
+                                CSharpCallResolution::Resolved(targets) | CSharpCallResolution::Ambiguous(targets)
+                                    if targets.iter().any(|&id| index.definitions[id as usize].parent.as_deref() == parent_class))
+                                && walk.unverified_ts_dispatch.insert((caller_di, ordinal))
+                            {
+                                *self.unresolved_call_reasons.entry("typescript_unverified_dispatch".into()).or_default() += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let mut ambiguous_candidates = Vec::new();
                 if requires_call_site_validation {
                     let mut matches_by_name = || verify_call_site_target_with_policy(
@@ -5005,13 +5189,26 @@ impl CallerTreeBuilder<'_> {
                             caller_di,
                             line,
                             call_name,
-                            target_definition,
+                            (target_definition, selected_ts),
                             self.ctx.resolution_policy,
                             self.ctx.production_only,
                         ) {
                             ExactTargetReferenceResolution::Exact => {}
                             ExactTargetReferenceResolution::Ambiguous(candidates) => {
                                 ambiguous_candidates = candidates;
+                            }
+                            ExactTargetReferenceResolution::TypeScript { confirmed, overloads, dispatch } => {
+                                for (ordinals, seen, reason) in [
+                                    (overloads, &mut walk.unverified_ts_overloads, "typescript_unverified_overload"),
+                                    (dispatch, &mut walk.unverified_ts_dispatch, "typescript_unverified_dispatch"),
+                                ] {
+                                    for ordinal in ordinals {
+                                        if seen.insert((caller_di, ordinal)) {
+                                            *self.unresolved_call_reasons.entry(reason.into()).or_default() += 1;
+                                        }
+                                    }
+                                }
+                                if !confirmed { continue; }
                             }
                             ExactTargetReferenceResolution::NotFound => continue,
                         }
@@ -7669,14 +7866,19 @@ fn root_resolution_candidate(def_idx: &DefinitionIndex, candidate: u32) -> Optio
         .get(definition.file_id as usize)
         .and_then(|path| Path::new(path).file_name())
         .and_then(|name| name.to_str());
-    Some(json!({
+    let mut result = json!({
         "name": definition.name,
         "parent": definition.parent,
         "kind": definition.kind,
         "signature": definition.signature,
         "file": file,
         "line": definition.line_start,
-    }))
+    });
+    if let Some(symbol_id) = def_idx.ts_symbol_id(candidate) {
+        result["symbolId"] = json!(symbol_id);
+        result["file"] = json!(def_idx.ts_symbol_module(definition.file_id));
+    }
+    Some(result)
 }
 
 

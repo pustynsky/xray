@@ -185,6 +185,11 @@
   `direction=up` in C# are still searched by class name, so they appear under only
   one of these methods, unless they share their name with a requested `symbolId`.
 
+- **Exact TypeScript callable targets.** Copy a `ts:v1` ID from
+  `xray_definitions` or an ambiguity candidate into `xray_callers.targets`.
+  IDs distinguish the declaring module, callable owner and signature without
+  depending on line numbers or whitespace. Definition caches rebuild to v24;
+  existing C# IDs are unchanged (#404).
 - **Stable candidates for ambiguous C# calls.** `xray_callers` shows at most 10
   candidates of an ambiguous call, but did not say when it left some out, and
   `direction=down` could show a different set after the index was rebuilt
