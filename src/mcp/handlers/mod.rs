@@ -10,6 +10,7 @@ mod file_scope;
 mod fast;
 mod git;
 mod grep;
+mod info_coverage;
 pub(crate) mod token_regex;
 pub(crate) use grep::{schedule_watcher_trigram, start_warm_trigram_index, warm_trigram_index};
 pub(crate) mod utils;
@@ -36,6 +37,7 @@ use crate::{
 };
 use crate::definitions::DefinitionIndex;
 use crate::git::cache::GitHistoryCache;
+use self::info_coverage::ReadStatus;
 
 // Re-export for use by tests (crate-internal only)
 #[cfg(test)]
@@ -196,7 +198,7 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
         },
         ToolDefinition {
             name: "xray_info".to_string(),
-            description: "Show index status, sizes, and age. With `file=[\"path\",...]`: returns metadata without file content. `indexed`/`indexedByContent` report content-index reachability; `indexedByDefinitions` reports bulk definition reachability; `symbolReadableViaDefinitions` also includes XML on-demand reads; `excludedReason` explains content exclusion. Use lineCount to compose `xray_edit` ranges, including append-EOF (`startLine: lineCount+1, endLine: lineCount`). Its semantics match `xray_edit`: a trailing newline terminates the last line rather than adding one.".to_string(),
+            description: "Show index status, sizes, and age. With `file=[\"path\",...]`: returns metadata without file content. `coverage.content`, `.definitions`, and `.fileList` report published membership and readiness independently; `indexedByFileList` confirms ready file-list membership without building the index. Legacy `indexed`/`indexedByContent`, `indexedByDefinitions`, and `excludedReason` describe eligibility, not snapshot membership. `symbolReadableViaDefinitions` includes XML on-demand capability. Use lineCount to compose `xray_edit` ranges, including append-EOF (`startLine: lineCount+1, endLine: lineCount`). A trailing newline terminates the last line rather than adding one.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1743,8 +1745,10 @@ fn handle_xray_info(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
 // paths return a per-file error instead of metadata. Oversized files
 // (>MAX_INDEX_FILE_BYTES) also return an error, mirroring `read_file_lossy`.
 fn handle_xray_info_files(ctx: &HandlerContext, files: &[String]) -> ToolCallResult {
-    let server_dir = ctx.server_dir();
-    let canonical_server_dir = ctx.canonical_server_dir();
+    let (server_dir, canonical_server_dir, generation) = {
+        let ws = ctx.workspace.read().unwrap_or_else(|e| e.into_inner());
+        (ws.dir.clone(), ws.canonical_dir.clone(), ws.generation)
+    };
     let server_exts: Vec<String> = ctx
         .server_ext
         .split(',')
@@ -1774,9 +1778,9 @@ fn handle_xray_info_files(ctx: &HandlerContext, files: &[String]) -> ToolCallRes
         true,
     );
 
-    let mut entries: Vec<Value> = Vec::with_capacity(files.len());
-    for (raw_path, (resolved, index_rules_path)) in files.iter().zip(paths) {
-        let path_key = crate::path_identity_key(&index_rules_path);
+    let mut entries = Vec::with_capacity(files.len());
+    for (raw_path, (resolved, index_rules_path)) in files.iter().zip(&paths) {
+        let path_key = crate::path_identity_key(index_rules_path);
         let reachability = InfoFileReachability {
             resolved,
             index_rules_path,
@@ -1794,6 +1798,8 @@ fn handle_xray_info_files(ctx: &HandlerContext, files: &[String]) -> ToolCallRes
         ));
     }
 
+    info_coverage::attach_coverage(ctx, &canonical_server_dir, generation, &paths, &mut entries);
+    let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
     let summary = json!({
         "requested": files.len(),
         "returned": entries.len(),
@@ -1828,9 +1834,9 @@ fn resolve_info_paths(
     (resolved, index_rules_path)
 }
 
-struct InfoFileReachability {
-    resolved: PathBuf,
-    index_rules_path: PathBuf,
+struct InfoFileReachability<'a> {
+    resolved: &'a Path,
+    index_rules_path: &'a Path,
     included_by_content_rules: bool,
     included_by_definition_rules: bool,
 }
@@ -1843,8 +1849,8 @@ fn file_metadata_entry(
     server_exts: &[String],
     def_exts: &[String],
     xml_on_demand_available: bool,
-    reachability: InfoFileReachability,
-) -> Value {
+    reachability: InfoFileReachability<'_>,
+) -> (Value, ReadStatus) {
     let InfoFileReachability {
         resolved,
         index_rules_path,
@@ -1859,34 +1865,39 @@ fn file_metadata_entry(
     if !crate::is_path_within(&resolved_str, server_dir)
         && !crate::is_path_within(&resolved_str, canonical_server_dir)
     {
-        return json!({
+        return (json!({
             "path": raw_path,
             "resolvedPath": resolved_str,
             "error": "path is outside the workspace root; pass an absolute path inside the workspace or a workspace-relative path",
-        });
+        }), ReadStatus::OutsideWorkspace);
     }
 
     // Stat first to surface size / not-found errors before reading bytes.
-    let meta = match std::fs::metadata(&resolved) {
+    let meta = match std::fs::metadata(resolved) {
         Ok(m) => m,
         Err(e) => {
-            return json!({
+            let status = if e.kind() == std::io::ErrorKind::NotFound {
+                ReadStatus::NotFound
+            } else {
+                ReadStatus::Failed
+            };
+            return (json!({
                 "path": raw_path,
                 "resolvedPath": resolved_str,
                 "error": format!("cannot stat file: {}", e),
-            });
+            }), status);
         }
     };
     if !meta.is_file() {
-        return json!({
+        return (json!({
             "path": raw_path,
             "resolvedPath": resolved_str,
             "error": "path is not a regular file (use xray_fast dir=<path> for directory listings)",
-        });
+        }), ReadStatus::NotRegularFile);
     }
     let byte_size = meta.len();
     if byte_size > crate::MAX_INDEX_FILE_BYTES {
-        return json!({
+        return (json!({
             "path": raw_path,
             "resolvedPath": resolved_str,
             "byteSize": byte_size,
@@ -1895,7 +1906,7 @@ fn file_metadata_entry(
                 byte_size,
                 crate::MAX_INDEX_FILE_BYTES,
             ),
-        });
+        }), ReadStatus::TooLarge);
     }
 
     // Reachability is derived from the resolved path using the same extension,
@@ -1909,7 +1920,7 @@ fn file_metadata_entry(
         && server_exts.iter().any(|e| e == &extension);
     let definition_parser_active = !extension.is_empty()
         && def_exts.iter().any(|e| e.eq_ignore_ascii_case(&extension));
-    let inside_git_dir = crate::is_inside_git_dir(&index_rules_path);
+    let inside_git_dir = crate::is_inside_git_dir(index_rules_path);
     let indexed_by_content = content_extension_enabled
         && !inside_git_dir
         && included_by_content_rules;
@@ -1940,7 +1951,7 @@ fn file_metadata_entry(
     // matches what `xray_grep`/`xray_edit` see. lineEnding detection runs on
     // the raw bytes (before BOM stripping) so CRLF status reflects the file
     // on disk, not the decoded representation.
-    let raw = match std::fs::read(&resolved) {
+    let raw = match std::fs::read(resolved) {
         Ok(b) => b,
         Err(e) => {
             let mut entry = json!({
@@ -1955,12 +1966,12 @@ fn file_metadata_entry(
                 "error": format!("cannot read file: {}", e),
             });
             apply_index_metadata(&mut entry);
-            return entry;
+            return (entry, ReadStatus::Failed);
         }
     };
     let line_ending = detect_line_ending(&raw);
 
-    let (content, was_lossy) = match crate::read_file_lossy(&resolved) {
+    let (content, was_lossy) = match crate::read_file_lossy(resolved) {
         Ok(pair) => pair,
         Err(e) => {
             let mut entry = json!({
@@ -1976,7 +1987,7 @@ fn file_metadata_entry(
                 "error": format!("cannot decode file: {}", e),
             });
             apply_index_metadata(&mut entry);
-            return entry;
+            return (entry, ReadStatus::Failed);
         }
     };
     let line_count = count_lines_for_info(&content);
@@ -2007,7 +2018,7 @@ fn file_metadata_entry(
             raw_path, raw_path
         ));
     }
-    entry
+    (entry, ReadStatus::Readable)
 }
 
 fn xml_on_demand_active_for_extension(extension: &str) -> bool {

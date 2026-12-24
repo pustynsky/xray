@@ -332,6 +332,10 @@
   attempt per 30 seconds. Wide searches can still rebuild on demand, and
   checkpoints stay dirty until publication.
 
+- **Report per-file coverage for all three indexes (#409).** `xray_info` now
+  distinguishes published content, definition, and file-list membership from
+  readiness, exclusion rules, and current read errors. Existing fields and
+  hidden-file policy are unchanged, and the request does not build indexes.
 
 ## 0.10.1 (2026-11-07)
 

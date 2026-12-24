@@ -1649,12 +1649,33 @@ Linux/macOS receive a release-page link and continue building from source.
 
 | Field | Description |
 |-------|-------------|
-| `indexed` / `indexedByContent` | `true` only when the file is reachable through the content index after extension, `.git`, hidden, ignore, and configured git-exclude rules |
-| `indexedByDefinitions` | `true` only when an active bulk definition parser and definition walker can index the file |
-| `excludedReason` | Content exclusion reason: `insideGitDir`, `extensionNotIndexed`, or `ignoredByIndexRules`, in that precedence; omitted when content-indexed |
+| `indexed` / `indexedByContent` | Legacy content eligibility after extension, `.git`, hidden, ignore, and configured git-exclude rules |
+| `indexedByDefinitions` | Legacy bulk definition eligibility based on the configured parser and definition walker |
+| `indexedByFileList` | `true` when the ready, in-memory file list contains the path; for cold or stale snapshots, see `coverage.fileList` |
+| `excludedReason` | Legacy content exclusion reason: `insideGitDir`, `extensionNotIndexed`, or `ignoredByIndexRules`, in that precedence; omitted when content-eligible |
 | `definitionParserActive` | Whether a bulk definition parser supports the extension; capability alone does not imply reachability |
-| `xmlOnDemandActive` | Whether direct XML on-demand parsing is available, independent of bulk indexing |
-| `symbolReadableViaDefinitions` | `true` when bulk definition indexing or XML on-demand parsing can read symbols from the file |
+| `xmlOnDemandActive` | Legacy XML on-demand capability hint, independent of bulk indexing; the lookup still requires a ready definition index and a readable, parseable file |
+| `symbolReadableViaDefinitions` | Legacy hint: bulk definition eligibility or XML on-demand capability, not proof of successful parsing or symbol extraction |
+| `coverage.content` / `.definitions` / `.fileList` | Actual membership and readiness in each published in-memory snapshot; no inclusion inferred from an extension |
+| `coverage.readStatus` | Result of the separate current-file check: `readable`, `notFound`, `notRegularFile`, `tooLarge`, `failed`, or `outsideWorkspace` |
+
+Each coverage tier has `indexed` (`true` for a member, `false` for a known
+non-member, or `null` without a usable snapshot) and `status` (`ready`, `stale`,
+`notReady`, `disabled`, or `failed`). A successfully processed definition input
+with no symbols is still a member. The file list has no extension filter.
+`xray_info` does not build or reload an index; `xray_fast` can build the file
+list when needed. A stale snapshot can still report its members. Even `ready`
+describes the published snapshot, not a guarantee that it reflects every
+filesystem change. For example, a member can now be missing or unreadable.
+
+When available, `reason` describes a boundary (`outsideWorkspace`,
+`insideGitDir`), index availability (`indexNotReady`, `indexDisabled`,
+`indexUnavailable`), or the applicable reason for a miss: `extensionNotIndexed`,
+`hiddenByIndexRules`, `ignoredByIndexRules`, `notFound`, `readFailure`,
+`fileTooLarge`, `notRegularFile`, or `notInIndex`. Current read failures do not
+erase published membership or imply that file names cannot be listed.
+`notInIndex` means there is no more specific evidence, for example after a
+historical read error that was not recorded for that path.
 
 ### Response
 

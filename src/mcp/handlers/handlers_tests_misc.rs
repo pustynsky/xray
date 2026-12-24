@@ -1108,6 +1108,106 @@ fn make_info_ctx_with_defs(dir: &std::path::Path, server_ext: &str, def_exts: &[
     }
 }
 
+fn info_coverage_files(ctx: &HandlerContext, paths: &[&str]) -> Vec<Value> {
+    let reply = dispatch_tool(ctx, "xray_info", &json!({"file": paths}));
+    assert!(!reply.is_error, "{}", reply.content[0].text);
+    serde_json::from_str::<Value>(&reply.content[0].text).unwrap()["files"]
+        .as_array().unwrap().clone()
+}
+
+#[test]
+fn test_xray_info_coverage_does_not_build_or_use_an_unpublished_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("visible.rs"), b"fn visible() {}\n").unwrap();
+    let mut ctx = make_info_ctx_with_defs(tmp.path(), "rs", &["rs"]);
+    ctx.index_base = tmp.path().join("cache");
+    ctx.def_index = Some(Arc::new(RwLock::new(DefinitionIndex::default())));
+    ctx.content_ready.store(false, Ordering::Release);
+    ctx.def_ready.store(false, Ordering::Release);
+    for _ in 0..2 {
+        let files = info_coverage_files(&ctx, &["visible.rs"]);
+        let row = &files[0];
+        assert_eq!(row["indexedByContent"], true, "{row}");
+        assert_eq!(row["indexedByDefinitions"], true, "{row}");
+        assert_eq!(row["indexedByFileList"], false, "{row}");
+        for tier in ["content", "definitions", "fileList"] {
+            assert_eq!(row["coverage"][tier],
+                json!({"indexed": null, "status": "notReady", "reason": "indexNotReady"}), "{row}");
+        }
+    }
+    assert!(ctx.file_index.read().unwrap().is_none());
+    assert!(!ctx.index_base.exists());
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn test_xray_info_coverage_distinguishes_published_members_from_disk_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("empty.rs"), b"").unwrap();
+    let mut ctx = make_info_ctx_with_defs(&root, "rs", &["rs"]);
+    ctx.index_base = tmp.path().join("cache");
+    let dir = ctx.canonical_server_dir();
+    *ctx.index.write().unwrap() = crate::build_content_index(&crate::ContentIndexArgs {
+        dir: dir.clone(), ext: "rs".into(), threads: 1, ..Default::default()
+    }).unwrap();
+    ctx.def_index = Some(Arc::new(RwLock::new(crate::definitions::build_definition_index(
+        &crate::definitions::DefIndexArgs {
+            dir: dir.clone(), ext: "rs".into(), threads: 1, respect_git_exclude: false,
+        },
+    ))));
+    *ctx.file_index.write().unwrap() = Some(crate::build_index(&crate::IndexArgs {
+        dir, threads: 1, ..Default::default()
+    }).unwrap());
+    ctx.file_index_dirty.store(true, Ordering::Relaxed);
+
+    std::fs::remove_file(root.join("empty.rs")).unwrap();
+    std::fs::write(root.join("new.rs"), b"fn added() {}\n").unwrap();
+    let rows = info_coverage_files(&ctx, &["empty.rs", "new.rs", "src/../empty.rs", "src/../../outside.rs"]);
+    let (gone, new) = (&rows[0], &rows[1]);
+    assert!(gone["error"].as_str().unwrap().starts_with("cannot stat file:"));
+    assert_eq!(gone["coverage"]["readStatus"], "notFound");
+    assert_eq!(new["indexed"], true);
+    for tier in ["content", "definitions", "fileList"] {
+        assert_eq!(gone["coverage"][tier]["indexed"], true, "{gone}");
+        assert_eq!(new["coverage"][tier]["indexed"], false, "{new}");
+    }
+    assert_eq!(gone["coverage"]["fileList"], json!({"indexed": true, "status": "stale"}));
+    assert_eq!(gone["indexedByFileList"], false);
+    assert_eq!(new["coverage"]["content"]["reason"], "notInIndex");
+    assert_eq!(rows[2]["coverage"], gone["coverage"], "{}", rows[2]);
+    assert_eq!(rows[3]["coverage"]["readStatus"], "outsideWorkspace");
+
+    ctx.file_index.write().unwrap().as_mut().unwrap().root = tmp.path().to_string_lossy().into_owned();
+    let rows = info_coverage_files(&ctx, &["empty.rs"]);
+    assert_eq!(rows[0]["coverage"]["fileList"],
+        json!({"indexed": null, "status": "notReady", "reason": "indexNotReady"}));
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn test_xray_info_coverage_finds_incremental_zero_symbol_path_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("src")).unwrap();
+    let mut ctx = make_info_ctx_with_defs(tmp.path(), "rs", &["rs"]);
+    let root = ctx.canonical_server_dir();
+    let path = std::path::Path::new(&root).join("src/zero.rs");
+    std::fs::write(&path, b"// no symbols\n").unwrap();
+    let mut index = DefinitionIndex { root, extensions: vec!["rs".to_string()], ..Default::default() };
+    crate::definitions::update_file_definitions(&mut index, &path);
+    assert!(index.definitions.is_empty() && index.empty_file_ids.is_empty());
+    ctx.def_index = Some(Arc::new(RwLock::new(index)));
+
+    let plain = info_coverage_files(&ctx, &["src/zero.rs"]);
+    let definition = &plain[0]["coverage"]["definitions"];
+    assert_eq!(definition["indexed"], true, "{}", plain[0]);
+    for alias in ["src/./zero.rs", "src//zero.rs"] {
+        let rows = info_coverage_files(&ctx, &[alias]);
+        assert_eq!(&rows[0]["coverage"]["definitions"], definition, "{}", rows[0]);
+    }
+}
+
 #[test]
 fn test_xray_info_file_mode_returns_metadata_lf() {
     let tmp = tempfile::tempdir().unwrap();
