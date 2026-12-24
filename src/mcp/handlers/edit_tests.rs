@@ -4270,6 +4270,7 @@ mod audit_regression_tests {
             &staged,
             "after\n",
             target.line_ending,
+            false,
             target.metadata.as_ref(),
         ).unwrap();
         set_windows_attributes(&path, (original | FILE_ATTRIBUTE_HIDDEN) & !FILE_ATTRIBUTE_READONLY);
@@ -4362,6 +4363,7 @@ mod audit_regression_tests {
             &staged,
             "after\n",
             target.line_ending,
+            false,
             target.metadata.as_ref(),
         ).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -6408,6 +6410,7 @@ fn test_commit_rejects_same_line_count_external_change() {
         &staged,
         "after!\n",
         target.line_ending,
+        false,
         target.metadata.as_ref(),
     ).unwrap();
     std::fs::write(&path, "outside\n").unwrap();
@@ -6432,6 +6435,7 @@ fn test_commit_rejects_identity_replacement_with_same_bytes() {
         &staged,
         "after\n",
         target.line_ending,
+        false,
         target.metadata.as_ref(),
     ).unwrap();
     let replacement = root.join("replacement.txt");
@@ -6465,6 +6469,7 @@ fn test_commit_rejects_symlink_retarget() {
         &staged,
         "ours\n",
         target.line_ending,
+        false,
         target.metadata.as_ref(),
     ).unwrap();
     std::fs::remove_file(&link).unwrap();
@@ -6496,6 +6501,7 @@ fn test_commit_rejects_symlink_replaced_by_hard_link_to_same_target() {
         &staged,
         "after\n",
         target.line_ending,
+        false,
         target.metadata.as_ref(),
     ).unwrap();
     std::fs::remove_file(&link).unwrap();
@@ -6698,7 +6704,7 @@ fn test_new_file_commit_does_not_clobber_external_creation() {
     let path = root.join("new.txt");
     let target = read_and_validate_file(&root.to_string_lossy(), "new.txt", false, false).unwrap();
     let staged = temp_path_for(&target.write_path);
-    stage_file_with_endings(&staged, "ours\n", "\n", None).unwrap();
+    stage_file_with_endings(&staged, "ours\n", "\n", false, None).unwrap();
     std::fs::write(&path, "external\n").unwrap();
 
     let result = commit_staged_file(&target, &staged);
@@ -6716,7 +6722,7 @@ fn test_portable_new_file_fallback_copies_without_clobber() {
     let root = crate::canonicalize_test_root(tmp.path());
     let target = read_and_validate_file(&root.to_string_lossy(), "new.txt", false, false).unwrap();
     let staged = temp_path_for(&target.write_path);
-    stage_file_with_endings(&staged, "portable\n", "\n", None).unwrap();
+    stage_file_with_endings(&staged, "portable\n", "\n", false, None).unwrap();
     let unsupported = std::io::Error::new(std::io::ErrorKind::Unsupported, "hard links unsupported");
 
     copy_staged_file_no_clobber(&target, &staged, &unsupported).unwrap();
@@ -6731,7 +6737,7 @@ fn test_portable_new_file_fallback_rejects_existing_destination() {
     let root = crate::canonicalize_test_root(tmp.path());
     let target = read_and_validate_file(&root.to_string_lossy(), "new.txt", false, false).unwrap();
     let staged = temp_path_for(&target.write_path);
-    stage_file_with_endings(&staged, "ours\n", "\n", None).unwrap();
+    stage_file_with_endings(&staged, "ours\n", "\n", false, None).unwrap();
     std::fs::write(root.join("new.txt"), "external\n").unwrap();
     let unsupported = std::io::Error::new(std::io::ErrorKind::Unsupported, "hard links unsupported");
 
@@ -6788,7 +6794,7 @@ fn test_new_file_commit_rejects_symlinked_parent_retarget() {
         false,
     ).unwrap();
     let staged = temp_path_for(&target.write_path);
-    stage_file_with_endings(&staged, "ours\n", "\n", None).unwrap();
+    stage_file_with_endings(&staged, "ours\n", "\n", false, None).unwrap();
     std::fs::remove_dir(&alias).or_else(|_| std::fs::remove_file(&alias)).unwrap();
     assert!(create_test_dir_symlink(&second, &alias));
     let current_key = missing_file_key(&target.logical_path);
@@ -6828,7 +6834,7 @@ fn test_new_file_commit_rejects_parent_directory_replacement() {
         false,
     ).unwrap();
     let staged = root.join("staged.tmp");
-    stage_file_with_endings(&staged, "ours\n", "\n", None).unwrap();
+    stage_file_with_endings(&staged, "ours\n", "\n", false, None).unwrap();
     std::fs::rename(&parent, &old_parent).unwrap();
     std::fs::create_dir_all(&parent).unwrap();
 
@@ -7030,7 +7036,7 @@ fn test_tier5_verify_written_file_ok() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("v.txt");
     std::fs::write(&p, b"hello\n").unwrap();
-    assert!(verify_written_file(&p, "hello\n", "\n").is_ok());
+    assert!(verify_written_file(&p, "hello\n", "\n", false).is_ok());
 }
 
 #[test]
@@ -7038,7 +7044,7 @@ fn test_tier5_verify_written_file_mismatch() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("v.txt");
     std::fs::write(&p, b"hello\n").unwrap();
-    let err = verify_written_file(&p, "goodbye\n", "\n").unwrap_err();
+    let err = verify_written_file(&p, "goodbye\n", "\n", false).unwrap_err();
     assert!(err.contains("Post-write verification failed"), "Got: {}", err);
 }
 
@@ -7048,7 +7054,7 @@ fn test_tier5_verify_written_file_crlf_ok() {
     let p = tmp.path().join("v.txt");
     std::fs::write(&p, b"hello\r\nworld\r\n").unwrap();
     // Expected content is the LF-normalized form; verifier re-applies CRLF.
-    assert!(verify_written_file(&p, "hello\nworld\n", "\r\n").is_ok());
+    assert!(verify_written_file(&p, "hello\nworld\n", "\r\n", false).is_ok());
 }
 
 
@@ -9724,6 +9730,163 @@ fn test_edit_recovery_crlf_literal_edits_preserve_utf8_prefix() {
             assert_eq!(output["resultLineEnding"], "CRLF");
             assert_eq!(std::fs::read(path).unwrap(), format!("{prefix}{expected}").as_bytes());
         }
+    }
+}
+
+#[test]
+fn test_edit_recovery_crlf_operations_preserve_utf8_bom_metadata() {
+    let source = "\u{feff}a\r\nb\r\n";
+    for (operation, expected) in [
+        (json!({"startLine": 1, "endLine": 1, "content": "X"}), "\u{feff}X\r\nb\r\n"),
+        (json!({"startLine": 1, "endLine": 0, "content": "X"}), "\u{feff}X\r\na\r\nb\r\n"),
+        (json!({"startLine": 1, "endLine": 1, "content": ""}), "\u{feff}b\r\n"),
+        (json!({"startLine": 1, "endLine": 2, "content": ""}), "\u{feff}"),
+        (json!({"startLine": 1, "endLine": 1, "content": "\u{feff}X"}), "\u{feff}X\r\nb\r\n"),
+        (json!({"startLine": 1, "endLine": 1, "content": "\u{feff}"}), "\u{feff}\r\nb\r\n"),
+        (json!({"startLine": 1, "endLine": 0, "content": "\u{feff}"}), "\u{feff}\r\na\r\nb\r\n"),
+        (json!({"startLine": 2, "endLine": 2, "content": "X"}), "\u{feff}a\r\nX\r\n"),
+    ] {
+        let (tmp, file, path) = create_temp_file(source);
+        let input_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(input_bytes, [0xEF, 0xBB, 0xBF, b'a', b'\r', b'\n', b'b', b'\r', b'\n']);
+        let ctx = make_ctx(tmp.path());
+        let dry_run = handle_xray_edit(&ctx, &json!({
+            "path": file,
+            "operations": [operation.clone()],
+            "dryRun": true,
+        }));
+        assert!(!dry_run.is_error, "{dry_run:?}");
+        let dry_run_response = parse_edit_response(&dry_run);
+        assert_eq!(dry_run_response["sourceHash"], hash_bytes(&input_bytes));
+        assert_eq!(dry_run_response["resultHash"], hash_bytes(expected.as_bytes()));
+        assert_eq!(std::fs::read(&path).unwrap(), input_bytes);
+
+        let result = handle_xray_edit(&ctx, &json!({
+            "path": file,
+            "operations": [operation],
+        }));
+        assert!(!result.is_error, "{result:?}");
+        let response = parse_edit_response(&result);
+        assert_eq!(response["writeStatus"], "committed");
+        assert_eq!(response["resultLineEnding"], "CRLF");
+        assert_eq!(response["resultHash"], hash_bytes(expected.as_bytes()));
+        assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
+    }
+
+    let (tmp, file, path) = create_temp_file("a\r\nb\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "operations": [{"startLine": 1, "endLine": 1, "content": "X"}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), b"X\r\nb\r\n");
+}
+
+#[test]
+fn test_edit_preserves_content_bom_when_deleting_preceding_line() {
+    let expected = "\u{feff}\u{feff}b\r\n";
+
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\n\u{feff}b\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "operations": [{"startLine": 1, "endLine": 1, "content": ""}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
+
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\n\u{feff}b\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "edits": [{"search": "a\n", "replace": ""}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
+
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\nb\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "edits": [{"search": "a", "replace": "\u{feff}X"}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), "\u{feff}X\r\nb\r\n".as_bytes());
+
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\na\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "edits": [{"search": "a", "replace": "\u{feff}X"}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), "\u{feff}X\r\n\u{feff}X\r\n".as_bytes());
+
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\nb\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "edits": [{"insertBefore": "a", "content": "\u{feff}X"}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), "\u{feff}X\r\na\r\nb\r\n".as_bytes());
+
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\nb\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "edits": [{"insertAfter": "a", "content": "\u{feff}X"}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), "\u{feff}a\r\n\u{feff}X\r\nb\r\n".as_bytes());
+
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\nb\r\n");
+    let result = handle_xray_edit(&make_ctx(tmp.path()), &json!({
+        "path": file,
+        "edits": [{"search": "\u{feff}a", "replace": "A"}],
+    }));
+    assert!(result.is_error);
+    assert!(result.content[0].text.contains("omit it"));
+    assert_eq!(std::fs::read(path).unwrap(), "\u{feff}a\r\nb\r\n".as_bytes());
+}
+
+#[test]
+fn test_edit_insert_before_with_bom_content_is_idempotent() {
+    let (tmp, file, path) = create_temp_file("\u{feff}a\r\nb\r\n");
+    let ctx = make_ctx(tmp.path());
+    let edit = json!({
+        "path": file,
+        "edits": [{"insertBefore": "a", "content": "\u{feff}X"}],
+    });
+
+    let first = handle_xray_edit(&ctx, &edit);
+    assert!(!first.is_error, "{first:?}");
+    let expected = "\u{feff}X\r\na\r\nb\r\n";
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+
+    let retry = handle_xray_edit(&ctx, &edit);
+    assert!(!retry.is_error, "{retry:?}");
+    assert!(retry.content[0].text.contains("alreadyApplied: content already present before anchor"));
+    assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
+}
+
+#[test]
+fn test_edit_recovery_crlf_multi_file_operations_preserve_utf8_bom() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first_path = create_named_temp_file(tmp.path(), "first.txt", "\u{feff}a\r\nb\r\n");
+    let second_path = create_named_temp_file(tmp.path(), "second.txt", "\u{feff}c\r\nd\r\n");
+    let ctx = make_ctx(tmp.path());
+
+    let result = handle_xray_edit(&ctx, &json!({
+        "paths": ["first.txt", "second.txt"],
+        "operations": [{"startLine": 1, "endLine": 1, "content": "X"}],
+    }));
+    assert!(!result.is_error, "{result:?}");
+
+    let response = parse_edit_response(&result);
+    let results = response["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for (file, (path, expected)) in results.iter().zip([
+        (&first_path, "\u{feff}X\r\nb\r\n"),
+        (&second_path, "\u{feff}X\r\nd\r\n"),
+    ]) {
+        assert_eq!(file["writeStatus"], "committed");
+        assert_eq!(file["resultHash"], hash_bytes(expected.as_bytes()));
+        assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
     }
 }
 
