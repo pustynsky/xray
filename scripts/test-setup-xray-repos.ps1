@@ -663,6 +663,32 @@ exit 0
         }
     }
 
+    Test-Case 'bulk approval prompt accepts explicit yes and otherwise cancels' {
+        $parseErrors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile($bulkScript, [ref]$null, [ref]$parseErrors)
+        $approval = $ast.Find({
+            param($node)
+            $node -is [Management.Automation.Language.IfStatementAst] -and
+                $node.Clauses[0].Item1.Extent.Text.Contains('Apply this plan, including eligible legacy migration?')
+        }, $true)
+        if ($parseErrors -or -not $approval) { throw 'Cannot load the bulk setup prompt.' }
+        $shouldCancel = [scriptblock]::Create($approval.Clauses[0].Item1.Extent.Text)
+        function Read-Host {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '',
+                Justification = 'Simulates the real approval prompt only inside this test case.')]
+            param()
+            $answer
+        }
+
+        foreach ($answer in @('y', ' Y ', 'yes', ' YES ', "`tYeS`t")) {
+            Assert-True (-not (& $shouldCancel)) "Bulk setup declined '$answer'."
+        }
+        foreach ($answer in @('n', ' NO ', 'maybe', 'yes please', '', '  ', $null,
+                ('ye' + [char]0x00AD + 's'), ('ye' + [char]0xFEFF + 's'), ('ye' + [char]0 + 's'))) {
+            Assert-True (& $shouldCancel) "Bulk setup approved '$answer'."
+        }
+    }
+
     Test-Case 'no eligible repositories means no download or registration' {
         $f = New-BulkFixture
         [void](New-TestRepo $f 'new')
@@ -671,7 +697,7 @@ exit 0
         Assert-True ($result.ExitCode -eq 0) $result.Text
         Assert-True ($before -ceq (Get-FixtureSnapshot $f)) 'Empty selection changed files.'
         $include = Invoke-BulkFixture $f @{ IncludeNewRepos = $true; Force = $false }
-        Assert-True ($include.ExitCode -ne 0) 'Noninteractive setup applied without confirmation.'
+        Assert-True ($include.ExitCode -ne 0 -and $include.Text -match 'Review with -DryRun') 'Noninteractive setup did not require explicit approval.'
         Assert-True ($before -ceq (Get-FixtureSnapshot $f)) 'Unapproved setup changed files.'
     }
 

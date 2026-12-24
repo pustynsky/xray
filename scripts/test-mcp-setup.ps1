@@ -2618,6 +2618,27 @@ public static class CliStub {
         $script:trustPrompts++
         return $script:trustAnswer
     }
+
+    Test-Case 'common setup prompt accepts explicit yes without changing defaults' {
+        $script:trustPrompts = 0
+        $declines = @('n', ' NO ', 'maybe', 'yes please',
+            ('ye' + [char]0x00AD + 's'), ('ye' + [char]0xFEFF + 's'), ('ye' + [char]0 + 's'))
+        foreach ($default in @($false, $true)) {
+            foreach ($response in @('y', ' Y ', 'yes', ' YES ', "`tYeS`t")) {
+                $script:trustAnswer = $response
+                Assert-True (Read-YesNo -Prompt 'Confirm' -Default $default) "Declined '$response' with default $default"
+            }
+            foreach ($response in $declines) {
+                $script:trustAnswer = $response
+                Assert-True (-not (Read-YesNo -Prompt 'Confirm' -Default $default)) "Approved '$response' with default $default"
+            }
+            foreach ($response in @('', '  ', $null)) {
+                $script:trustAnswer = $response
+                Assert-True ((Read-YesNo -Prompt 'Confirm' -Default $default) -eq $default) "Blank input overrode default $default"
+            }
+        }
+    }
+
     Test-Case 'interactive legacy migration defaults to No without modifying anything' {
         $f = New-Fixture
         $null = Add-LegacyFixture $f

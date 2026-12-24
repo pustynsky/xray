@@ -106,6 +106,10 @@
   uninstall now resolve repository and worktree paths regardless of the console
   code page, without changing its encoding ([#554](https://github.com/pustynsky/xray/issues/554)).
 
+- **Accept `yes` in setup prompts.** Single-repository and bulk setup accept
+  `y` and `yes` regardless of case or surrounding whitespace, without changing
+  prompt defaults or non-interactive approval ([#555](https://github.com/pustynsky/xray/issues/555)).
+
 - **Report fetch age in linked Git worktrees.** `xray_branch_status` now reads
   the requested worktree's `FETCH_HEAD` instead of incorrectly reporting it
   missing ([#546](https://github.com/pustynsky/xray/issues/546)).

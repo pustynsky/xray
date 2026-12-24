@@ -209,7 +209,7 @@ try {
     if (-not $Force) {
         $nonInteractive = @([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-NonI' }).Count -gt 0
         if ($nonInteractive -or [Console]::IsInputRedirected) { throw 'Review with -DryRun, then use -Force to approve this plan in a noninteractive host.' }
-        if ((Read-Host 'Apply this plan, including eligible legacy migration? (y/N)') -ine 'y') {
+        if (([string](Read-Host 'Apply this plan, including eligible legacy migration? (y/N)')).Trim() -cnotmatch '\A[Yy](?:[Ee][Ss])?\z') {
             Write-Host 'Cancelled. No changes made.'
             exit 0
         }
