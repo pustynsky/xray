@@ -181,6 +181,12 @@ pub(crate) fn check_unknown_args(tool_name: &str, args: &Value) -> Option<Unknow
     }
 }
 
+pub(super) fn retain_known_args(tool_name: &str, args: &mut serde_json::Map<String, Value>) {
+    if let Some(allowed) = known_args().get(tool_name) {
+        args.retain(|key, _| allowed.contains(key));
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_tool_schema(tool_name: &str) -> jsonschema::Validator {
     let schema = super::tool_definitions_with_runtime(&["rs".to_string(), "ts".to_string(), "cs".to_string()], true)

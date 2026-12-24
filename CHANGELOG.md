@@ -51,6 +51,11 @@
   `--metrics` still adds `totalTimeMs`, and existing Git timing fields are
   retained (#396).
 
+- **Open definition records directly from an auto-summary.** Replay
+  `resultStatus.page.nextArgs` to get the first record page with the same
+  filters and page size, then follow the usual cursors until the last page
+  ([#408](https://github.com/pustynsky/xray/issues/408)).
+
 - **Show patches under historical filenames.** `xray_git_diff` now returns
   earlier edits across renames and copies recognized by Git, even when filters
   hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).

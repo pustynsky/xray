@@ -64,17 +64,23 @@ pub(crate) fn prepare(result: ToolCallResult, tool: &str, args: &Value) -> ToolC
     let Some(text) = result.content.first().map(|content| &content.text) else { return result; };
     let Ok(mut output) = serde_json::from_str::<Value>(text) else { return result; };
     let known_arguments = super::arg_validation::check_unknown_args(tool, args).is_none();
+    let summary_replay = tool == "xray_definitions"
+        && output.get("autoSummary").is_some()
+        && output.pointer("/resultStatus/page/continuationToken").is_some();
     if let Some(page) = output.pointer_mut("/resultStatus/page").and_then(Value::as_object_mut)
-        && known_arguments
+        && (known_arguments || summary_replay)
     {
         let mut query = args.clone();
         if let Some(query) = query.as_object_mut() {
             query.remove("offset");
             query.remove("continuationToken");
+            if !known_arguments {
+                super::arg_validation::retain_known_args(tool, query);
+            }
         }
         page.insert("queryArgs".to_string(), query);
     }
-    if !known_arguments {
+    if !known_arguments && !summary_replay {
         output["continuationUnavailable"] = json!("Correct unknown arguments and restart the query before requesting generated continuation arguments.");
     }
     visit_entries(&mut output, &mut |entry| {
