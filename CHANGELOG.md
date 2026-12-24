@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Send startup instructions when the workspace is not known yet.** With a
+  personal registration started outside a registered workspace, `serve-workspace`
+  sent no MCP `instructions`. It now sends a short text: use Xray before built-in
+  tools, load deferred tools before the first lookup, which tool does what, and
+  when to ask about setup or use a built-in. Some hosts, including Copilot CLI by
+  default, do not show server instructions to the model. Plain `serve` is unchanged.
 - **State clearly when to use Xray instead of built-in tools.** The descriptions
   of `xray_grep`, `xray_fast` and `xray_definitions` now open with the built-in
   search, listing or read they replace and when a built-in is still right.

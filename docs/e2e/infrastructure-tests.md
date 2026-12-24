@@ -35,6 +35,19 @@ Tests for MCP server protocol, async startup, graceful shutdown, LZ4 compression
 
 ---
 
+### T39g: `serve-workspace` — startup instructions before the workspace is known
+
+**Expected:**
+
+- Launch directory outside a registered workspace, with MCP roots or from a Git workspace without roots: `result.instructions` is the short language-neutral text. It routes to `xray_fast`, `xray_grep`, `xray_definitions` and `xray_callers` within the first 512 characters and covers `XRAY_SETUP_REQUIRED`
+- Launch directory inside a registered workspace: `result.instructions` is the full language-aware `serve` text
+
+**Tests:** `test_workspace_startup_instructions_hold_before_workspace_is_known`, `workspace_profiles_bootstrap_preserves_queued_requests_and_protocol_order`, `workspace_profiles_*` in `tests/shared_backend_stdio.rs`
+
+**Status:** ✅ Implemented
+
+---
+
 ### T39a: `serve` — MCP initialize instructions adapt to `--ext` configuration
 
 **Expected:**

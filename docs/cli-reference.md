@@ -492,6 +492,12 @@ before creating a profile or starting indexes. Without MCP roots, first-use setu
 requires launching from inside a Git workspace. Multiple discovery roots and
 invalid or ambiguous profiles still fail explicitly.
 
+The MCP `instructions` field depends on the launch directory. Inside a registered
+workspace the client receives the full `serve` guidance for its languages.
+Elsewhere the workspace is not known at initialization, so the client receives a
+short language-neutral text that also covers `XRAY_SETUP_REQUIRED`. It is not
+replaced after the workspace is selected.
+
 Use `setup-xray.ps1 -UserMcp -RepoPath <workspace>` to install profiles.
 See [personal MCP setup](installation.md#personal-mcp-with-workspace-profiles)
 for locations, schema, migration, client configuration, and

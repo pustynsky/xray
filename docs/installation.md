@@ -145,7 +145,10 @@ After setup, **reopen the repo folder in VS Code** to activate the MCP server.
 
 MCP configuration makes tools available; it does not guarantee which tools an
 agent selects. Xray already sends tool-selection instructions during MCP
-initialization and reminders in responses. Add persistent client instructions
+initialization and reminders in responses. Whether the model sees the
+initialization text depends on the client: Copilot CLI, for example, passes on
+instructions only from allowlisted servers unless it is started with
+`--allow-all-mcp-server-instructions`. Add persistent client instructions
 if you want to explicitly choose Xray-first discovery across sessions.
 
 This is a manual, optional step. The setup script does not create or modify
