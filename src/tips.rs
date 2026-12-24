@@ -1069,7 +1069,7 @@ Xray is the indexed code search and navigation server for this workspace. ALWAYS
 Also prefer xray_edit for edits and xray_git_history, xray_git_blame, xray_git_authors for history.
 xray_definitions and xray_callers depend on the workspace's languages and settings; use xray_grep where their descriptions do not cover a file.
 If a call returns XRAY_SETUP_REQUIRED, this workspace is not set up: show the user the proposal and ask before confirming xray_setup. NEVER approve it yourself.
-Use built-in tools, and say why, when Xray is unavailable, setup is pending or declined, an error persists after one corrected retry, or a search or read needs a hidden, ignored or unindexed file. User and repository instructions take precedence.
+Use built-in tools, and say why, when Xray is unavailable, setup is pending or declined, an error persists after one corrected retry, it cannot supply the context you need, or a search or read needs a hidden, ignored or unindexed file. User and repository instructions take precedence.
 ================================
 ";
 
