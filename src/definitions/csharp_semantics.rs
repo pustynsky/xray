@@ -624,6 +624,27 @@ impl CSharpStringTable {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub(crate) struct CSharpUsing {
+    pub target: String,
+    pub absolute: bool,
+    pub is_static: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub(crate) struct CSharpImportScope {
+    pub start: u32,
+    pub end: u32,
+    pub namespace: String,
+    pub usings: Vec<CSharpUsing>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub(crate) struct CSharpFileImports {
+    pub scopes: Vec<CSharpImportScope>,
+    pub globals: Vec<CSharpUsing>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CSharpSemanticIndex {
     pub strings: CSharpStringTable,
@@ -636,6 +657,7 @@ pub struct CSharpSemanticIndex {
     pub partial_fields: HashMap<u32, (CSharpStringId, Option<CSharpStringId>)>,
     /// File -> unresolved direct receiver spans. The flag indicates possible local shadowing.
     pub partial_receivers: HashMap<u32, HashMap<(u32, u32), bool>>,
+    pub(crate) imports_by_file: HashMap<u32, CSharpFileImports>,
 }
 
 impl CSharpSemanticIndex {
@@ -798,6 +820,10 @@ impl CSharpSemanticIndex {
     ) {
         let required = base_def_idx as usize + definition_count;
         self.def_to_callable.resize(required, 0);
+        self.imports_by_file.remove(&file_id);
+        if let Some(imports) = contribution.imports {
+            self.imports_by_file.insert(file_id, imports);
+        }
         if contribution.extension_methods.is_empty() {
             self.extension_methods_by_file.remove(&file_id);
         } else {
@@ -861,6 +887,7 @@ impl CSharpSemanticIndex {
     ) {
         self.extension_methods_by_file.remove(&file_id);
         self.partial_receivers.remove(&file_id);
+        self.imports_by_file.remove(&file_id);
         for &def_idx in definitions {
             self.partial_fields.remove(&def_idx);
             if let Some(symbol_id) = self.symbol_id_for_definition(def_idx) {
@@ -982,6 +1009,7 @@ pub struct CSharpFileContribution {
     pub extension_methods: HashMap<String, Vec<String>>,
     pub callables: Vec<CSharpLocalCallable>,
     pub call_sites: Vec<CSharpLocalCallSites>,
+    pub(crate) imports: Option<CSharpFileImports>,
 }
 
 #[derive(Debug, Clone)]

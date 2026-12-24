@@ -1577,7 +1577,9 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
                         if file_defs.is_empty() {
                             empty_files.push((*file_id, content_len));
                         }
-                        if !file_defs.is_empty() || typescript_input.is_some() {
+                        if !file_defs.is_empty() || typescript_input.is_some()
+                            || file_csharp_semantics.imports.as_ref().is_some_and(|imports| !imports.globals.is_empty())
+                        {
                             chunk_defs.push((
                                 *file_id,
                                 file_defs,

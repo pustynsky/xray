@@ -309,7 +309,8 @@ pub struct CallSite {
 /// Version 23 records TypeScript method declarations, overloads, and invocation evidence.
 /// Version 24 records the canonical TypeScript callable identity facts.
 /// Version 25 records static TypeScript JSX occurrences and lexical targets.
-pub const DEFINITION_INDEX_VERSION: u32 = 25;
+/// Version 26 records lexical C# import scopes for extension calls.
+pub const DEFINITION_INDEX_VERSION: u32 = 26;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {

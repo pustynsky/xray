@@ -2,7 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 
@@ -14,7 +14,7 @@ use crate::mcp::protocol::ToolCallResult;
 use crate::ContentIndex;
 use crate::definitions::{
     csharp_source_code_only, csharp_type_owner_name, CallSite, CallSiteKind,
-    CSharpCallSiteShape,
+    CSharpCallSiteShape, CSharpUsing,
     CSharpCallableRecord, CSharpParameterShape, CSharpReceiverForm, CSharpRefKind, CSharpStringId, CSharpTypeEvidence, DefinitionEntry,
     AngularTemplateSource, DefinitionIndex, DefinitionKind, StaticValue,
 };
@@ -1989,6 +1989,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
     } else {
         let mut builder = CalleeTreeBuilder {
             ctx: &caller_ctx,
+            csharp_imports: CSharpDownImports::default(),
             max_depth,
             visited: VisitedMethods::default(),
             file_cache,
@@ -2485,6 +2486,7 @@ fn handle_multi_method_callers(
         } else {
             let mut builder = CalleeTreeBuilder {
                 ctx: &caller_ctx,
+                csharp_imports: CSharpDownImports::default(),
                 max_depth,
                 visited: VisitedMethods::default(),
                 file_cache,
@@ -5832,6 +5834,7 @@ fn count_nodes_by_kind(nodes: &[Value], node_kind: &str) -> usize {
 
 struct CalleeTreeBuilder<'a> {
     ctx: &'a CallerTreeContext<'a>,
+    csharp_imports: CSharpDownImports,
     max_depth: usize,
     visited: VisitedMethods,
     file_cache: HashMap<String, Option<super::utils::BodySource>>,
@@ -6016,6 +6019,7 @@ impl CalleeTreeBuilder<'_> {
                     caller_parent,
                     self.ctx.resolution_policy,
                     self.ctx.production_only,
+                    Some(&mut self.csharp_imports),
                 );
                 if unverified_member_targets.iter().any(|&candidate| {
                     let Some(definition) = def_idx.definitions.get(candidate as usize) else { return false };
@@ -6399,10 +6403,11 @@ fn resolve_call_site_for_graph(
     production_only: bool,
 ) -> CSharpCallResolution {
     resolve_call_site_for_graph_with_evidence(
-        call, def_idx, caller_def_idx, call_ordinal, caller_parent, policy, production_only,
+        call, def_idx, caller_def_idx, call_ordinal, caller_parent, policy, production_only, None,
     ).0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_call_site_for_graph_with_evidence(
     call: &CallSite,
     def_idx: &DefinitionIndex,
@@ -6411,6 +6416,7 @@ fn resolve_call_site_for_graph_with_evidence(
     caller_parent: Option<&str>,
     policy: ResolutionPolicy,
     production_only: bool,
+    csharp_imports: Option<&mut CSharpDownImports>,
 ) -> (CSharpCallResolution, Vec<u32>) {
     if call.call_kind.typescript_import().is_some() || call.call_kind.jsx_column().is_some() {
         let targets = match def_idx.typescript_import_graph().by_site.get(&(caller_def_idx, call_ordinal))
@@ -6606,6 +6612,7 @@ fn resolve_call_site_for_graph_with_evidence(
     if !named_class_converts
         && let Some(resolution) = csharp_resolve_extension_call(
             def_idx, call, caller_def_idx, shape, &structured, &applicable, &owner_matches,
+            csharp_imports,
         )
     {
         return with_evidence(resolution);
@@ -7117,8 +7124,171 @@ fn csharp_static_form_is_possible(
     }
 }
 
+#[derive(Default)]
+struct CSharpDownImports {
+    projects: HashMap<PathBuf, Option<PathBuf>>,
+    globals: Option<HashMap<PathBuf, Vec<CSharpUsing>>>,
+    namespaces: Option<HashSet<String>>,
+}
+
+#[derive(Default)]
+struct CSharpImportRank {
+    namespaces: HashSet<String>,
+    static_types: HashSet<String>,
+}
+
+impl CSharpImportRank {
+    fn enclosing(namespace: &str) -> Self {
+        Self { namespaces: HashSet::from([namespace.to_string()]), static_types: HashSet::new() }
+    }
+
+    fn add(&mut self, using: &CSharpUsing, target: String) {
+        if using.is_static {
+            self.static_types.insert(target);
+        } else {
+            self.namespaces.insert(target);
+        }
+    }
+
+    fn contains(&self, namespace: &str, owner: &str) -> bool {
+        self.namespaces.contains(namespace) || self.static_types.contains(owner)
+    }
+}
+
+impl CSharpDownImports {
+    fn project(&mut self, root: &Path, directory: &Path) -> Option<PathBuf> {
+        if !directory.starts_with(root) {
+            return None;
+        }
+        if let Some(project) = self.projects.get(directory) {
+            return project.clone();
+        }
+        let project = (|| {
+            let entries = match std::fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    tracing::debug!(path = %directory.display(), %error, "Cannot infer C# project for global usings");
+                    return None;
+                }
+            };
+            let mut project = None;
+            for entry in entries {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(error) => {
+                        tracing::debug!(path = %directory.display(), %error, "Cannot infer C# project for global usings");
+                        return None;
+                    }
+                };
+                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))
+                    && project.replace(path).is_some()
+                {
+                    return None;
+                }
+            }
+            match project {
+                Some(project) => Some(project),
+                None if directory == root => Some(root.to_path_buf()),
+                None => self.project(root, directory.parent()?),
+            }
+        })();
+        self.projects.insert(directory.to_path_buf(), project.clone());
+        project
+    }
+
+    fn file_project(&mut self, index: &DefinitionIndex, file_id: u32) -> Option<PathBuf> {
+        let directory = Path::new(index.files.get(file_id as usize)?).parent()?;
+        self.project(Path::new(&index.root), directory)
+    }
+
+    fn globals(&mut self, index: &DefinitionIndex, file_id: u32) -> &[CSharpUsing] {
+        if self.globals.is_none() {
+            let mut by_project: HashMap<_, Vec<_>> = HashMap::new();
+            for (&file_id, facts) in &index.csharp_semantics.imports_by_file {
+                if !facts.globals.is_empty()
+                    && let Some(project) = self.file_project(index, file_id)
+                {
+                    by_project.entry(project).or_default().extend(facts.globals.iter().cloned());
+                }
+            }
+            self.globals = Some(by_project);
+        }
+        let Some(globals) = &self.globals else { return &[] };
+        if globals.is_empty() {
+            return &[];
+        }
+        self.file_project(index, file_id).and_then(|project| self.globals.as_ref()?.get(&project))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn ranks(
+        &mut self,
+        index: &DefinitionIndex,
+        caller: u32,
+        position: u32,
+    ) -> Option<Vec<CSharpImportRank>> {
+        let file_id = index.definitions.get(caller as usize)?.file_id;
+        let facts = index.csharp_semantics.imports_by_file.get(&file_id)?;
+        let namespaces = self.namespaces.get_or_insert_with(|| {
+            let mut names = HashSet::new();
+            for facts in index.csharp_semantics.imports_by_file.values() {
+                for scope in &facts.scopes {
+                    let mut namespace = scope.namespace.as_str();
+                    while !namespace.is_empty() && names.insert(namespace.to_string()) {
+                        namespace = namespace.rsplit_once('.').map_or("", |(parent, _)| parent);
+                    }
+                }
+            }
+            names
+        });
+        let mut scopes = facts.scopes.iter().rev()
+            .filter(|scope| scope.start <= position && position < scope.end)
+            .peekable();
+        let mut ranks = Vec::new();
+        while let Some(scope) = scopes.next() {
+            ranks.push(CSharpImportRank::enclosing(&scope.namespace));
+            let mut imports = CSharpImportRank::default();
+            for using in &scope.usings {
+                if using.is_static && !using.absolute && !scope.namespace.is_empty() {
+                    // A relative type can shadow the root type; namespace facts alone cannot bind it.
+                    return None;
+                }
+                let mut enclosing = scope.namespace.as_str();
+                let mut target = using.target.clone();
+                while !using.absolute && !enclosing.is_empty() {
+                    let relative = format!("{enclosing}.{}", using.target);
+                    if !using.is_static && namespaces.contains(&relative) {
+                        target = relative;
+                        break;
+                    }
+                    enclosing = enclosing.rsplit_once('.').map_or("", |(parent, _)| parent);
+                }
+                imports.add(using, target);
+            }
+            ranks.push(imports);
+            if let Some(outer) = scopes.peek() {
+                let mut name = scope.namespace.as_str();
+                while let Some((parent, _)) = name.rsplit_once('.') {
+                    if parent == outer.namespace {
+                        break;
+                    }
+                    ranks.push(CSharpImportRank::enclosing(parent));
+                    name = parent;
+                }
+            }
+        }
+        if let Some(root_usings) = ranks.last_mut() {
+            for using in self.globals(index, file_id) {
+                root_usings.add(using, using.target.clone());
+            }
+        }
+        Some(ranks)
+    }
+}
+
 /// Resolve `value.Target()` to an extension method. Returns `None` when the call
 /// cannot be one, or when an instance method takes precedence.
+#[allow(clippy::too_many_arguments)]
 fn csharp_resolve_extension_call(
     def_idx: &DefinitionIndex,
     call: &CallSite,
@@ -7127,12 +7297,22 @@ fn csharp_resolve_extension_call(
     structured: &[(u32, &CSharpCallableRecord)],
     applicable: &[(u32, &CSharpCallableRecord)],
     owner_matches: &[u32],
+    imports: Option<&mut CSharpDownImports>,
 ) -> Option<CSharpCallResolution> {
     if !matches!(shape.receiver_form, CSharpReceiverForm::Value | CSharpReceiverForm::Name)
         || (shape.receiver_form == CSharpReceiverForm::Name && !owner_matches.is_empty())
     {
         return None;
     }
+    let scoped;
+    let structured = if let Some(imports) = imports
+        && let Some(candidates) = csharp_scoped_extensions(def_idx, caller_def_idx, shape, structured, imports)
+    {
+        scoped = candidates;
+        &scoped
+    } else {
+        structured
+    };
     [CSharpArgumentTypes::Equal, CSharpArgumentTypes::MayConvert].into_iter()
         .find_map(|argument_types| {
             csharp_resolve_extension_call_with(
@@ -7140,6 +7320,96 @@ fn csharp_resolve_extension_call(
                 argument_types,
             )
         })
+}
+
+fn csharp_scoped_extensions<'a>(
+    index: &DefinitionIndex,
+    caller: u32,
+    shape: &CSharpCallSiteShape,
+    methods: &[(u32, &'a CSharpCallableRecord)],
+    imports: &mut CSharpDownImports,
+) -> Option<Vec<(u32, &'a CSharpCallableRecord)>> {
+    let CSharpTypeEvidence::Exact(receiver) = shape.receiver else { return None };
+    let receiver = index.csharp_semantics.strings.get(receiver)?;
+    let types = CSharpReceiverTypes::new(index, receiver, shape.self_receiver);
+    let caller_file = index.definitions.get(caller as usize)?.file_id;
+    let strings = &index.csharp_semantics.strings;
+    let caller_owner = index.csharp_semantics.callable_for_definition(caller)
+        .and_then(|method| strings.get(method.qualified_parent));
+    let mut ranked = None;
+    let mut scoped = Vec::new();
+    for (id, method) in methods.iter().copied() {
+        let Some(extension) = method.extension else { continue };
+        if !csharp_extension_arguments_apply(index, method, shape, CSharpArgumentTypes::MayConvert) {
+            continue;
+        }
+        let fit = types.fit(strings.get(method.parameters.first()?.ty)?, extension);
+        if fit == CSharpExtensionFit::No {
+            continue;
+        }
+        if ranked.is_none() {
+            ranked = Some(imports.ranks(index, caller, shape.source_start)?);
+            scoped.resize_with(ranked.as_ref()?.len(), Vec::new);
+        }
+        let raw_owner = strings.get(method.qualified_parent)?;
+        let unescaped;
+        let owner = if raw_owner.contains('@') {
+            unescaped = raw_owner.replace('@', "");
+            &unescaped
+        } else {
+            raw_owner
+        };
+        let (namespace, type_name) = owner.rsplit_once('.').unwrap_or(("", owner));
+        let Some(rank) = ranked.as_ref()?.iter().position(|rank| rank.contains(namespace, owner)) else {
+            continue;
+        };
+        let definition = index.definitions.get(id as usize)?;
+        let has_modifier = |modifier| csharp_definition_has_modifier(index, id, modifier);
+        let method_public = has_modifier("public");
+        let method_internal = has_modifier("internal");
+        let private = has_modifier("private")
+            || !(method_public || method_internal || has_modifier("protected"));
+        if private && !caller_owner.is_some_and(|caller_owner| {
+            caller_owner == raw_owner || caller_owner.strip_prefix(raw_owner)
+                .is_some_and(|nested| nested.starts_with('.'))
+        }) {
+            continue;
+        }
+        let owner_type = csharp_enclosing_types(index, id)
+            .find(|(_, ty)| ty.name.trim_start_matches('@') == type_name)
+            .map(|(_, ty)| ty);
+        if definition.file_id != caller_file
+            && owner_type.is_some_and(|ty| ty.modifiers.iter().any(|modifier| modifier == "file"))
+        {
+            continue;
+        }
+        let public = method_public
+            && owner_type.is_some_and(|ty| ty.modifiers.iter().any(|modifier| modifier == "public"));
+        // Project inference does not know friend assemblies; a different or unknown project
+        // cannot prove accessibility, but the candidate still prevents narrowing past its scope.
+        let accessible = public || definition.file_id == caller_file
+            || imports.file_project(index, caller_file).is_some_and(|project| {
+                imports.file_project(index, definition.file_id) == Some(project)
+            });
+        let applies = fit != CSharpExtensionFit::Unproven
+            && csharp_extension_arguments_apply(index, method, shape, CSharpArgumentTypes::Proven);
+        scoped[rank].push((id, method, accessible, applies));
+    }
+    for candidates in scoped {
+        if candidates.is_empty() {
+            continue;
+        }
+        if candidates.iter().any(|&(_, _, accessible, _)| !accessible)
+            || !candidates.iter().any(|&(_, _, _, applies)| applies)
+        {
+            break;
+        }
+        let mut visible: Vec<_> = methods.iter().copied()
+            .filter(|(_, method)| method.extension.is_none()).collect();
+        visible.extend(candidates.into_iter().map(|(id, method, _, _)| (id, method)));
+        return Some(visible);
+    }
+    None
 }
 
 fn csharp_extension_arguments_apply(
