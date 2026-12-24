@@ -67,6 +67,7 @@ relative to the root, for example `target/issue-482/src-a80fddbe`.
    "Skipped patch" and changes nothing.
 
    ```pwsh
+   New-Item -ItemType Directory -Force (Split-Path <copy>) | Out-Null
    git archive --format=tar --prefix=<copy>/ -o <copy>.tar a80fddbe2f604dfc1f6c99cca22c3dbefd378fd3
    tar -xf <copy>.tar
    git apply --directory=<copy> docs\measurements\issue-482\measurement-only.patch
@@ -273,10 +274,10 @@ results.
 | Git history RPC | 0.57 | 0.46 |
 
 - No latency flag was raised, and no reindex call needed a retry.
-- Every lifecycle step converges in about 130–160 ms at p95. Values often
-  match sooner, but definition results stay provisional until the watcher
-  batch after the 100 ms debounce has been applied. This explanation is an
-  inference from the recorded provisional reasons.
+- Every lifecycle step converges in about 130–160 ms at p95. A likely reason is
+  that results become final only after the watcher batch that follows the
+  100 ms debounce has been applied. This is an inference: intermediate polls
+  are not recorded.
 - In the idle arm, the edit-stage query had a p95 of about 105–118 ms; the
   other idle stages took about 3–4 ms. The edit stage is the first query after
   each scheduled sleep. That is the likely cause, but it was not investigated.
@@ -291,10 +292,10 @@ Three runs planned for 1,000 measured cycles used the final checks:
   1,000 measured cycles;
 - **v4**, the analyzed `cycle.jsonl`, completed 1,000 measured cycles.
 
-v2 and v3 used an earlier revision of the harness:
-- it had the same checks and thresholds;
-- it lacked the post-failure diagnosis, the rescan option and the recorded
-  harness hash.
+v2 and v3 used two earlier revisions of the harness. Both had the same checks
+and thresholds as the final revision, and both lack the rescan option and the
+recorded harness hash. v2 also lacked the post-failure diagnosis. v3 already had
+it (`diagnose_s` 330 in its `meta`), but no step failed, so it never ran.
 
 **What happened in v2.**
 - It completed 1,015 cycles: 10 smoke, 30 warm-up and 975 measured. At cycle
@@ -313,9 +314,11 @@ v2 and v3 used an earlier revision of the harness:
 - v3 (1,000 cycles and cooldown) and v4 (the analyzed run) completed without
   failures. Each passed 3–4 periodic rescans.
 - In v3, two steps took more than 1 s: 1.25 s at cycle 487 and 1.26 s at cycle 490.
-- In v2, before the failure, seven steps took 1.0–2.0 s, around cycles 429–438
-  and 724–728. They do not line up with v2's periodic rescans, and their cause
-  was not identified.
+- In v2, before the failure, seven convergence times were 1.0–2.0 s, around
+  cycles 429–438 and 724–728. v2 also had two slow reindex calls, neither with
+  a retry: `xray_reindex` took 2,280 ms at cycle 455, and
+  `xray_reindex_definitions` took 4,016 ms at cycle 557. None of these line up
+  with v2's periodic rescans, and their cause was not identified.
 
 **Diagnostic runs.** Both runs used `--rescan-interval-sec 30` to make the
 periodic rescan more frequent; the default is 300 s. Everything else matched the
@@ -388,10 +391,11 @@ periodic rescan.
   at line 878. It logs this warning at line 1287 and leaves an unstable path
   pending.
 - Pending inputs are picked up again by the next reconcile (line 1011).
-- That reconcile runs from the periodic rescan
-  ([`src/mcp/watcher.rs`](../../src/mcp/watcher.rs), lines 3443 and 3540). A
-  later watcher event on the same path would also run it, but the harness
-  produces none while it waits.
+- In production, that reconcile runs only at startup and from the periodic
+  rescan ([`src/mcp/watcher.rs`](../../src/mcp/watcher.rs), lines 554, 3443 and
+  3540). A later watcher event goes through the separate watcher batch path,
+  which might also resolve the path. The harness produces no such event while
+  it waits.
 - `DefinitionFreshness` reports `index_update_in_progress` while paths are
   pending ([`src/definitions/mod.rs`](../../src/definitions/mod.rs), lines
   241–249 and 287–297).
@@ -409,11 +413,17 @@ indexed results but must report:
 Clients must treat such matches as provisional. The guide also says that
 "freshness reflects known work, not a check of the filesystem on each request".
 
-For every provisional `xray_definitions` response, the published records show
-`partial` with `index_update_in_progress`. The records do not keep the full
-response envelope, so the other status fields are not verified here. In those
-responses the values were correct. No response claimed to be complete while it was stale. The guide sets
-no upper bound on how long `index_update_in_progress` may last. The 5 s step
+The provisional `xray_definitions` responses that were recorded, in the two
+failure records and the diagnosis, show `partial` with `index_update_in_progress`,
+and their values were correct. The records do not keep the full response
+envelope, so the other status fields are not verified here.
+
+The harness keeps only the result of each step, not its intermediate polls. A
+poll that does not match the expected state is retried without being recorded,
+including a response that is complete but stale. This measurement therefore
+cannot show whether such responses occurred.
+
+The guide sets no upper bound on how long `index_update_in_progress` may last. The 5 s step
 limit is this measurement's own preregistered threshold, not a product
 guarantee.
 
@@ -430,7 +440,7 @@ complete without failure, as rescan30-2 did.
 
 - **Reindex retries.**
   - The analyzed cycle arm needed none; the 250-cycle repeat none; the v3
-    repeat 2; v2 1 before its failure; the two diagnostic runs 1 each.
+    repeat 2; v2 1 before its failure; rescan30-1 1 and rescan30-2 2.
   - Every retry succeeded within the three-attempt limit.
 - **Server warnings.** [`server-warnings.txt`](./issue-482/server-warnings.txt)
   lists every WARN line except one: the frequent watcher deferral warning
@@ -455,7 +465,8 @@ complete without failure, as rescan30-2 did.
 
 - All three fresh launches returned the same final query results as the
   long-running server (`freshMatches`: true, true, true).
-- A fresh process used 43.5–45.4 MB of private bytes and 98 handles. The
+- A fresh process used 43.5–45.4 MB of private bytes, with 98 handles at
+  start, settling at 92. The
   long-running cycle process stayed at 22–26 MB, so a long session did not exceed
   a fresh start.
 - Startup took 2.52–2.67 s (2.46 s for the cycle arm).
@@ -486,16 +497,19 @@ here. It shows the same pattern as the main run.
   511 s and 608 s, so they did not match. Acceptance review rejected it. Those
   checks were added and every arm was rerun; that earlier data is not published.
 - After the v2 failure, the harness gained two diagnostic additions:
-  - the post-failure diagnosis;
-  - `--rescan-interval-sec` (diagnostic only; the analyzer refuses such runs).
+  - the post-failure diagnosis, before v3;
+  - `--rescan-interval-sec`, after v3. It is diagnostic only, and the analyzer
+    refuses such runs.
 
   The 5 s step limit, the thresholds and the pass/fail rules did not change.
 
 ## Reproduce
 
-Set `$b` to the directory that holds the patched build, profile and private
-index. `--work` must point to a new, empty directory under a Low-labelled
-directory such as `$b\lowruns`.
+Set `$b` to the absolute path of the directory that holds the patched build,
+profile and private index. The server starts in the fixture directory, so
+relative paths do not work. `--work` must name a directory that does not exist
+yet, under a Low-labelled directory such as `$b\lowruns`. The harness creates
+it, and refuses an existing directory even if it is empty.
 
 ```pwsh
 $x = "$b\src-a80fddbe\target\release\xray.exe"
