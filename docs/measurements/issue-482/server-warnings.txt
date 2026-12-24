@@ -1,0 +1,54 @@
+# Server WARN/ERROR lines per run. The frequent watcher deferral warning
+# 'Definition baseline changed before apply; applying stable paths' is counted, not listed.
+
+## failed-v2-cycle: 284 WARN/ERROR lines, 279 deferral warnings, 0 ERROR
+2026-12-24T02:19:48.078869Z  WARN xray::mcp::watcher: Definition sync reindex still raced after one retry dirty=1 removed=0
+2026-12-24T02:22:24.693720Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T02:27:25.011382Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T02:32:25.287250Z  WARN xray::definitions::incremental: Definition reconcile baseline changed before apply; applying stable paths sources=1 templates=0 removed=1
+2026-12-24T02:32:25.287541Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=1 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+
+## repeat-v3-cycle: 281 WARN/ERROR lines, 277 deferral warnings, 0 ERROR
+2026-12-24T02:44:56.187518Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=1 content_removed=1 content_modified=1 file_index_added=1 file_index_removed=1 angular_definition_drift=false definition_source_drift=false
+2026-12-24T02:49:56.272877Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=1 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T02:54:56.610343Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T02:59:56.820863Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+
+## cycle: 115 WARN/ERROR lines, 112 deferral warnings, 0 ERROR
+2026-12-24T03:06:37.872817Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=2 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:11:38.062434Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:16:38.256161Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+
+## idle: 1 WARN/ERROR lines, 0 deferral warnings, 0 ERROR
+2026-12-24T03:26:05.773109Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=2 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+
+## repeat250: 34 WARN/ERROR lines, 34 deferral warnings, 0 ERROR
+
+## rescan30-1: 35 WARN/ERROR lines, 28 deferral warnings, 0 ERROR
+2026-12-24T03:46:09.937348Z  WARN xray::definitions::incremental: Definition reconcile baseline changed before apply; applying stable paths sources=1 templates=0 removed=0
+2026-12-24T03:46:09.937620Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:46:39.964746Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:47:09.993671Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:47:40.148952Z  WARN xray::definitions::incremental: Definition reconcile baseline changed before apply; applying stable paths sources=1 templates=0 removed=1
+2026-12-24T03:47:40.149297Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=2 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:48:10.184369Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=2 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+
+## rescan30-2: 138 WARN/ERROR lines, 120 deferral warnings, 0 ERROR
+2026-12-24T03:48:23.927201Z  WARN xray::mcp::watcher: Definition sync reindex still raced after one retry dirty=1 removed=0
+2026-12-24T03:48:43.731895Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:49:13.763295Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:49:43.791807Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:50:13.818956Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:50:43.845214Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:51:13.871532Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:51:43.902035Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:52:13.928291Z  WARN xray::definitions::incremental: Definition reconcile baseline changed before apply; applying stable paths sources=1 templates=0 removed=0
+2026-12-24T03:52:13.928478Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:52:43.957092Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=1 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:53:13.983883Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=1 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:53:44.009111Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:54:14.035630Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:54:44.061490Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:55:14.140674Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=0 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:55:44.166171Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=1 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false
+2026-12-24T03:56:14.190758Z  WARN xray::mcp::watcher: periodic rescan detected drift — notify event stream missed at least one event content_added=0 content_removed=1 content_modified=1 file_index_added=0 file_index_removed=0 angular_definition_drift=false definition_source_drift=false

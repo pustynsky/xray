@@ -1,0 +1,24 @@
+diff --git a/src/index.rs b/src/index.rs
+index 56c7c58..b7e4f1a 100644
+--- a/src/index.rs
++++ b/src/index.rs
+@@ -1599,8 +1599,17 @@ where
+ /// Default production index directory: `%LOCALAPPDATA%/xray`.
+ /// Tests should NOT use this — pass a test-local directory instead.
+ pub fn index_dir() -> PathBuf {
+-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+-    base.join("xray")
++    // ISSUE-482 MEASUREMENT-ONLY: fixed private index_dir, no fallback.
++    const ISSUE_482_INDEX_DIR: &str = r"Q:\Repos\Xray-q8ce5-482\target\issue-482\private-data\xray";
++    let base = PathBuf::from(ISSUE_482_INDEX_DIR);
++    let marker = base.join("ISSUE-482-PRIVATE-INDEX-DIR.marker");
++    match std::fs::read(&marker) {
++        Ok(bytes) if bytes == b"issue-482 measurement-only private index_dir" => base,
++        _ => {
++            eprintln!("ISSUE-482 measurement build refused: missing or wrong marker {}", marker.display());
++            std::process::exit(86);
++        }
++    }
+ }
+ 
+ pub fn index_path_for(dir: &str, index_base: &std::path::Path) -> PathBuf {

@@ -1,0 +1,315 @@
+{
+  "binarySha256": "709c070603949067cebd5d81361ef2657744064688834a6732286e56ee65aef4",
+  "cooldown": [
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 25223168,
+      "threads": 6,
+      "workingSet": 22921216
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23592960,
+      "threads": 6,
+      "workingSet": 21164032
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23592960,
+      "threads": 6,
+      "workingSet": 21168128
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23592960,
+      "threads": 6,
+      "workingSet": 21168128
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23625728,
+      "threads": 7,
+      "workingSet": 21184512
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23625728,
+      "threads": 7,
+      "workingSet": 21184512
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23592960,
+      "threads": 6,
+      "workingSet": 21168128
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23592960,
+      "threads": 6,
+      "workingSet": 21168128
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23592960,
+      "threads": 6,
+      "workingSet": 21168128
+    },
+    {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 23592960,
+      "threads": 6,
+      "workingSet": 21168128
+    }
+  ],
+  "cycle": {
+    "cycles": 1000,
+    "drift": {
+      "handles": 0,
+      "privateBytes": 2674688,
+      "threads": 0,
+      "workingSet": 1634304
+    },
+    "firstMetrics": {
+      "handles": 100,
+      "peakWorkingSet": 22515712,
+      "privateBytes": 21966848,
+      "threads": 7,
+      "workingSet": 21016576
+    },
+    "lastMetrics": {
+      "handles": 100,
+      "peakWorkingSet": 24186880,
+      "privateBytes": 25223168,
+      "threads": 6,
+      "workingSet": 22790144
+    },
+    "latency": {
+      "create.convergeMs": {
+        "p50First": 126.95299996994436,
+        "p50Last": 129.40349988639355,
+        "p95First": 137.87560001946986,
+        "p95Last": 135.19920012913644
+      },
+      "create.rpcMs": {
+        "p50First": 9.859,
+        "p50Last": 9.6662,
+        "p95First": 13.5361,
+        "p95Last": 11.9325
+      },
+      "delete.convergeMs": {
+        "p50First": 124.549999833107,
+        "p50Last": 123.84980008937418,
+        "p95First": 135.99879993125796,
+        "p95Last": 132.181900087744
+      },
+      "delete.rpcMs": {
+        "p50First": 0.3559999167919159,
+        "p50Last": 0.3464999608695507,
+        "p95First": 0.46140002086758614,
+        "p95Last": 0.4282000008970499
+      },
+      "edit.convergeMs": {
+        "p50First": 132.19729997217655,
+        "p50Last": 131.41349982470274,
+        "p95First": 157.260499894619,
+        "p95Last": 138.01259989850223
+      },
+      "edit.rpcMs": {
+        "p50First": 11.3998,
+        "p50Last": 11.148,
+        "p95First": 15.9786,
+        "p95Last": 13.763
+      },
+      "gitHistory.rpcMs": {
+        "p50First": 0.3236,
+        "p50Last": 0.2987,
+        "p95First": 0.5736,
+        "p95Last": 0.4573
+      },
+      "reindex.convergeMs": {
+        "p50First": 11.076399823650718,
+        "p50Last": 10.904100025072694,
+        "p95First": 23.050100076943636,
+        "p95Last": 13.50319990888238
+      },
+      "reindex.definitionsTotalMs": {
+        "p50First": 12.103999964892864,
+        "p50Last": 11.891799978911877,
+        "p95First": 22.988499840721488,
+        "p95Last": 14.25330014899373
+      },
+      "reindex.rpcMs": {
+        "p50First": 12.9825,
+        "p50Last": 12.9236,
+        "p95First": 32.3444,
+        "p95Last": 14.799
+      },
+      "reindex.totalMs": {
+        "p50First": 13.004600070416927,
+        "p50Last": 12.94200005941093,
+        "p95First": 32.37520018592477,
+        "p95Last": 14.81910003349185
+      },
+      "rename.convergeMs": {
+        "p50First": 133.0035999417305,
+        "p50Last": 131.6804001107812,
+        "p95First": 149.5829001069069,
+        "p95Last": 140.26729995384812
+      },
+      "rename.rpcMs": {
+        "p50First": 0.5930999759584665,
+        "p50Last": 0.5880999378859997,
+        "p95First": 0.7848001550883055,
+        "p95Last": 0.7388000376522541
+      },
+      "restore.convergeMs": {
+        "p50First": 132.06969993188977,
+        "p50Last": 131.14069984294474,
+        "p95First": 148.20079994387925,
+        "p95Last": 137.1225002221763
+      },
+      "restore.rpcMs": {
+        "p50First": 11.0523,
+        "p50Last": 10.6715,
+        "p95First": 15.1333,
+        "p95Last": 12.8631
+      }
+    },
+    "reindexRetries": {
+      "content": 0,
+      "definitions": 0,
+      "first250": 0,
+      "last250": 0
+    },
+    "samples": 41
+  },
+  "flags": {
+    "handles": false,
+    "latency": [],
+    "privateBytes": false,
+    "threads": false
+  },
+  "freshMatches": [
+    true,
+    true,
+    true
+  ],
+  "freshStartMetrics": [
+    {
+      "handles": 98,
+      "peakWorkingSet": 16109568,
+      "privateBytes": 45232128,
+      "threads": 10,
+      "workingSet": 15904768
+    },
+    {
+      "handles": 98,
+      "peakWorkingSet": 16056320,
+      "privateBytes": 45203456,
+      "threads": 10,
+      "workingSet": 15855616
+    },
+    {
+      "handles": 98,
+      "peakWorkingSet": 15970304,
+      "privateBytes": 44785664,
+      "threads": 10,
+      "workingSet": 15749120
+    }
+  ],
+  "idle": {
+    "cycles": 1000,
+    "drift": {
+      "handles": 0,
+      "privateBytes": 2748416,
+      "threads": 0,
+      "workingSet": 933888
+    },
+    "firstMetrics": {
+      "handles": 92,
+      "peakWorkingSet": 16007168,
+      "privateBytes": 12509184,
+      "threads": 6,
+      "workingSet": 15228928
+    },
+    "lastMetrics": {
+      "handles": 92,
+      "peakWorkingSet": 16908288,
+      "privateBytes": 15257600,
+      "threads": 6,
+      "workingSet": 16162816
+    },
+    "latency": {
+      "create.convergeMs": {
+        "p50First": 1.8724999390542507,
+        "p50Last": 2.198499860242009,
+        "p95First": 3.1459000892937183,
+        "p95Last": 4.2125999461859465
+      },
+      "delete.convergeMs": {
+        "p50First": 1.8285999540239573,
+        "p50Last": 2.1693999879062176,
+        "p95First": 2.997100120410323,
+        "p95Last": 4.04070015065372
+      },
+      "edit.convergeMs": {
+        "p50First": 2.5991001166403294,
+        "p50Last": 2.901799976825714,
+        "p95First": 105.27029982767999,
+        "p95Last": 117.81149986200035
+      },
+      "gitHistory.rpcMs": {
+        "p50First": 0.2995,
+        "p50Last": 0.3247,
+        "p95First": 0.472,
+        "p95Last": 0.5215
+      },
+      "reindex.convergeMs": {
+        "p50First": 1.7874999903142452,
+        "p50Last": 2.1856999956071377,
+        "p95First": 3.2550001051276922,
+        "p95Last": 4.067800007760525
+      },
+      "rename.convergeMs": {
+        "p50First": 1.8092000391334295,
+        "p50Last": 2.144400030374527,
+        "p95First": 3.184900153428316,
+        "p95Last": 4.000599961727858
+      },
+      "restore.convergeMs": {
+        "p50First": 1.8410999327898026,
+        "p50Last": 2.069400157779455,
+        "p95First": 3.106100019067526,
+        "p95Last": 3.970199963077903
+      }
+    },
+    "reindexRetries": {
+      "content": 0,
+      "definitions": 0,
+      "first250": 0,
+      "last250": 0
+    },
+    "samples": 41
+  },
+  "idleAdjustedDrift": {
+    "handles": 0,
+    "privateBytes": -73728,
+    "threads": 0,
+    "workingSet": 700416
+  },
+  "measuredWindowS": {
+    "cycle": 819.0808875998482,
+    "idle": 819.1178314997815
+  }
+}
