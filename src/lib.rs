@@ -736,6 +736,21 @@ impl TrigramIndex {
             || self.delta.added_bytes > 64 * 1024
     }
 
+    /// Live tokens starting with `prefix`, in base order followed by pending additions.
+    pub fn prefix_tokens<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+        use std::ops::Bound::{Included, Unbounded};
+
+        let start = self.tokens.partition_point(|token| token.as_str() < prefix);
+        let base = self.tokens.iter().enumerate().skip(start)
+            .take_while(move |(_, token)| token.starts_with(prefix))
+            .filter(|(id, _)| !self.delta.removed.contains(&(*id as u32)))
+            .map(|(_, token)| token.as_str());
+        let added = self.delta.added.range::<str, _>((Included(prefix), Unbounded))
+            .take_while(move |token| token.starts_with(prefix))
+            .map(String::as_str);
+        base.chain(added)
+    }
+
     /// Candidate IDs must be in ascending order, as in the base posting lists.
     pub fn matching_tokens<'a>(&'a self, term: &str, ids: impl IntoIterator<Item = u32>) -> Vec<&'a str> {
         let mut removed = self.delta.removed.iter().copied().peekable();

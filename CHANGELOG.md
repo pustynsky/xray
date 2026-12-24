@@ -3,6 +3,9 @@
 ## Unreleased
 
 - **Preserve UTF-8 BOMs when editing line 1.** `xray_edit` treats an existing BOM as file metadata, so text searches operate on BOM-free content and first-line edits keep the BOM at byte zero. A leading U+FEFF in first-line edit content does not duplicate it. Result hashes and post-write verification include the BOM.
+- **Speed up phrase searches in `xray grep` and `xray_grep` (#676).** Xray
+  now looks up each word's prefix in the sorted token list instead of scanning
+  the entire dictionary. Recent edits are included without a reindex.
 - **Send startup instructions when the workspace is not known yet.** With a
   personal registration started outside a registered workspace, `serve-workspace`
   sent no MCP `instructions`. It now sends a short text: use Xray before built-in
