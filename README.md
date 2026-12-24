@@ -1,8 +1,8 @@
 # Xray — code intelligence engine
 
-[![VirusTotal](https://badges.cssnr.com/vt/id/d7f58d1ff45bafee77112b4459ff0352aa79e74081c9624cf51df3417d13169f?label=xray.exe)](https://www.virustotal.com/gui/file/d7f58d1ff45bafee77112b4459ff0352aa79e74081c9624cf51df3417d13169f)
+[![VirusTotal release scan: 0/69 for xray.exe v0.11.0](https://img.shields.io/badge/VirusTotal-0%2F69%20%28v0.11.0%29-brightgreen?logo=virustotal)](https://www.virustotal.com/gui/file/cf6131567b5af7d26d13d1bb3ff274750e6a11ad326d5501fe38b242272c84d7/detection)
 
-_Scanned by VirusTotal — no threats found._
+_Release-day scan of the [v0.11.0 Windows executable](https://github.com/pustynsky/xray/releases/tag/v0.11.0). Click the badge for the current report._
 
 An inverted index and AST-based code intelligence engine for large codebases. It runs millisecond content searches, walks call trees, analyzes git history, and exposes a native MCP server for AI agents. One statically linked Rust binary, no runtime deps. Agents get direct structural access to the code instead of guessing through shallow text search.
 
