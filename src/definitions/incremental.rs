@@ -283,10 +283,11 @@ pub fn apply_parsed_result(
         // the spelling of the declaring path, just as on a full rebuild.
         #[cfg(windows)]
         let spelling = matches!(result.typescript_input, Some(super::typescript_modules::ModuleInput::Source(_)))
-            .then(|| recover_ts_source_spelling(&index.root, path, &path_key)).flatten();
+            .then(|| recover_ts_source_spelling(&index.root, path, &path_key)).flatten()
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
         #[cfg(not(windows))]
-        let spelling: Option<String> = None;
-        index.files.push(spelling.unwrap_or_else(|| path.to_string_lossy().into_owned()));
+        let spelling = path.to_string_lossy().into_owned();
+        index.files.push(spelling);
         index.path_to_id.insert(path_key, id);
         id
     };
