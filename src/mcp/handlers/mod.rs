@@ -942,6 +942,9 @@ pub struct HandlerContext {
     /// In-memory cache for file-list index (used by xray_fast).
     /// `None` means not yet built (lazy initialization on first xray_fast call).
     pub file_index: Arc<RwLock<Option<FileIndex>>>,
+    /// Advanced under the file-list write lock when publishing a replacement.
+    pub(crate) file_index_generation: Arc<AtomicU64>,
+    pub(crate) grep_extension_scope: Arc<std::sync::Mutex<Option<Arc<grep::ExtensionScope>>>>,
     /// Dirty flag for file-list index. Set by watcher on any FS create/delete/rename.
     /// When true, xray_fast rebuilds the file index before serving results.
     ///
@@ -1125,6 +1128,8 @@ impl Default for HandlerContext {
             current_branch: None,
             def_extensions: Vec::new(),
             file_index: Arc::new(RwLock::new(None)),
+            file_index_generation: Arc::new(AtomicU64::new(0)),
+            grep_extension_scope: Arc::default(),
             file_index_dirty: Arc::new(AtomicBool::new(true)),
             content_building: Arc::new(AtomicBool::new(false)),
             content_build_failure: Arc::new(RwLock::new(None)),

@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -3161,17 +3162,18 @@ fn grep_scope_path_key(path: &str) -> String {
         .into_owned()
 }
 
+fn read_grep_file_index(ctx: &HandlerContext) -> Result<std::sync::RwLockReadGuard<'_, Option<crate::FileIndex>>, String> {
+    ctx.file_index.read()
+        .map_err(|error| format!("Failed to read file index: {}", error))
+}
+
 fn collect_grep_scope_coverage(
-    ctx: &HandlerContext,
+    file_index: &crate::FileIndex,
+    server_ext: &str,
     index: &ContentIndex,
     params: &GrepSearchParams,
     scope: &ResolvedFileScope,
-) -> Result<GrepScopeCoverage, String> {
-    let guard = ctx.file_index.read()
-        .map_err(|error| format!("Failed to read file index: {}", error))?;
-    let file_index = guard.as_ref()
-        .ok_or_else(|| "File index not available after build".to_string())?;
-
+) -> GrepScopeCoverage {
     let mut matched_paths = std::collections::BTreeMap::new();
     for entry in file_index.entries.iter().filter(|entry| !entry.is_dir) {
         if passes_file_filters_for_coverage(&entry.path, params) {
@@ -3195,7 +3197,7 @@ fn collect_grep_scope_coverage(
         .filter_map(|extension| extension.to_str())
         .map(|extension| extension.to_lowercase())
         .collect();
-    let active_extensions: std::collections::BTreeSet<String> = ctx.server_ext
+    let active_extensions: std::collections::BTreeSet<String> = server_ext
         .split(|character: char| character == ',' || character.is_whitespace())
         .filter(|extension| !extension.is_empty())
         .map(|extension| extension.to_lowercase())
@@ -3203,19 +3205,85 @@ fn collect_grep_scope_coverage(
     let extension_not_indexed = !extensions.is_empty()
         && extensions.iter().all(|extension| !active_extensions.contains(extension));
 
-    Ok(GrepScopeCoverage {
+    GrepScopeCoverage {
         matched_files: matched_paths.len(),
         indexed_files: indexed_paths.len(),
         unindexed_files: unindexed_paths.len(),
         extensions: extensions.into_iter().collect(),
         extension_not_indexed,
-    })
+    }
+}
+
+// Keep one scope, rather than one bitmap for every extension or filter combination.
+const GREP_EXTENSION_SCOPE_MAX_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct ExtensionScope {
+    content_generation: u64,
+    file_index_generation: u64,
+    extensions: Vec<String>,
+    scope: ResolvedFileScope,
+    coverage: GrepScopeCoverage,
+}
+
+fn can_reuse_extension_scope(params: &GrepSearchParams, explicit_dir: bool) -> bool {
+    params.requested_mode == "token"
+        && !explicit_dir
+        && params.exact_file_path.is_none()
+        && params.file_filter.is_empty()
+        && params.exclude_patterns.is_empty()
+        && params.exclude_lower.is_empty()
+        && (1..=8).contains(&params.ext_filter.len())
+        && params.ext_filter.iter().all(|ext| {
+            !ext.is_empty() && ext.len() <= 32 && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+fn resolve_extension_scope(
+    ctx: &HandlerContext,
+    index: &ContentIndex,
+    params: &GrepSearchParams,
+) -> Result<(Arc<ExtensionScope>, Option<Duration>), String> {
+    let started = Instant::now();
+    let file_index = read_grep_file_index(ctx)?;
+    let files = file_index.as_ref()
+        .ok_or_else(|| "File index not available after build".to_string())?;
+    let file_index_generation = ctx.file_index_generation.load(Ordering::Relaxed);
+    let content_generation = index.publication_generation;
+
+    {
+        let cached = ctx.grep_extension_scope.lock()
+            .map_err(|error| format!("Failed to read grep extension scope cache: {}", error))?;
+        if let Some(entry) = cached.as_ref()
+            && entry.content_generation == content_generation
+            && entry.file_index_generation == file_index_generation
+            && entry.extensions == params.ext_filter
+        {
+            return Ok((Arc::clone(entry), Some(started.elapsed())));
+        }
+    }
+
+    let scope = resolve_grep_file_scope(index, params);
+    let coverage = collect_grep_scope_coverage(files, &ctx.server_ext, index, params, &scope);
+    let entry = Arc::new(ExtensionScope {
+        content_generation,
+        file_index_generation,
+        extensions: params.ext_filter.to_vec(),
+        scope,
+        coverage,
+    });
+    // Both index guards are still held, so another publication cannot overtake this fill.
+    let mut cached = ctx.grep_extension_scope.lock()
+        .map_err(|error| format!("Failed to write grep extension scope cache: {}", error))?;
+    *cached = (entry.scope.allocated_bytes() <= GREP_EXTENSION_SCOPE_MAX_BYTES)
+        .then(|| Arc::clone(&entry));
+    Ok((entry, None))
 }
 
 fn apply_grep_scope_telemetry(
     result: &mut ToolCallResult,
     scope: &ResolvedFileScope,
     include_metrics: bool,
+    cache_lookup_duration: Option<Duration>,
 ) {
     let Some(text) = result.content.first_mut().map(|content| &mut content.text) else {
         return;
@@ -3241,8 +3309,11 @@ fn apply_grep_scope_telemetry(
             "matchedFiles": scope.len(),
         });
         if include_metrics {
-            scope_summary["resolutionMs"] =
-                json!(scope.resolution_duration().as_secs_f64() * 1000.0);
+            let duration = cache_lookup_duration.unwrap_or_else(|| scope.resolution_duration());
+            scope_summary["resolutionMs"] = json!(duration.as_secs_f64() * 1000.0);
+            if cache_lookup_duration.is_some() {
+                scope_summary["cacheHit"] = json!(true);
+            }
         }
         summary.insert("scope".to_string(), scope_summary);
     }
@@ -3581,17 +3652,28 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
         *lock_wait_ms += start.elapsed().as_secs_f64() * 1000.0;
         result
     };
-    let (index, file_scope) = {
-        let mut index = match acquire_snapshot(&mut grep_params.lock_wait_ms) {
-            Ok(index) => index,
-            Err(error) => return error,
-        };
-        let mut scope = resolve_grep_file_scope(&index, &grep_params);
+    let mut index = match acquire_snapshot(&mut grep_params.lock_wait_ms) {
+        Ok(index) => index,
+        Err(error) => return error,
+    };
+    let extension_scope = if can_reuse_extension_scope(&grep_params, args.get("dir").is_some()) {
+        match resolve_extension_scope(ctx, &index, &grep_params) {
+            Ok(entry) => Some(entry),
+            Err(error) => return ToolCallResult::error(error),
+        }
+    } else {
+        None
+    };
+    let mut uncached_scope;
+    let file_scope = if let Some((entry, _)) = &extension_scope {
+        &entry.scope
+    } else {
+        uncached_scope = resolve_grep_file_scope(&index, &grep_params);
         if consider_scoped_bypass {
             if !index.trigram_dirty && !ctx.trigram_build_gate.is_building() {
                 // Preserve timing fields for trigram-backed requests.
                 trigram_timing = Some(TrigramEnsureOutcome::default());
-            } else if !should_bypass_trigram_for_scope(&scope, &parsed.terms) {
+            } else if !should_bypass_trigram_for_scope(&uncached_scope, &parsed.terms) {
                 // Never wait for the rebuild while holding its read lock.
                 drop(index);
                 trigram_timing = Some(ensure_trigram_index(ctx));
@@ -3599,10 +3681,10 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
                     Ok(index) => index,
                     Err(error) => return error,
                 };
-                scope = resolve_grep_file_scope(&index, &grep_params);
+                uncached_scope = resolve_grep_file_scope(&index, &grep_params);
             }
         }
-        (index, scope)
+        &uncached_scope
     };
     if grep_params.lock_wait_ms > 100.0 {
         info!(lock_wait_ms = format_args!("{:.1}", grep_params.lock_wait_ms),
@@ -3617,11 +3699,19 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
             "[grep-trace] using current token dictionary instead of stale trigrams"
         );
     }
-    let scope_coverage = if coverage_requested {
-        match collect_grep_scope_coverage(ctx, &index, &grep_params, &file_scope) {
-            Ok(coverage) => Some(coverage),
+    let uncached_coverage;
+    let scope_coverage = if let Some((entry, _)) = &extension_scope {
+        Some(&entry.coverage)
+    } else if coverage_requested {
+        let guard = match read_grep_file_index(ctx) {
+            Ok(guard) => guard,
             Err(error) => return ToolCallResult::error(error),
-        }
+        };
+        let Some(files) = guard.as_ref() else {
+            return ToolCallResult::error("File index not available after build".to_string());
+        };
+        uncached_coverage = collect_grep_scope_coverage(files, &ctx.server_ext, &index, &grep_params, file_scope);
+        Some(&uncached_coverage)
     } else {
         None
     };
@@ -3633,14 +3723,14 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
             &index,
             &parsed.terms,
             &grep_params,
-            &file_scope,
+            file_scope,
         );
         inject_grep_ext_hint(&mut result, &parsed.ext_filter, ctx);
         if parsed.invert {
-            result = apply_invert(result, &index, &grep_params, &file_scope);
+            result = apply_invert(result, &index, &grep_params, file_scope);
         }
-        apply_grep_scope_telemetry(&mut result, &file_scope, ctx.metrics);
-        apply_grep_scope_coverage(&mut result, scope_coverage.as_ref());
+        apply_grep_scope_telemetry(&mut result, file_scope, ctx.metrics, None);
+        apply_grep_scope_coverage(&mut result, scope_coverage);
         attach_trigram_query_timing(
             &mut result,
             search_start.elapsed(),
@@ -3662,14 +3752,14 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
             &index,
             &phrases,
             &grep_params,
-            &file_scope,
+            file_scope,
         );
         inject_grep_ext_hint(&mut result, &parsed.ext_filter, ctx);
         if parsed.invert {
-            result = apply_invert(result, &index, &grep_params, &file_scope);
+            result = apply_invert(result, &index, &grep_params, file_scope);
         }
-        apply_grep_scope_telemetry(&mut result, &file_scope, ctx.metrics);
-        apply_grep_scope_coverage(&mut result, scope_coverage.as_ref());
+        apply_grep_scope_telemetry(&mut result, file_scope, ctx.metrics, None);
+        apply_grep_scope_coverage(&mut result, scope_coverage);
         return result;
     }
 
@@ -3684,14 +3774,14 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
             &index,
             patterns,
             &grep_params,
-            &file_scope,
+            file_scope,
         );
         inject_grep_ext_hint(&mut result, &parsed.ext_filter, ctx);
         if parsed.invert {
-            result = apply_invert(result, &index, &grep_params, &file_scope);
+            result = apply_invert(result, &index, &grep_params, file_scope);
         }
-        apply_grep_scope_telemetry(&mut result, &file_scope, ctx.metrics);
-        apply_grep_scope_coverage(&mut result, scope_coverage.as_ref());
+        apply_grep_scope_telemetry(&mut result, file_scope, ctx.metrics, None);
+        apply_grep_scope_coverage(&mut result, scope_coverage);
         attach_trigram_query_timing(
             &mut result,
             search_start.elapsed(),
@@ -3721,7 +3811,7 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
         Some(expand_compiled_token_regex_for_scope(
             &compiled,
             &index,
-            &file_scope,
+            file_scope,
             token_regex_strategy_override(args),
         ))
     } else {
@@ -3738,7 +3828,7 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
     let (file_scores, token_search_telemetry) = if skip_token_scoring {
         (HashMap::new(), TokenSearchTelemetry::default())
     } else {
-        score_normal_token_search(execution_terms, &index, &grep_params, &file_scope)
+        score_normal_token_search(execution_terms, &index, &grep_params, file_scope)
     };
     let posting_score_duration = if skip_token_scoring {
         Duration::ZERO
@@ -3808,10 +3898,11 @@ fn search_grep(ctx: &HandlerContext, args: &Value) -> ToolCallResult {
     inject_grep_ext_hint(&mut result, &parsed.ext_filter, ctx);
 
     if parsed.invert {
-        result = apply_invert(result, &index, &grep_params, &file_scope);
+        result = apply_invert(result, &index, &grep_params, file_scope);
     }
-    apply_grep_scope_telemetry(&mut result, &file_scope, ctx.metrics);
-    apply_grep_scope_coverage(&mut result, scope_coverage.as_ref());
+    let cache_lookup_duration = extension_scope.as_ref().and_then(|(_, duration)| *duration);
+    apply_grep_scope_telemetry(&mut result, file_scope, ctx.metrics, cache_lookup_duration);
+    apply_grep_scope_coverage(&mut result, scope_coverage);
     result
 }
 

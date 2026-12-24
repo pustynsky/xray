@@ -177,6 +177,11 @@
   rebuild cannot overwrite a newer index or its cache
   ([#550](https://github.com/pustynsky/xray/issues/550)).
 
+- **Speed up repeated extension-scoped exact-token searches.** The server
+  reuses file membership and coverage for the most recent eligible extension
+  scope until either index changes. Results and coverage warnings are unchanged
+  ([#397](https://github.com/pustynsky/xray/issues/397)).
+
 - **Avoid full substring-index rebuilds after small saves.** Watcher updates and
   `xray_edit` keep the index ready when only occurrences change. Small vocabulary
   changes are searchable immediately, including by `lineRegex`. Substring searches

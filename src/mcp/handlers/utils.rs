@@ -1372,6 +1372,7 @@ where
         // intended). Disarm the restore guard now that build succeeded.
         if let Ok(mut fi) = ctx.file_index.write() {
             *fi = Some(new_index);
+            ctx.file_index_generation.fetch_add(1, Ordering::Relaxed);
         }
         restore.armed = false;
         return Ok(());
