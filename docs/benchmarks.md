@@ -245,6 +245,52 @@ Measured via MCP `tools/call` JSON-RPC with index pre-loaded in RAM. No disk I/O
 > ¹ `rg` only provides flat text search — it cannot build a call tree. The 52s is for a single `rg` query; building a 3-level tree manually would require 3–7 sequential queries totaling 150–350 seconds.
 > ² For containsLine, `rg` only reads a single file (not the full repo), so the speedup is smaller.
 
+## TypeScript module resolution (#403)
+
+The ignored `typescript_modules_large_benchmark` test generates 100 projects
+with 100 TypeScript files per project and 20,000 imported call sites. It includes
+repeated export names, relative and wildcard path imports, barrel chains, and
+local controls. Compare two `cargo build --release --locked --offline --bin xray`
+binaries built with the same toolchain, features, and profile, on the same
+machine without other builds or benchmarks running:
+
+```powershell
+$env:XRAY_403_BASELINE = '<absolute path to the release binary before #403>'
+$env:XRAY_403_CANDIDATE = '<absolute path to the release binary with #403>'
+cargo test --locked --offline --test cache_snapshot_stdio typescript_modules_large_benchmark -- --ignored --nocapture
+```
+
+Each revision gets three fresh-process trials, with 100 warm-up requests
+and 1,000 sequential depth-one MCP requests per trial. The harness asserts
+the expected target and file before comparing timings. It reports p50/p95
+by direction for imported and local calls, startup and restart times,
+first-query latency before and after a synchronized edit, and persisted
+definition-index bytes. The baseline's empty imported edges are not comparable
+work: candidate import p95 must stay within 100 ms down / 250 ms up independently.
+Local p95 must stay within 1.20x baseline plus 2 ms, and the persisted index
+within 1.25x baseline, in all three trials.
+
+Observed on Windows x64 (Xeon Platinum 8573C, 16 logical processors,
+rustc 1.99.1; baseline `557aa85775a0e00a576a127db486672af2f89710`).
+These are ranges over the three release trials; all paired budgets passed.
+
+| Metric | Baseline | TypeScript module resolver |
+|---|---:|---:|
+| Imported DOWN p95 | No edge | 2.055–2.377 ms |
+| Imported UP p95 | No edge | 3.114–4.587 ms |
+| Local DOWN p95 | 1.810–2.250 ms | 2.095–3.560 ms |
+| Local UP p95 | 2.611–3.125 ms | 3.006–4.375 ms |
+| Cold build to ready | 540–699 ms | 985–2,691 ms |
+| First query after build | 105–159 ms | 130–296 ms |
+| Restart to ready | 189–452 ms | 400–1,186 ms |
+| First query after restart | 105–401 ms | 131–367 ms |
+| First query after edit | 1.385–2.431 ms (no imported edge) | 28.349–48.501 ms |
+| Persisted definition index | 3,628,884–3,633,512 B | 3,599,502–3,605,661 B |
+
+The v21 cache stores TypeScript facts and their indexed-file fingerprints in a
+compressed section; it keeps the resolved call graph in memory and reconstructs
+it on demand after load or invalidation.
+
 ## Performance summary by search mode
 
 | Mode                               | Latency (MCP, in-memory) | Speedup vs rg        | Notes                                                      |

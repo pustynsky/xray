@@ -8,6 +8,8 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
+use crate::definitions::typescript_modules::{ImportKind, ImportResolution, ResolutionReason};
+
 use crate::mcp::protocol::ToolCallResult;
 use crate::ContentIndex;
 use crate::definitions::{
@@ -178,6 +180,8 @@ fn unresolved_call_scope(
         || unresolved_reasons.contains_key("unindexed_rust_nested_callable"))
     {
         "eligibleRustCallersAndTraversedGraph"
+    } else if direction == "up" && unresolved_reasons.keys().any(|reason| reason.starts_with("typescript_")) {
+        "matchingTypeScriptImportsAndTraversedGraph"
     } else {
         "traversedGraph"
     }
@@ -194,19 +198,13 @@ fn attach_unresolved_call_status(
     let total: usize = unresolved_reasons.values().sum();
     output["summary"]["unresolvedCallSites"] = json!(total);
     output["summary"]["unresolvedCallReasons"] = json!(unresolved_reasons);
-    let scope = if unresolved_reasons.contains_key("unexpanded_rust_macro")
-        || unresolved_reasons.contains_key("rust_call_analysis_limit")
-        || unresolved_reasons.contains_key("unindexed_rust_nested_callable")
-    {
-        let direction = output["query"]["direction"].as_str().expect("Rust call graph output has a direction");
-        unresolved_call_scope(direction, unresolved_reasons)
-    } else {
-        "traversedGraph"
-    };
+    let direction = output["query"]["direction"].as_str().unwrap_or("");
+    let scope = unresolved_call_scope(direction, unresolved_reasons);
     output["summary"]["unresolvedCallSitesScope"] = json!(scope);
 
     result_status["status"] = json!("partial");
     result_status["complete"] = json!(false);
+    result_status["safeForExactSemantics"] = json!(false);
     result_status["safeForExhaustiveClaims"] = json!(false);
     result_status["totalKnown"] = json!(false);
     if let Some(reasons) = result_status["reasons"].as_array_mut() {
@@ -225,6 +223,58 @@ fn attach_unresolved_call_status(
     resolution.insert("exact".to_string(), json!(false));
     resolution.insert("allCallsResolved".to_string(), json!(false));
     resolution.insert("allStaticTargetsUnique".to_string(), json!(false));
+}
+
+fn append_typescript_diagnostics(
+    output: &mut Value,
+    index: &DefinitionIndex,
+    sites: &HashSet<(u32, usize)>,
+) {
+    if sites.is_empty() || index.typescript_inputs.is_empty() { return; }
+    let graph = index.typescript_import_graph();
+    let mut items: Vec<_> = sites.iter().filter_map(|&(caller, ordinal)| {
+        let ImportResolution::Partial { reason, candidates, total_candidates, .. } =
+            graph.by_site.get(&(caller, ordinal))?.as_ref() else { return None };
+        let call = index.method_calls.get(&caller)?.get(ordinal)?;
+        let CallSiteKind::TypeScriptModuleCall { binding, member } = call.call_kind else { return None };
+        let fact = index.typescript_import_fact(caller, binding)?;
+        let file = &index.files[index.definitions[caller as usize].file_id as usize];
+        Some((file, call.line, ordinal, fact, member, call, reason, candidates, total_candidates))
+    }).collect();
+    if items.is_empty() { return; }
+    items.sort_unstable_by_key(|&(file, line, ordinal, fact, _, _, _, _, _)| {
+        (file, line, ordinal, &fact.module, &fact.name)
+    });
+    let total = items.len();
+    let items: Vec<_> = items.into_iter().take(16).map(|(file, line, _, fact, member, call, reason, candidates, total_candidates)| {
+        json!({
+            "file": typescript_relative_path(index, file),
+            "line": line,
+            "module": fact.module,
+            "importedName": if member { &call.method_name } else { &fact.name },
+            "resolution": {
+                "status": if *reason == ResolutionReason::Ambiguous { "ambiguous" } else { "unresolved" },
+                "reason": reason.code(),
+                "candidates": candidates,
+                "totalCandidates": total_candidates,
+                "candidatesTruncated": candidates.len() < *total_candidates,
+            },
+        })
+    }).collect();
+    output["typescriptModuleDiagnostics"] = json!({
+        "items": items, "total": total, "truncated": items.len() < total,
+    });
+}
+
+fn typescript_relative_path(index: &DefinitionIndex, file: &str) -> String {
+    let path = Path::new(file);
+    let root = Path::new(&index.root);
+    if let Ok(relative) = path.strip_prefix(root) {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+    let key = crate::path_identity_key(path);
+    let root_key = crate::path_identity_key(root);
+    key.strip_prefix(root_key).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
 
@@ -1838,6 +1888,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
             &mut result_status,
             &builder.unresolved_call_reasons,
         );
+        append_typescript_diagnostics(&mut output, &def_idx, &builder.unverified_member_sites);
         if ambiguous_references > 0 {
             result_status["status"] = json!("partial");
             result_status["complete"] = json!(false);
@@ -2015,6 +2066,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
             &mut result_status,
             &builder.unresolved_call_reasons,
         );
+        append_typescript_diagnostics(&mut output, &def_idx, &builder.unverified_member_sites);
         if ambiguous_edges > 0 {
             result_status["status"] = json!("partial");
             result_status["complete"] = json!(false);
@@ -2327,6 +2379,7 @@ fn handle_multi_method_callers(
                 method_result["callersDroppedPerLevel"] = json!(method_dropped);
             }
             if !builder.unresolved_call_reasons.is_empty() {
+                append_typescript_diagnostics(&mut method_result, &def_idx, &builder.unverified_member_sites);
                 let unresolved_total: usize = builder.unresolved_call_reasons.values().sum();
                 method_result["unresolvedCallSites"] = json!(unresolved_total);
                 method_result["unresolvedCallReasons"] = json!(&builder.unresolved_call_reasons);
@@ -2445,6 +2498,7 @@ fn handle_multi_method_callers(
                 method_result["callersDroppedPerLevel"] = json!(method_dropped);
             }
             if !builder.unresolved_call_reasons.is_empty() {
+                append_typescript_diagnostics(&mut method_result, &def_idx, &builder.unverified_member_sites);
                 let unresolved_total: usize = builder.unresolved_call_reasons.values().sum();
                 method_result["unresolvedCallSites"] = json!(unresolved_total);
                 method_result["unresolvedCallReasons"] = json!(&builder.unresolved_call_reasons);
@@ -3526,7 +3580,10 @@ fn verify_call_site_target_with_policy(
     let matching_calls: Vec<_> = call_sites
         .iter()
         .enumerate()
-        .filter(|(_, cs)| cs.line == call_line && cs.method_name.to_lowercase() == method_name_lower)
+        .filter(|(_, cs)| {
+            cs.line == call_line && cs.method_name.to_lowercase() == method_name_lower
+                && !matches!(cs.call_kind, CallSiteKind::TypeScriptModuleCall { .. })
+        })
         .collect();
 
     // If no call-site data found on this line, the content index matched a
@@ -3550,7 +3607,6 @@ fn verify_call_site_target_with_policy(
                         | CallSiteKind::TypeScriptAnalysisIncomplete
                         | CallSiteKind::TypeScriptDynamicCallableParameter
                         | CallSiteKind::TypeScriptUnresolvedLocal
-                        | CallSiteKind::TypeScriptImported
                         | CallSiteKind::TypeScriptUnknownGlobal
                 )
             });
@@ -4607,7 +4663,7 @@ impl CallerTreeBuilder<'_> {
                 }
                 fallback_postings.as_slice()
             }
-            None => return Vec::new(),
+            None => &[],
         };
 
         let mut parent_file_ids: Option<HashSet<u32>> = parent_class.and_then(|cls| {
@@ -4636,6 +4692,7 @@ impl CallerTreeBuilder<'_> {
             di: u32,
             file_path: String,
             call_sites: Vec<u32>,
+            has_import_edge: bool,
             ambiguous_call_sites: Vec<u32>,
             ambiguous_candidates: Vec<u32>,
         }
@@ -4658,6 +4715,146 @@ impl CallerTreeBuilder<'_> {
             collect_definition_locations(self.ctx.def_idx, method_lower)
         });
         let mut collection_capped = false;
+        if !self.ctx.def_idx.typescript_inputs.is_empty() {
+            let index = self.ctx.def_idx;
+            let imports = index.typescript_import_graph();
+            let eligible_file = |caller: u32| -> Option<&String> {
+                let file = index.files.get(index.definitions.get(caller as usize)?.file_id as usize)?;
+                (self.ctx.passes_file_filters(file)
+                    && (!self.ctx.production_only || !is_test_caller(index, caller, file))).then_some(file)
+            };
+            let targets = root_definition.as_slice();
+            let targets = if targets.is_empty() {
+                index.name_index.get(method_lower).map_or(&[][..], Vec::as_slice)
+            } else {
+                targets
+            };
+            let eligible_definition = |target: u32| {
+                let definition = &index.definitions[target as usize];
+                let file = &index.files[definition.file_id as usize];
+                self.ctx.passes_file_filters(file)
+                    && (!self.ctx.production_only || !excluded_from_production(definition, file))
+            };
+            let eligible_target = |target: u32| {
+                eligible_definition(target) && parent_class.is_none_or(|class| {
+                    index.definitions[target as usize].parent.as_deref()
+                        .is_some_and(|parent| parent.eq_ignore_ascii_case(class))
+                })
+            };
+            if let Some(sites) = imports.partial_by_name.get(method_lower) {
+                let typescript_targets: Vec<_> = targets.iter().copied().filter(|&target| {
+                    is_typescript_definition(index, target) && eligible_target(target)
+                }).collect();
+                let classes = |name: &str| {
+                    index.name_index.get(&name.to_lowercase()).into_iter().flatten().copied()
+                        .filter(|&id| is_typescript_definition(index, id) && eligible_definition(id)
+                            && index.definitions[id as usize].kind == DefinitionKind::Class)
+                        .collect::<Vec<_>>()
+                };
+                let named_classes: Vec<_> = parent_class.into_iter()
+                    .filter(|_| root_definition.is_none_or(|id| is_typescript_definition(index, id)))
+                    .flat_map(classes).collect();
+                let scoped_classes: Vec<_> = named_classes.iter().copied()
+                    .filter(|&id| root_definition.is_none_or(|root| {
+                        index.definitions[id as usize].file_id == index.definitions[root as usize].file_id
+                    })).collect();
+                // Indexed heritage names are a hint for diagnostics, not resolved ancestry.
+                let inherited_members: Vec<_> = index.name_index.get(method_lower).into_iter().flatten()
+                    .copied().filter(|&id| root_definition.is_none()
+                        && !scoped_classes.is_empty()
+                        && is_typescript_definition(index, id) && eligible_definition(id)
+                        && index.definitions[id as usize].parent.as_ref().is_some_and(|owner| {
+                            let owner_classes = classes(owner);
+                            owner_classes.len() == 1
+                                && index.definitions[owner_classes[0] as usize].file_id
+                                    == index.definitions[id as usize].file_id
+                                && scoped_classes.iter().any(|&class| {
+                                    index.definitions[class as usize].base_types.contains(owner)
+                                })
+                        })).collect();
+                for &(caller, ordinal) in sites {
+                    if eligible_file(caller).is_none() { continue; }
+                    let Some(ImportResolution::Partial { reason, receiver, .. }) =
+                        imports.by_site.get(&(caller, ordinal)).map(AsRef::as_ref)
+                    else { continue };
+                    if parent_class.is_some() {
+                        if scoped_classes.is_empty() && typescript_targets.is_empty() { continue; }
+                        let call = &index.method_calls[&caller][ordinal];
+                        let CallSiteKind::TypeScriptModuleCall { binding, member: true } = call.call_kind
+                        else { continue };
+                        let Some(fact) = index.typescript_import_fact(caller, binding) else { continue };
+                        if fact.kind == ImportKind::Namespace || *reason == ResolutionReason::TypeOnly {
+                            continue;
+                        }
+                        let declared = typescript_targets.iter().map(|&id| &index.definitions[id as usize])
+                            .filter(|def| def.name == call.method_name);
+                        let inherited = inherited_members.iter().map(|&id| &index.definitions[id as usize])
+                            .filter(|def| def.name == call.method_name);
+                        let is_static = |def: &DefinitionEntry| def.modifiers.iter().any(|m| m == "static");
+                        let receiver_matches = receiver.as_ref().is_some_and(|evidence| {
+                            let can_be_static = declared.clone().chain(inherited.clone()).any(is_static)
+                                || (typescript_targets.is_empty() && inherited_members.is_empty());
+                            let matches_class = can_be_static && evidence.classes.iter()
+                                .any(|id| scoped_classes.contains(id));
+                            let matches_owner = named_classes.len() == 1 && scoped_classes.len() == 1
+                                && declared.clone().any(is_static)
+                                && evidence.classes.iter().any(|&id| {
+                                    index.definitions[id as usize].base_types
+                                        .contains(&index.definitions[scoped_classes[0] as usize].name)
+                                });
+                            let matches_instance = evidence.may_be_instance
+                                && declared.clone().chain(inherited.clone()).any(|def| !is_static(def));
+                            matches_class || matches_owner || matches_instance
+                        });
+                        let unresolved_matches = receiver.as_ref().is_none_or(|evidence| evidence.incomplete)
+                            && (declared.chain(inherited).next().is_some()
+                                || (typescript_targets.is_empty() && inherited_members.is_empty()))
+                            && scoped_classes.iter().any(|&id| {
+                                let name = &index.definitions[id as usize].name;
+                                (fact.kind == ImportKind::Named && fact.name == *name)
+                                    || call.receiver_type.as_ref().is_some_and(|receiver_type| {
+                                        receiver_type != &fact.local && receiver_type == name
+                                    })
+                            });
+                        if !receiver_matches && !unresolved_matches {
+                            continue;
+                        }
+                    } else if !targets.is_empty() && typescript_targets.is_empty() {
+                        continue;
+                    }
+                    if self.unverified_member_sites.insert((caller, ordinal)) {
+                        *self.unresolved_call_reasons.entry(reason.code().to_string()).or_default() += 1;
+                    }
+                }
+            }
+            'targets: for target in targets {
+                if !eligible_target(*target) { continue; }
+                let Some(sites) = imports.by_target.get(target) else { continue };
+                for &(caller, ordinal) in sites {
+                    let Some(file) = eligible_file(caller) else { continue };
+                    let line = index.method_calls[&caller][ordinal].line;
+                    if let Some(existing) = caller_map.get_mut(&caller) {
+                        if !existing.call_sites.contains(&line) {
+                            existing.call_sites.push(line);
+                        }
+                    } else if caller_map.len() < collection_limit {
+                        let def = &index.definitions[caller as usize];
+                        caller_order.push(caller);
+                        caller_map.insert(caller, CallerInfo {
+                            name: def.name.clone(), parent: def.parent.clone(),
+                            line: def.line_start, di: caller, file_path: file.clone(),
+                            call_sites: vec![line], has_import_edge: true, ambiguous_call_sites: Vec::new(),
+                            ambiguous_candidates: Vec::new(),
+                        });
+                    } else {
+                        collection_capped = true;
+                        break 'targets;
+                    }
+                }
+            }
+        } else if postings.is_empty() {
+            return Vec::new();
+        }
         for posting in postings {
             if caller_map.len() >= collection_limit { collection_capped = true; break; }
 
@@ -4847,6 +5044,7 @@ impl CallerTreeBuilder<'_> {
                         di: caller_di,
                         file_path: file_path.clone(),
                         call_sites: if is_ambiguous { Vec::new() } else { vec![line] },
+                        has_import_edge: false,
                         ambiguous_call_sites: if is_ambiguous { vec![line] } else { Vec::new() },
                         ambiguous_candidates,
                     });
@@ -5007,6 +5205,9 @@ impl CallerTreeBuilder<'_> {
                     );
                     node["nodeKind"] = json!("test");
                     node["isTest"] = json!(true);
+                    if info.has_import_edge {
+                        node["file"] = json!(typescript_relative_path(self.ctx.def_idx, &info.file_path));
+                    }
 
                     if self.ctx.include_body {
                         let caller_line_end = self.ctx.def_idx.definitions.get(info.di as usize)
@@ -5054,6 +5255,9 @@ impl CallerTreeBuilder<'_> {
                 &info.file_path,
                 sub_callers,
             );
+            if info.has_import_edge {
+                node["file"] = json!(typescript_relative_path(self.ctx.def_idx, &info.file_path));
+            }
 
             // Inject body if requested
             if self.ctx.include_body {
@@ -5564,6 +5768,20 @@ impl CalleeTreeBuilder<'_> {
             };
 
             for (call_ordinal, call) in call_sites.iter().enumerate() {
+                if matches!(call.call_kind, CallSiteKind::TypeScriptModuleCall { .. }) {
+                    let outcome = def_idx.typescript_import_graph().by_site.get(&(method_di, call_ordinal));
+                    let reason = match outcome.map(AsRef::as_ref) {
+                        Some(ImportResolution::Exact(_)) => None,
+                        Some(ImportResolution::Partial { reason, .. }) => Some(reason.code()),
+                        None => Some("typescript_module_facts_missing"),
+                    };
+                    if let Some(reason) = reason {
+                        if self.unverified_member_sites.insert((method_di, call_ordinal)) {
+                            *self.unresolved_call_reasons.entry(reason.to_string()).or_default() += 1;
+                        }
+                        continue;
+                    }
+                }
                 let partial = partial_receiver(def_idx, method_di, call_ordinal);
                 if matches!(partial, Some(PartialReceiver::Uncertain))
                     && self.unverified_member_sites.insert((method_di, call_ordinal))
@@ -5705,7 +5923,9 @@ impl CalleeTreeBuilder<'_> {
                     if let Some(ref parent) = callee_def.parent {
                         node["class"] = json!(parent);
                     }
-                    if let Some(fname) = Path::new(callee_file).file_name().and_then(|f| f.to_str()) {
+                    if matches!(call.call_kind, CallSiteKind::TypeScriptModuleCall { .. }) {
+                        node["file"] = json!(typescript_relative_path(def_idx, callee_file));
+                    } else if let Some(fname) = Path::new(callee_file).file_name().and_then(|f| f.to_str()) {
                         node["file"] = json!(fname);
                     }
                     if let Some(PartialReceiver::Typed(_, ty)) = partial {
@@ -5935,7 +6155,7 @@ fn call_site_kind_matches(call_kind: CallSiteKind, definition: &DefinitionEntry)
         }
         CallSiteKind::TypeScriptDynamicCallableParameter
         | CallSiteKind::TypeScriptUnresolvedLocal
-        | CallSiteKind::TypeScriptImported
+        | CallSiteKind::TypeScriptModuleCall { .. }
         | CallSiteKind::TypeScriptUnknownGlobal => false,
     }
 }
@@ -5963,6 +6183,18 @@ fn resolve_call_site_for_graph_with_evidence(
     policy: ResolutionPolicy,
     production_only: bool,
 ) -> (CSharpCallResolution, Vec<u32>) {
+    if matches!(call.call_kind, CallSiteKind::TypeScriptModuleCall { .. }) {
+        let targets = match def_idx.typescript_import_graph().by_site.get(&(caller_def_idx, call_ordinal))
+            .map(AsRef::as_ref)
+        {
+            Some(ImportResolution::Exact(target)) if !production_only || {
+                let def = &def_idx.definitions[*target as usize];
+                !excluded_from_production(def, &def_idx.files[def.file_id as usize])
+            } => vec![*target],
+            _ => Vec::new(),
+        };
+        return (CSharpCallResolution::Resolved(targets), Vec::new());
+    }
     let typed;
     let partial = partial_receiver(def_idx, caller_def_idx, call_ordinal);
     let call = match partial {
@@ -7498,7 +7730,7 @@ fn resolve_call_site_with_evidence(
         }
         CallSiteKind::TypeScriptDynamicCallableParameter
         | CallSiteKind::TypeScriptUnresolvedLocal
-        | CallSiteKind::TypeScriptImported
+        | CallSiteKind::TypeScriptModuleCall { .. }
         | CallSiteKind::TypeScriptUnknownGlobal => return CallSiteResolution::default(),
         CallSiteKind::TypeScriptAnalysisIncomplete => return CallSiteResolution::default(),
         _ => {}

@@ -341,7 +341,7 @@ fn test_find_def_index_meta_rejects_extension_mismatch() {
 
 #[test]
 fn test_definition_index_version_is_pinned() {
-    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 20);
+    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 21);
 }
 
 fn parser_reuse_save_cache(index: &DefinitionIndex, base: &std::path::Path, sharded: bool, sidecar: bool) {
@@ -430,14 +430,29 @@ fn test_def_index_format_version_correct_loads_ok() {
 
 #[test]
 fn test_typescript_lexical_call_kinds_survive_storage_roundtrip() {
-    use crate::definitions::{CallSite, CallSiteKind, DEFINITION_INDEX_VERSION};
+    use crate::definitions::{CallSite, CallSiteKind, DefinitionInputFingerprint, DefinitionKind};
+    use crate::definitions::typescript_modules::{ImportFact, ImportKind, ModuleFacts, ModuleInput};
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_string_lossy().to_string();
-    let mut index = DefinitionIndex::default();
-    index.format_version = DEFINITION_INDEX_VERSION;
-    index.root = root.clone();
+    let mut index = cache_467_definition_fixture(&root, 't', 1);
+    let source = tmp.path().join("caller.ts");
     index.extensions = vec!["ts".to_string()];
+    index.files[0] = source.to_string_lossy().to_string();
+    index.path_to_id = [(crate::path_identity_key(&source), 0)].into();
+    index.definitions[0].kind = DefinitionKind::Function;
+    index.typescript_inputs.insert(0, ModuleInput::Source(ModuleFacts {
+        imports: vec![ImportFact {
+            module: "./mod".into(),
+            local: "ns".into(),
+            name: "*".into(),
+            kind: ImportKind::Namespace,
+            type_only: false,
+        }],
+        exports: Vec::new(),
+    }));
+    index.input_fingerprints.insert(crate::definitions::definition_input_key(&source),
+        DefinitionInputFingerprint { size: 144, modified_nanos: 999, content_hash: [45; 32] });
     index.method_calls.insert(
         0,
         vec![
@@ -487,7 +502,7 @@ fn test_typescript_lexical_call_kinds_survive_storage_roundtrip() {
                 method_name: "imported".to_string(),
                 receiver_type: None,
                 line: 10,
-                call_kind: CallSiteKind::TypeScriptImported,
+                call_kind: CallSiteKind::TypeScriptModuleCall { binding: 0, member: true },
                 receiver_is_generic: false,
             },
             CallSite {
@@ -500,9 +515,11 @@ fn test_typescript_lexical_call_kinds_survive_storage_roundtrip() {
         ],
     );
 
-    let path = definition_index_path_for(&root, "ts", tmp.path());
-    crate::index::save_compressed(&path, &index, "test").unwrap();
+    save_definition_index(&index, tmp.path()).unwrap();
     let loaded = load_definition_index(&root, "ts", tmp.path()).unwrap();
+    assert_eq!(loaded.input_fingerprints, index.input_fingerprints);
+    let imported = loaded.typescript_import_fact(0, 0).unwrap();
+    assert_eq!((&*imported.module, &*imported.local, imported.kind), ("./mod", "ns", ImportKind::Namespace));
     let calls = &loaded.method_calls[&0];
     assert_eq!(
         calls[0].call_kind,
@@ -522,8 +539,15 @@ fn test_typescript_lexical_call_kinds_survive_storage_roundtrip() {
         CallSiteKind::TypeScriptDynamicCallableParameter
     );
     assert_eq!(calls[5].call_kind, CallSiteKind::TypeScriptUnresolvedLocal);
-    assert_eq!(calls[6].call_kind, CallSiteKind::TypeScriptImported);
+    assert_eq!(calls[6].call_kind, CallSiteKind::TypeScriptModuleCall { binding: 0, member: true });
     assert_eq!(calls[7].call_kind, CallSiteKind::TypeScriptUnknownGlobal);
+
+    index.method_calls.get_mut(&0).unwrap()[6].call_kind = CallSiteKind::TypeScriptModuleCall {
+        binding: 1, member: true,
+    };
+    save_definition_index(&index, tmp.path()).unwrap();
+    assert!(matches!(load_definition_index(&root, "ts", tmp.path()),
+        Err(crate::SearchError::IndexLoad { message, .. }) if message.contains("invalid import binding")));
 }
 
 #[test]
@@ -636,7 +660,7 @@ fn test_angular_template_source_variants_survive_storage_roundtrip() {
     assert_eq!(loaded.input_fingerprints, index.input_fingerprints);
     assert!(loaded.pending_definition_inputs.is_empty());
 
-    let rebuilt = DefinitionIndex::from_head_and_entries(index.build_head(), Vec::new());
+    let rebuilt = DefinitionIndex::from_head_and_entries(index.build_head(), Vec::new()).unwrap();
     assert_eq!(rebuilt.angular_components, index.angular_components);
     assert_eq!(rebuilt.selector_index, index.selector_index);
     assert_eq!(rebuilt.template_children, index.template_children);

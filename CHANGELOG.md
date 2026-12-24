@@ -98,6 +98,10 @@
   `INDEX_BUILDING` until both the definition and content indexes are ready.
   Check `xray_info` and retry the same request once both are ready (#609).
 
+- **Resolve local TypeScript imports in `xray_callers`.** Aliased, default,
+  and namespace calls follow relative paths, project path mappings, and barrel
+  re-exports to the original callable. Unresolved or ambiguous imports report
+  typed diagnostics rather than guessing a same-named target (#403).
 - **Faster, safer interface searches in `xray_callers`.** With `direction=up`,
   a widely implemented interface could take minutes to search or crash the
   server even at `depth=1`. The search now visits each interface once per

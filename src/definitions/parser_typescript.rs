@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::types::*;
+use super::typescript_modules::{ExportFact, ExportTarget, ImportFact, ImportKind, ModuleFacts};
 use super::tree_sitter_utils::{find_child_by_kind, find_descendant_by_kind, find_child_by_field, count_named_children, walk_code_stats, warn_ast_depth_exceeded_at, MAX_PARSE_SOURCE_BYTES, PARSE_TIMEOUT_MICROS, TYPESCRIPT_CODE_STATS_CONFIG};
 
 const MAX_TYPESCRIPT_AST_RECURSION_DEPTH: usize = 256;
@@ -31,7 +32,7 @@ fn parse_typescript_definitions_impl(
             limit = MAX_PARSE_SOURCE_BYTES,
             "skipping oversized TypeScript source"
         );
-        return ((Vec::new(), Vec::new(), Vec::new()), Vec::new());
+        return ((Vec::new(), Vec::new(), Vec::new()), Vec::new(), ModuleFacts::default());
     }
     // PARSE-001: bound parse wall-clock so a single pathological file cannot
     // pin a worker thread indefinitely.
@@ -46,7 +47,7 @@ fn parse_typescript_definitions_impl(
                 file_id = file_id,
                 "tree-sitter TS parse returned None (timeout or grammar error)"
             );
-            return ((Vec::new(), Vec::new(), Vec::new()), Vec::new());
+            return ((Vec::new(), Vec::new(), Vec::new()), Vec::new(), ModuleFacts::default());
         }
     };
 
@@ -162,7 +163,9 @@ fn parse_typescript_definitions_impl(
         code_stats_entries.push((def_local_idx, stats));
     }
 
-    ((defs, call_sites, code_stats_entries), angular_components)
+    let exports = collect_ts_exports(tree.root_node(), source, &lexical_model);
+    let facts = ModuleFacts { imports: lexical_model.imports, exports };
+    ((defs, call_sites, code_stats_entries), angular_components, facts)
 }
 
 fn extract_angular_component_record(
@@ -629,6 +632,27 @@ fn walk_typescript_node_collecting<'a>(
         }
         // For export_statement, walk into the child declaration
         "export_statement" => {
+            if has_ts_token(node, "default")
+                && let Some(value) = node.child_by_field_name("value")
+                && matches!(value.kind(), "function_expression" | "arrow_function" | "generator_function")
+            {
+                let idx = defs.len();
+                defs.push(DefinitionEntry {
+                    file_id,
+                    name: "default".to_string(),
+                    kind: DefinitionKind::Function,
+                    line_start: value.start_position().row as u32 + 1,
+                    line_end: value.end_position().row as u32 + 1,
+                    parent: parent_name.map(str::to_owned),
+                    signature: extract_params_text(value, source)
+                        .map(|params| build_function_signature("default", Some(&params), None, &[])),
+                    modifiers: vec!["export".to_string(), "default".to_string()],
+                    attributes: Vec::new(),
+                    base_types: Vec::new(),
+                });
+                method_nodes.push((idx, value));
+                return;
+            }
             for i in 0..node.child_count() {
                 if let Some(child) = node.child(i) {
                     walk_typescript_node_collecting(
@@ -1655,7 +1679,7 @@ enum TsBareCallBindingKind {
     LocalCallable { definition_line: u32 },
     DynamicCallableParameter,
     UnresolvedLocal,
-    Imported,
+    Imported { binding: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -1700,6 +1724,7 @@ struct TsLexicalModel<'tree> {
     callable_definitions: Vec<TsCallableDefinition<'tree>>,
     named_callable_nodes: std::collections::HashSet<usize>,
     analysis_incomplete: bool,
+    imports: Vec<ImportFact>,
 }
 
 impl<'tree> TsLexicalModel<'tree> {
@@ -1716,6 +1741,7 @@ impl<'tree> TsLexicalModel<'tree> {
             callable_definitions: Vec::new(),
             named_callable_nodes: std::collections::HashSet::new(),
             analysis_incomplete: false,
+            imports: Vec::new(),
         }
     }
 
@@ -1809,23 +1835,15 @@ impl<'tree> TsLexicalModel<'tree> {
                 CallSiteKind::TypeScriptDynamicCallableParameter
             }
             TsBareCallBindingKind::UnresolvedLocal => CallSiteKind::TypeScriptUnresolvedLocal,
-            TsBareCallBindingKind::Imported => CallSiteKind::TypeScriptImported,
+            TsBareCallBindingKind::Imported { binding } => {
+                CallSiteKind::TypeScriptModuleCall { binding, member: false }
+            }
         }
     }
 
     fn scope_for_node(&self, node: tree_sitter::Node, fallback: usize) -> usize {
         self.scope_by_node.get(&node.id()).copied().unwrap_or(fallback)
     }
-}
-
-fn ts_binding_name(node: tree_sitter::Node, source: &str) -> Option<String> {
-    if node.kind() == "identifier" {
-        return Some(node_text(node, source).to_string());
-    }
-    find_child_by_field(node, "pattern")
-        .or_else(|| find_child_by_field(node, "name"))
-        .or_else(|| find_child_by_field(node, "left"))
-        .and_then(|child| ts_binding_name(child, source))
 }
 
 fn collect_ts_binding_names(
@@ -1945,58 +1963,143 @@ fn register_ts_parameters(
     }
 }
 
-fn collect_ts_import_names(
-    node: tree_sitter::Node,
-    source: &str,
-    names: &mut Vec<String>,
-    depth: usize,
-    analysis_incomplete: &mut bool,
-) {
-    if depth > MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
-        warn_ast_depth_exceeded_at(
-            "typescript",
-            node,
-            MAX_TYPESCRIPT_AST_RECURSION_DEPTH,
-        );
-        *analysis_incomplete = true;
-        return;
-    }
-    match node.kind() {
-        "import_specifier" => {
-            if let Some(local) = find_child_by_field(node, "alias")
-                .or_else(|| find_child_by_field(node, "name"))
-                && let Some(name) = ts_binding_name(local, source)
-            {
-                names.push(name);
-            }
-            return;
-        }
-        "namespace_import" => {
-            let mut cursor = node.walk();
-            if let Some(identifier) = node
-                .named_children(&mut cursor)
-                .find(|child| child.kind() == "identifier")
-            {
-                names.push(node_text(identifier, source).to_string());
-            }
-            return;
-        }
-        "identifier" if node.parent().is_some_and(|parent| parent.kind() == "import_clause") => {
-            names.push(node_text(node, source).to_string());
-            return;
-        }
-        _ => {}
-    }
+fn has_ts_token(node: tree_sitter::Node, kind: &str) -> bool {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_ts_import_names(
-            child,
-            source,
-            names,
-            depth + 1,
-            analysis_incomplete,
-        );
+    node.children(&mut cursor).any(|child| child.kind() == kind)
+}
+
+fn ts_module_name<'a>(node: tree_sitter::Node, source: &'a str) -> &'a str {
+    let text = node_text(node, source);
+    if node.kind() == "string" {
+        text.get(1..text.len().saturating_sub(1)).unwrap_or("")
+    } else {
+        text
     }
+}
+
+fn collect_ts_imports(node: tree_sitter::Node, source: &str) -> Vec<ImportFact> {
+    let Some(clause) = find_child_by_kind(node, "import_clause") else { return Vec::new() };
+    let module = node.child_by_field_name("source")
+        .map_or("", |node| ts_module_name(node, source));
+    let type_only = has_ts_token(node, "type");
+    let binding = |local: &str, name: &str, kind, type_only| ImportFact {
+        module: module.to_owned(),
+        local: local.to_owned(),
+        name: name.to_owned(),
+        kind,
+        type_only,
+    };
+    let mut imports = Vec::new();
+    let mut cursor = clause.walk();
+    for child in clause.named_children(&mut cursor) {
+        match child.kind() {
+            "identifier" => imports.push(binding(
+                node_text(child, source), "default", ImportKind::Default, type_only,
+            )),
+            "namespace_import" => {
+                if let Some(local) = find_child_by_kind(child, "identifier") {
+                    imports.push(binding(node_text(local, source), "*", ImportKind::Namespace, type_only));
+                }
+            }
+            "named_imports" => {
+                let mut cursor = child.walk();
+                for spec in child.named_children(&mut cursor).filter(|node| node.kind() == "import_specifier") {
+                    if let Some(name) = spec.child_by_field_name("name") {
+                        let local = spec.child_by_field_name("alias").unwrap_or(name);
+                        imports.push(binding(
+                            node_text(local, source), ts_module_name(name, source),
+                            ImportKind::Named, type_only || has_ts_token(spec, "type"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    imports
+}
+
+fn collect_ts_exports(root: tree_sitter::Node, source: &str, model: &TsLexicalModel) -> Vec<ExportFact> {
+    let mut exports = Vec::new();
+    let local_export = |name: String| {
+        let line = model.scopes[0].bindings.get(&name).and_then(|binding| match binding.kind {
+            TsBareCallBindingKind::LocalCallable { definition_line }
+            | TsBareCallBindingKind::SameFile { definition_line } if binding.reassigned_at.is_empty() => {
+                Some(definition_line)
+            }
+            _ => None,
+        });
+        ExportTarget::Local { name, line }
+    };
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor).filter(|node| node.kind() == "export_statement") {
+        let module = statement.child_by_field_name("source").map(|node| ts_module_name(node, source));
+        let type_only = has_ts_token(statement, "type");
+        if let Some(clause) = find_child_by_kind(statement, "export_clause") {
+            let mut cursor = clause.walk();
+            for spec in clause.named_children(&mut cursor).filter(|node| node.kind() == "export_specifier") {
+                if let Some(local) = spec.child_by_field_name("name") {
+                    let name = ts_module_name(spec.child_by_field_name("alias").unwrap_or(local), source);
+                    let local = ts_module_name(local, source).to_owned();
+                    exports.push(ExportFact {
+                        name: name.to_owned(),
+                        target: match module {
+                            Some(module) => ExportTarget::Reexport { module: module.to_owned(), name: local },
+                            None => local_export(local),
+                        },
+                        type_only: type_only || has_ts_token(spec, "type"),
+                    });
+                }
+            }
+        } else if let Some(namespace) = find_child_by_kind(statement, "namespace_export") {
+            if let Some(name) = namespace.named_child(0) {
+                exports.push(ExportFact {
+                    name: ts_module_name(name, source).to_owned(),
+                    target: ExportTarget::Unsupported,
+                    type_only,
+                });
+            }
+        } else if let Some(module) = module {
+            if has_ts_token(statement, "*") {
+                exports.push(ExportFact {
+                    name: "*".to_string(), target: ExportTarget::Star(module.to_owned()), type_only,
+                });
+            }
+        } else if let Some(declaration) = statement.child_by_field_name("declaration") {
+            let is_default = has_ts_token(statement, "default");
+            let type_only = type_only || matches!(declaration.kind(), "interface_declaration" | "type_alias_declaration");
+            if let Some(name) = declaration.child_by_field_name("name") {
+                let name = node_text(name, source);
+                exports.push(ExportFact {
+                    name: if is_default { "default" } else { name }.to_owned(),
+                    target: local_export(name.to_owned()),
+                    type_only,
+                });
+            } else if matches!(declaration.kind(), "lexical_declaration" | "variable_declaration") {
+                let mut cursor = declaration.walk();
+                for variable in declaration.named_children(&mut cursor) {
+                    if let Some(pattern) = variable.child_by_field_name("name") {
+                        let mut names = Vec::new();
+                        collect_ts_binding_names(pattern, source, &mut names, 0, &mut false);
+                        exports.extend(names.into_iter().map(|name| ExportFact {
+                            name: name.clone(), target: local_export(name), type_only,
+                        }));
+                    }
+                }
+            }
+        } else if has_ts_token(statement, "default") {
+            let target = match statement.child_by_field_name("value") {
+                Some(value) if value.kind() == "identifier" => {
+                    local_export(node_text(value, source).to_owned())
+                }
+                Some(value) if matches!(value.kind(), "function_expression" | "arrow_function" | "generator_function") =>
+                    ExportTarget::Local { name: "default".to_string(), line: Some(value.start_position().row as u32 + 1) },
+                _ => ExportTarget::Unsupported,
+            };
+            exports.push(ExportFact { name: "default".to_string(), target, type_only });
+        }
+    }
+    exports
 }
 
 fn collect_ts_lexical_scopes<'tree>(
@@ -2165,16 +2268,10 @@ fn collect_ts_lexical_scopes<'tree>(
             return;
         }
         "import_statement" => {
-            let mut names = Vec::new();
-            collect_ts_import_names(
-                node,
-                source,
-                &mut names,
-                0,
-                &mut model.analysis_incomplete,
-            );
-            for name in names {
-                model.insert_binding(scope, name, TsBareCallBindingKind::Imported);
+            for fact in collect_ts_imports(node, source) {
+                let binding = model.imports.len() as u32;
+                model.insert_binding(scope, fact.local.clone(), TsBareCallBindingKind::Imported { binding });
+                model.imports.push(fact);
             }
             return;
         }
@@ -2601,7 +2698,9 @@ fn extract_ts_member_call(
         let has_known_type = field_types.contains_key(receiver_name)
             || receiver_name.chars().next().is_some_and(char::is_uppercase);
         match lexical_model.classify_bare_call(scope, receiver_name, member_node.start_byte()) {
-            CallSiteKind::TypeScriptImported => CallSiteKind::TypeScriptImported,
+            CallSiteKind::TypeScriptModuleCall { binding, .. } => {
+                CallSiteKind::TypeScriptModuleCall { binding, member: true }
+            }
             CallSiteKind::TypeScriptAnalysisIncomplete => {
                 CallSiteKind::TypeScriptAnalysisIncomplete
             }

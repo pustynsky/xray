@@ -1171,6 +1171,8 @@ fn test_definition_index_field_count_guard() {
         method_calls: HashMap::new(),
         code_stats: HashMap::new(),
         angular_components: HashMap::new(),
+        typescript_inputs: HashMap::new(),
+        typescript_graph: Default::default(),
         template_children: HashMap::new(),
 
         // ══════════════════════════════════════════════════════════════
@@ -1370,6 +1372,7 @@ fn test_retain_stable_prepared_inputs_propagates_template_conflict_to_source() {
         extension_methods: HashMap::new(),
         csharp_semantics: CSharpFileContribution::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: fingerprint.clone(),
     };
     let mut parsed_results = vec![
@@ -1436,6 +1439,7 @@ fn test_apply_parsed_result_new_file() {
         extension_methods: HashMap::new(),
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
 
     };
@@ -1479,6 +1483,7 @@ fn test_apply_parsed_result_existing_file_replaces_defs() {
         extension_methods: HashMap::new(),
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
     };
     super::incremental::apply_parsed_result(&mut index, result1);
@@ -1498,6 +1503,7 @@ fn test_apply_parsed_result_existing_file_replaces_defs() {
         extension_methods: HashMap::new(),
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
     };
     super::incremental::apply_parsed_result(&mut index, result2);
@@ -1533,6 +1539,7 @@ fn test_apply_parsed_result_merges_extension_methods() {
         extension_methods: ext_methods,
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
 
     };
@@ -1574,6 +1581,7 @@ fn test_apply_parsed_result_replaces_file_owned_extension_methods() {
         extension_methods,
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
     });
     assert!(index.extension_methods.contains_key("Capitalize"));
@@ -1586,6 +1594,7 @@ fn test_apply_parsed_result_replaces_file_owned_extension_methods() {
         extension_methods: HashMap::new(),
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
     });
     assert!(!index.extension_methods.contains_key("Capitalize"));
@@ -1622,6 +1631,7 @@ fn test_apply_parsed_result_remaps_file_id_in_all_defs() {
         extension_methods: HashMap::new(),
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
     };
 
@@ -1678,6 +1688,7 @@ fn test_apply_parsed_result_with_call_sites_and_code_stats() {
         extension_methods: HashMap::new(),
         csharp_semantics: Default::default(),
         angular_components: Vec::new(),
+        typescript_input: None,
         fingerprint: DefinitionInputFingerprint::default(),
 
     };

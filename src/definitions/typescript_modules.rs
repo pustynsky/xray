@@ -1,0 +1,683 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use super::{CallSiteKind, DefinitionIndex, DefinitionKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ImportKind {
+    Named,
+    Default,
+    Namespace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ImportFact {
+    pub module: String,
+    pub local: String,
+    pub name: String,
+    pub kind: ImportKind,
+    pub type_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum ExportTarget {
+    Local { name: String, line: Option<u32> },
+    Reexport { module: String, name: String },
+    Star(String),
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ExportFact {
+    pub name: String,
+    pub target: ExportTarget,
+    pub type_only: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub(crate) struct ModuleFacts {
+    pub imports: Vec<ImportFact>,
+    pub exports: Vec<ExportFact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum ModuleInput {
+    Source(ModuleFacts),
+    Config(Result<CompilerOptions, ConfigError>),
+}
+
+pub(crate) mod cache {
+    use std::io::Read;
+
+    use bincode::Options;
+    use lz4_flex::frame::{FrameDecoder, FrameEncoder};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _, ser::Error as _};
+
+    use super::ModuleInput;
+    use crate::definitions::DefinitionInputFingerprint;
+
+    pub(crate) type Input = (u32, ModuleInput, Option<DefinitionInputFingerprint>);
+
+    fn options() -> impl Options {
+        bincode::DefaultOptions::new().with_limit(2_000_000_000)
+    }
+
+    pub(crate) fn serialize<S: Serializer>(inputs: &[Input], serializer: S) -> Result<S::Ok, S::Error> {
+        if inputs.is_empty() {
+            return serializer.serialize_bytes(&[]);
+        }
+        let mut frame = FrameEncoder::new(Vec::new());
+        options().serialize_into(&mut frame, inputs).map_err(S::Error::custom)?;
+        let bytes = frame.finish().map_err(S::Error::custom)?;
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Input>, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut frame = FrameDecoder::new(bytes.as_slice());
+        let inputs = options().deserialize_from(&mut frame).map_err(D::Error::custom)?;
+        if frame.read(&mut [0]).map_err(D::Error::custom)? != 0 {
+            return Err(D::Error::custom("trailing TypeScript cache data"));
+        }
+        Ok(inputs)
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct CompilerOptions {
+    base_url: Option<String>,
+    paths: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum ConfigError {
+    Invalid,
+    Unsupported,
+}
+
+pub(crate) fn is_typescript_config(path: &Path) -> bool {
+    cfg!(feature = "lang-typescript")
+        && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            name.eq_ignore_ascii_case("tsconfig.json") || name.eq_ignore_ascii_case("jsconfig.json")
+        })
+}
+
+pub(crate) fn is_config_input(path: &Path, extensions: &[String]) -> bool {
+    is_typescript_config(path) && extensions.iter().any(|ext| {
+        ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx")
+    })
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ProjectConfig {
+    extends: Option<serde_json::Value>,
+    compiler_options: CompilerOptions,
+}
+
+pub(crate) fn config_input(source: &str) -> ModuleInput {
+    let parsed = jsonc(source).and_then(|json| {
+        serde_json::from_slice::<ProjectConfig>(&json).map_err(|_| ConfigError::Invalid)
+    }).and_then(|config| {
+        if config.extends.is_some() {
+            return Err(ConfigError::Unsupported);
+        }
+        let options = config.compiler_options;
+        if options.paths.iter().any(|(key, targets)| {
+            key.matches('*').count() > 1 || targets.iter().any(|target| {
+                target.matches('*').count() > 1 || (!key.contains('*') && target.contains('*'))
+            })
+        }) {
+            return Err(ConfigError::Invalid);
+        }
+        Ok(options)
+    });
+    ModuleInput::Config(parsed)
+}
+
+fn jsonc(source: &str) -> Result<Vec<u8>, ConfigError> {
+    let bytes = source.trim_start_matches('\u{feff}').as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut comma = None;
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        if in_string {
+            out.push(byte);
+            match byte {
+                b'\\' => {
+                    out.push(*bytes.get(i).ok_or(ConfigError::Invalid)?);
+                    i += 1;
+                }
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (byte, bytes.get(i)) {
+            (b'/', Some(b'/')) => {
+                i += 1;
+                while bytes.get(i).is_some_and(|&b| b != b'\r' && b != b'\n') {
+                    i += 1;
+                }
+                out.push(b' ');
+            }
+            (b'/', Some(b'*')) => {
+                let end = bytes[i + 1..].windows(2).position(|w| w == b"*/")
+                    .ok_or(ConfigError::Invalid)?;
+                i += end + 3;
+                out.push(b' ');
+            }
+            (b'}' | b']', _) => {
+                if let Some(position) = comma.take() {
+                    out[position] = b' ';
+                }
+                out.push(byte);
+            }
+            (b',', _) => {
+                comma = out.iter().rfind(|byte| !byte.is_ascii_whitespace())
+                    .filter(|&&byte| !matches!(byte, b'[' | b'{' | b':' | b','))
+                    .map(|_| out.len());
+                out.push(byte);
+            }
+            (b, _) if b.is_ascii_whitespace() => out.push(byte),
+            _ => {
+                comma = None;
+                in_string = byte == b'"';
+                out.push(byte);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolutionReason {
+    MissingModule,
+    UnsupportedModule,
+    OutsideWorkspace,
+    InvalidConfig,
+    UnsupportedConfig,
+    MissingExport,
+    UnsupportedExport,
+    TypeOnly,
+    Cycle,
+    Ambiguous,
+    Limit,
+}
+
+impl ResolutionReason {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::MissingModule => "typescript_module_not_found",
+            Self::UnsupportedModule => "typescript_module_unsupported",
+            Self::OutsideWorkspace => "typescript_module_outside_workspace",
+            Self::InvalidConfig => "typescript_config_invalid",
+            Self::UnsupportedConfig => "typescript_config_unsupported",
+            Self::MissingExport => "typescript_export_not_found",
+            Self::UnsupportedExport => "typescript_export_unsupported",
+            Self::TypeOnly => "typescript_type_only_binding",
+            Self::Cycle => "typescript_reexport_cycle",
+            Self::Ambiguous => "typescript_export_ambiguous",
+            Self::Limit => "typescript_resolution_limit",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ImportResolution {
+    Exact(u32),
+    Partial {
+        reason: ResolutionReason,
+        candidates: Vec<String>,
+        total_candidates: usize,
+        receiver: Option<ReceiverEvidence>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ReceiverEvidence {
+    pub classes: BTreeSet<u32>,
+    pub may_be_instance: bool,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ImportGraph {
+    pub by_site: HashMap<(u32, usize), Arc<ImportResolution>>,
+    pub by_target: HashMap<u32, Vec<(u32, usize)>>,
+    pub partial_by_name: HashMap<String, Vec<(u32, usize)>>,
+}
+
+impl DefinitionIndex {
+    pub(crate) fn typescript_import_graph(&self) -> &ImportGraph {
+        self.typescript_graph.get_or_init(|| Arc::new(ImportGraph::build(self)))
+    }
+
+    pub(crate) fn typescript_import_fact(&self, caller: u32, binding: u32) -> Option<&ImportFact> {
+        let file = self.definitions.get(caller as usize)?.file_id;
+        let ModuleInput::Source(facts) = self.typescript_inputs.get(&file)? else {
+            return None;
+        };
+        facts.imports.get(binding as usize)
+    }
+}
+
+impl ImportGraph {
+    fn build(index: &DefinitionIndex) -> Self {
+        let mut graph = Self::default();
+        let mut resolver = Resolver {
+            index,
+            root: crate::path_identity_key(Path::new(&index.root)),
+            config_by_directory: HashMap::new(),
+        };
+        for (&file, input) in &index.typescript_inputs {
+            let ModuleInput::Source(facts) = input else { continue };
+            if facts.imports.is_empty() { continue; }
+            let Some(definitions) = index.file_index.get(&file) else { continue };
+            let mut outcomes = HashMap::new();
+            for &caller in definitions {
+                let Some(calls) = index.method_calls.get(&caller) else { continue };
+                for (ordinal, call) in calls.iter().enumerate() {
+                    let CallSiteKind::TypeScriptModuleCall { binding, member } = call.call_kind else {
+                        continue;
+                    };
+                    let Some(fact) = facts.imports.get(binding as usize) else {
+                        tracing::warn!(file, binding, "Missing TypeScript import fact");
+                        continue;
+                    };
+                    let name = match (fact.kind, member) {
+                        (ImportKind::Namespace, true) => Some(call.method_name.as_str()),
+                        (ImportKind::Namespace, false) | (_, true) => None,
+                        (_, false) => Some(fact.name.as_str()),
+                    };
+                    let outcome = outcomes.entry((binding, name)).or_insert_with(|| {
+                        Arc::new(resolver.resolve_import(file, fact, name))
+                    });
+                    match outcome.as_ref() {
+                        ImportResolution::Exact(target) => {
+                            graph.by_target.entry(*target).or_default().push((caller, ordinal));
+                        }
+                        ImportResolution::Partial { .. } => {
+                            let written = call.method_name.to_lowercase();
+                            if let Some(name) = name.map(str::to_lowercase).filter(|name| *name != written) {
+                                graph.partial_by_name.entry(name).or_default().push((caller, ordinal));
+                            }
+                            graph.partial_by_name.entry(written).or_default().push((caller, ordinal));
+                        }
+                    }
+                    graph.by_site.insert((caller, ordinal), Arc::clone(outcome));
+                }
+            }
+        }
+        for sites in graph.by_target.values_mut().chain(graph.partial_by_name.values_mut()) {
+            sites.sort_unstable_by_key(|&(caller, ordinal)| {
+                let def = &index.definitions[caller as usize];
+                (&index.files[def.file_id as usize], def.line_start, ordinal, caller)
+            });
+        }
+        graph
+    }
+}
+
+struct Resolver<'a> {
+    index: &'a DefinitionIndex,
+    root: PathBuf,
+    config_by_directory: HashMap<PathBuf, Option<u32>>,
+}
+
+struct Failure {
+    reason: ResolutionReason,
+    candidates: BTreeSet<String>,
+}
+
+impl Failure {
+    fn new(reason: ResolutionReason, candidates: BTreeSet<String>) -> Self {
+        Self { reason, candidates }
+    }
+
+    fn resolution(self) -> ImportResolution {
+        self.receiver_resolution(None)
+    }
+
+    fn receiver_resolution(self, receiver: Option<ReceiverEvidence>) -> ImportResolution {
+        let total_candidates = self.candidates.len();
+        ImportResolution::Partial {
+            reason: self.reason,
+            candidates: self.candidates.into_iter().take(16).collect(),
+            total_candidates,
+            receiver,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExportSearch {
+    values: BTreeSet<(u32, String)>,
+    targets: BTreeSet<u32>,
+    type_only: BTreeSet<String>,
+    partial: Option<Failure>,
+    cycle: bool,
+}
+
+impl ExportSearch {
+    fn merge(&mut self, other: Self) {
+        self.values.extend(other.values);
+        self.targets.extend(other.targets);
+        self.type_only.extend(other.type_only);
+        self.cycle |= other.cycle;
+        if let Some(other) = other.partial {
+            if let Some(existing) = &mut self.partial {
+                existing.candidates.extend(other.candidates);
+            } else {
+                self.partial = Some(other);
+            }
+        }
+    }
+}
+
+impl Resolver<'_> {
+    fn resolve_import(&mut self, file: u32, fact: &ImportFact, name: Option<&str>) -> ImportResolution {
+        use ResolutionReason::*;
+        if fact.type_only {
+            return Failure::new(TypeOnly, BTreeSet::new()).resolution();
+        }
+        let file = match self.module(file, &fact.module) {
+            Ok(file) => file,
+            Err(error) => return error.resolution(),
+        };
+        let source = BTreeSet::from([self.relative(Path::new(&self.index.files[file as usize]))]);
+        if name.is_none() && fact.kind == ImportKind::Namespace {
+            return Failure::new(UnsupportedExport, source).resolution();
+        }
+        let mut remaining = 2048;
+        let result = self.search_export(file, name.unwrap_or(&fact.name), &mut HashSet::new(), &mut remaining);
+        let target_paths = || result.values.iter().map(|(file, _)| {
+            self.relative(Path::new(&self.index.files[*file as usize]))
+        });
+        if name.is_none() {
+            let mut candidates = if result.values.is_empty() { source } else { target_paths().collect() };
+            let mut receiver = ReceiverEvidence {
+                incomplete: result.values.is_empty() || result.partial.is_some(),
+                ..Default::default()
+            };
+            for (file, name) in result.values {
+                let class = self.index.file_index.get(&file).into_iter().flatten()
+                    .copied().find(|&id| {
+                        let def = &self.index.definitions[id as usize];
+                        def.kind == DefinitionKind::Class && def.parent.is_none() && def.name == name
+                    });
+                if let Some(class) = class {
+                    receiver.classes.insert(class);
+                } else {
+                    receiver.may_be_instance = true;
+                }
+            }
+            let reason = if let Some(failure) = result.partial {
+                candidates.extend(failure.candidates);
+                failure.reason
+            } else if receiver.incomplete && !result.type_only.is_empty() {
+                candidates = result.type_only;
+                TypeOnly
+            } else {
+                UnsupportedExport
+            };
+            return Failure::new(reason, candidates).receiver_resolution(Some(receiver));
+        }
+        if result.values.len() > 1 || result.targets.len() > 1 {
+            return Failure::new(Ambiguous, target_paths().collect()).resolution();
+        }
+        if let Some(mut failure) = result.partial {
+            failure.candidates.extend(target_paths());
+            return failure.resolution();
+        }
+        if let Some(&target) = result.targets.first() {
+            return ImportResolution::Exact(target);
+        }
+        if !result.values.is_empty() {
+            return Failure::new(UnsupportedExport, target_paths().collect()).resolution();
+        }
+        if !result.type_only.is_empty() {
+            return Failure::new(TypeOnly, result.type_only).resolution();
+        }
+        Failure::new(if result.cycle { Cycle } else { MissingExport }, source).resolution()
+    }
+
+    fn search_export(
+        &mut self,
+        file: u32,
+        name: &str,
+        active: &mut HashSet<(u32, String)>,
+        remaining: &mut usize,
+    ) -> ExportSearch {
+        let key = (file, name.to_owned());
+        if active.contains(&key) {
+            return ExportSearch { cycle: true, ..Default::default() };
+        }
+        if *remaining == 0 || active.len() >= 128 {
+            return ExportSearch {
+                partial: Some(Failure::new(ResolutionReason::Limit, BTreeSet::new())),
+                ..Default::default()
+            };
+        }
+        *remaining -= 1;
+        active.insert(key.clone());
+        let result = self.search_module_exports(file, name, active, remaining);
+        active.remove(&key);
+        result
+    }
+
+    fn search_module_exports(
+        &mut self,
+        file: u32,
+        name: &str,
+        active: &mut HashSet<(u32, String)>,
+        remaining: &mut usize,
+    ) -> ExportSearch {
+        let Some(ModuleInput::Source(facts)) = self.index.typescript_inputs.get(&file) else {
+            return ExportSearch::default();
+        };
+        let mut result = ExportSearch::default();
+        let mut explicit = false;
+        for export in facts.exports.iter().filter(|export| {
+            export.name == name && !matches!(export.target, ExportTarget::Star(_))
+        }) {
+            explicit = true;
+            if export.type_only {
+                result.type_only.insert(self.relative(Path::new(&self.index.files[file as usize])));
+                continue;
+            }
+            match &export.target {
+                ExportTarget::Local { name: local, line } => {
+                    if let Some(import) = facts.imports.iter().find(|import| import.local == *local) {
+                        if import.type_only {
+                            result.type_only.insert(self.relative(Path::new(&self.index.files[file as usize])));
+                        } else if import.kind == ImportKind::Namespace {
+                            result.values.insert((file, local.clone()));
+                        } else {
+                            result.merge(self.search_reexport(file, &import.module, &import.name, active, remaining));
+                        }
+                    } else {
+                        result.values.insert((file, local.clone()));
+                        if let Some(line) = line {
+                            let definitions = self.index.file_index.get(&file).into_iter().flatten();
+                            result.targets.extend(definitions.filter(|&&definition| {
+                                let def = &self.index.definitions[definition as usize];
+                                def.name == *local && def.parent.is_none() && def.line_start == *line
+                                    && (def.kind == DefinitionKind::Function
+                                        || def.kind == DefinitionKind::Variable
+                                            && def.modifiers.iter().any(|modifier| modifier == "callable"))
+                            }));
+                        }
+                    }
+                }
+                ExportTarget::Reexport { module, name } => {
+                    result.merge(self.search_reexport(file, module, name, active, remaining));
+                }
+                ExportTarget::Unsupported => {
+                    result.values.insert((file, export.name.clone()));
+                }
+                ExportTarget::Star(_) => unreachable!(),
+            }
+        }
+        if !explicit && name != "default" {
+            for export in &facts.exports {
+                if let ExportTarget::Star(module) = &export.target
+                    && !export.type_only
+                {
+                    result.merge(self.search_reexport(file, module, name, active, remaining));
+                }
+            }
+        }
+        result
+    }
+
+    fn search_reexport(
+        &mut self,
+        file: u32,
+        module: &str,
+        name: &str,
+        active: &mut HashSet<(u32, String)>,
+        remaining: &mut usize,
+    ) -> ExportSearch {
+        match self.module(file, module) {
+            Ok(target) => self.search_export(target, name, active, remaining),
+            Err(partial) => ExportSearch { partial: Some(partial), ..Default::default() },
+        }
+    }
+
+    fn module(&mut self, file: u32, module: &str) -> Result<u32, Failure> {
+        use ResolutionReason::*;
+        let directory = Path::new(&self.index.files[file as usize]).parent()
+            .expect("definition inputs have a parent");
+        let mut candidates = BTreeSet::new();
+        if module.starts_with("./") || module.starts_with("../") || matches!(module, "." | "..") {
+            return self.probe(directory, module, true, &mut candidates)?
+                .ok_or_else(|| Failure::new(MissingModule, candidates));
+        }
+        if module.is_empty() || module.contains([':', '\\']) || Path::new(module).is_absolute() {
+            return Err(Failure::new(UnsupportedModule, candidates));
+        }
+        if let Some(config) = self.nearest_config(directory) {
+            let config_path = Path::new(&self.index.files[config as usize]);
+            let Some(ModuleInput::Config(options)) = self.index.typescript_inputs.get(&config) else {
+                return Err(Failure::new(InvalidConfig, BTreeSet::from([self.relative(config_path)])));
+            };
+            let options = options.as_ref().map_err(|error| {
+                Failure::new(match error {
+                    ConfigError::Invalid => InvalidConfig,
+                    ConfigError::Unsupported => UnsupportedConfig,
+                }, BTreeSet::from([self.relative(config_path)]))
+            })?;
+            let base = config_path.parent().expect("config inputs have a parent");
+            let base = options.base_url.as_ref().map_or_else(|| base.to_owned(), |url| base.join(url));
+            let matched = options.paths.get(module).map(|paths| (paths, None)).or_else(|| {
+                options.paths.iter().filter_map(|(pattern, targets)| {
+                    let (prefix, suffix) = pattern.split_once('*')?;
+                    let capture = module.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                    Some((prefix.len(), suffix.len(), targets, capture))
+                }).max_by_key(|(prefix, suffix, _, _)| (*prefix, *suffix))
+                    .map(|(_, _, targets, capture)| (targets, Some(capture)))
+            });
+            if let Some((targets, capture)) = matched {
+                for target in targets {
+                    let target = capture.map_or_else(|| target.clone(), |capture| target.replace('*', capture));
+                    if let Some(file) = self.probe(&base, &target, false, &mut candidates)? {
+                        return Ok(file);
+                    }
+                }
+                return Err(Failure::new(MissingModule, candidates));
+            }
+            if options.base_url.is_some() {
+                return self.probe(&base, module, false, &mut candidates)?
+                    .ok_or_else(|| Failure::new(MissingModule, candidates));
+            }
+        }
+        Err(Failure::new(UnsupportedModule, candidates))
+    }
+
+    fn nearest_config(&mut self, directory: &Path) -> Option<u32> {
+        let key = crate::path_identity_key(directory);
+        if let Some(&config) = self.config_by_directory.get(&key) {
+            return config;
+        }
+        let mut unknown = Vec::new();
+        let mut config = None;
+        for parent in key.ancestors().take_while(|path| path.starts_with(&self.root)) {
+            if let Some(&cached) = self.config_by_directory.get(parent) {
+                config = cached;
+                break;
+            }
+            unknown.push(parent.to_owned());
+            config = ["tsconfig.json", "jsconfig.json"].into_iter().find_map(|name| {
+                let file = self.index.path_to_id.get(&crate::path_identity_key(&parent.join(name)))?;
+                matches!(self.index.typescript_inputs.get(file), Some(ModuleInput::Config(_))).then_some(*file)
+            });
+            if config.is_some() { break; }
+        }
+        self.config_by_directory.extend(unknown.into_iter().map(|directory| (directory, config)));
+        config
+    }
+
+    fn probe(
+        &self, base: &Path, target: &str, relative_specifier: bool, candidates: &mut BTreeSet<String>,
+    ) -> Result<Option<u32>, Failure> {
+        let out_of_scope = |candidates: &mut BTreeSet<String>| {
+            Failure::new(ResolutionReason::OutsideWorkspace, std::mem::take(candidates))
+        };
+        let directory_only = target.ends_with(['/', '\\']) || relative_specifier
+            && matches!(target.rsplit(['/', '\\']).next(), Some("." | ".."));
+        let mut normalized = PathBuf::new();
+        for component in base.join(target).components() {
+            match component {
+                Component::ParentDir if !normalized.pop() => return Err(out_of_scope(candidates)),
+                Component::ParentDir | Component::CurDir => {}
+                other => normalized.push(other),
+            }
+        }
+        let mut paths = Vec::new();
+        let ext = normalized.extension().and_then(|ext| ext.to_str());
+        match (directory_only, ext) {
+            (true, _) => paths.extend(["index.ts", "index.tsx"].map(|name| normalized.join(name))),
+            (_, Some("ts" | "tsx")) => paths.push(normalized),
+            (_, Some("js" | "jsx")) => {
+                paths.push(normalized.with_extension("ts"));
+                paths.push(normalized.with_extension("tsx"));
+            }
+            _ => {
+                for ext in ["ts", "tsx"] {
+                    let mut suffixed = normalized.as_os_str().to_os_string();
+                    suffixed.push(format!(".{ext}"));
+                    paths.push(PathBuf::from(suffixed));
+                }
+                paths.extend(["index.ts", "index.tsx"].map(|name| normalized.join(name)));
+            }
+        }
+        for candidate in paths {
+            let key = crate::path_identity_key(&candidate);
+            if !key.starts_with(&self.root) {
+                return Err(out_of_scope(candidates));
+            }
+            candidates.insert(self.relative(&candidate));
+            if let Some(file) = self.index.path_to_id.get(&key)
+                && matches!(self.index.typescript_inputs.get(file), Some(ModuleInput::Source(_)))
+            {
+                return Ok(Some(*file));
+            }
+        }
+        Ok(None)
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        let path = crate::path_identity_key(path);
+        path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy().replace('\\', "/")
+    }
+}

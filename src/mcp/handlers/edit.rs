@@ -1524,7 +1524,7 @@ fn definition_path_eligibility(
     let Some(def_index) = &ctx.def_index else {
         return DefinitionPathEligibility::Ineligible;
     };
-    if crate::mcp::watcher::matches_extensions(path, &ctx.def_extensions) {
+    if crate::definitions::is_definition_source(path, &ctx.def_extensions) {
         return DefinitionPathEligibility::Eligible;
     }
     if !crate::mcp::watcher::is_angular_template_path(path) {
@@ -1603,6 +1603,7 @@ fn classify_for_sync_reindex(
         crate::mcp::watcher::matches_extensions(resolved, server_extensions);
     if !content_extension_matches
         && !crate::mcp::watcher::is_angular_template_path(resolved)
+        && !crate::definitions::typescript_modules::is_typescript_config(resolved)
     {
         return SyncReindexScope::Skip("extensionNotIndexed");
     }

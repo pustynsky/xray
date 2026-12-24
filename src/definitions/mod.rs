@@ -6,6 +6,7 @@
 pub(crate) const MAX_PARSE_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 mod types;
+pub(crate) mod typescript_modules;
 mod csharp_semantics;
 #[cfg(any(feature = "lang-csharp", feature = "lang-typescript", feature = "lang-rust", feature = "lang-xml"))]
 mod tree_sitter_utils;
@@ -443,10 +444,7 @@ fn walk_definition_sources(
             if is_inside_git_dir(path) {
                 return ignore::WalkState::Continue;
             }
-            let ext_match = path.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)));
-            if !ext_match {
+            if !is_definition_source(path, extensions) {
                 return ignore::WalkState::Continue;
             }
             let clean = clean_path(&path.to_string_lossy());
@@ -456,6 +454,13 @@ fn walk_definition_sources(
     });
 
     (crate::index::recover_mutex(all_files, "def-index"), walk_gaps.into_inner().unwrap())
+}
+
+pub(crate) fn is_definition_source(path: &Path, extensions: &[String]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        || typescript_modules::is_config_input(path, extensions)
 }
 
 /// Index a single file's parsed definitions into the DefinitionIndex.
@@ -1321,6 +1326,7 @@ fn merge_chunk_result(
         file_stats,
         file_csharp_semantics,
         file_angular_components,
+        typescript_input,
         file_fingerprint,
     ) in chunk_defs
     {
@@ -1340,6 +1346,9 @@ fn merge_chunk_result(
             definition_count,
             file_angular_components,
         );
+        if let Some(input) = typescript_input {
+            index.typescript_inputs.insert(file_id, input);
+        }
         if let Some(path) = index.files.get(file_id as usize) {
             let input_key = definition_input_key(Path::new(path));
             index.input_fingerprints.insert(input_key, file_fingerprint);
@@ -1499,6 +1508,7 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
                         let mut file_csharp_semantics = CSharpFileContribution::default();
                         #[cfg_attr(not(feature = "lang-typescript"), allow(unused_mut))]
                         let mut file_angular_components = Vec::new();
+                        let mut typescript_input = None;
                         let (file_defs, file_calls, file_stats) = match ext.to_lowercase().as_str() {
                             #[cfg(feature = "lang-csharp")]
                             "cs" => {
@@ -1514,13 +1524,14 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
                                         .expect("Error loading TypeScript grammar");
                                     p
                                 });
-                                let (parsed, components) =
+                                let (parsed, components, facts) =
                                     parser_typescript::parse_typescript_definitions_with_components(
                                         parser,
                                         &content,
                                         *file_id,
                                     );
                                 file_angular_components = components;
+                                typescript_input = Some(typescript_modules::ModuleInput::Source(facts));
                                 parsed
                             }
                             #[cfg(feature = "lang-typescript")]
@@ -1531,14 +1542,19 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
                                         .expect("Error loading TSX grammar");
                                     p
                                 });
-                                let (parsed, components) =
+                                let (parsed, components, facts) =
                                     parser_typescript::parse_typescript_definitions_with_components(
                                         parser,
                                         &content,
                                         *file_id,
                                     );
                                 file_angular_components = components;
+                                typescript_input = Some(typescript_modules::ModuleInput::Source(facts));
                                 parsed
+                            }
+                            "json" if typescript_modules::is_typescript_config(Path::new(file_path)) => {
+                                typescript_input = Some(typescript_modules::config_input(&content));
+                                (Vec::new(), Vec::new(), Vec::new())
                             }
                             "sql" => {
                                 let (defs, calls, stats) = parser_sql::parse_sql_definitions(&content, *file_id);
@@ -1558,7 +1574,10 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
                         };
                         parse_nanos.fetch_add(parse_start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
-                        if !file_defs.is_empty() {
+                        if file_defs.is_empty() {
+                            empty_files.push((*file_id, content_len));
+                        }
+                        if !file_defs.is_empty() || typescript_input.is_some() {
                             chunk_defs.push((
                                 *file_id,
                                 file_defs,
@@ -1566,10 +1585,9 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
                                 file_stats,
                                 file_csharp_semantics,
                                 file_angular_components,
+                                typescript_input,
                                 file_fingerprint,
                             ));
-                        } else {
-                            empty_files.push((*file_id, content_len));
                         }
                     }
 

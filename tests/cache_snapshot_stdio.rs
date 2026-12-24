@@ -6,10 +6,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
-#[allow(clippy::disallowed_methods, reason = "Process-level cache tests need the public executable and native creation flags")]
 fn command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xray"));
+    command_for(Path::new(env!("CARGO_BIN_EXE_xray")))
+}
+
+#[allow(clippy::disallowed_methods, reason = "Process-level cache tests need the public executable and native creation flags")]
+fn command_for(binary: &Path) -> Command {
+    let mut command = Command::new(binary);
     command.env("XRAY_CHECK_UPDATES", "0");
+    command.env_remove("GIT_OPTIONAL_LOCKS");
     command.stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -29,8 +34,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let temporary = tempfile::Builder::new().prefix("cache467-smoke-")
+    fn empty(prefix: &str, extensions: &str) -> Self {
+        let temporary = tempfile::Builder::new().prefix(prefix)
             .tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = fs::canonicalize(temporary.path()).unwrap();
         let cache_dir = dirs::data_local_dir().unwrap().join("xray");
@@ -38,8 +43,8 @@ impl Fixture {
         let root_text = root.to_string_lossy();
         let prefix = code_xray::extract_semantic_prefix(&root);
         let base_hash = code_xray::stable_hash(&[root_text.as_bytes()]) as u32;
-        let content_hash = code_xray::stable_hash(&[root_text.as_bytes(), b"rs"]) as u32;
-        let definition_hash = code_xray::stable_hash(&[root_text.as_bytes(), b"rs", b"definitions"]) as u32;
+        let content_hash = code_xray::stable_hash(&[root_text.as_bytes(), extensions.as_bytes()]) as u32;
+        let definition_hash = code_xray::stable_hash(&[root_text.as_bytes(), extensions.as_bytes(), b"definitions"]) as u32;
         let path = |hash, suffix| cache_dir.join(format!("{prefix}_{hash:08x}.{suffix}"));
         let content = path(content_hash, "word-search");
         let definitions = path(definition_hash, "code-structure");
@@ -56,7 +61,11 @@ impl Fixture {
         for file in &owned {
             assert!(!file.exists(), "fixture must not overwrite {}", file.display());
         }
-        let fixture = Self { _temporary: temporary, root, content, definitions, debug, owned };
+        Self { _temporary: temporary, root, content, definitions, debug, owned }
+    }
+
+    fn new() -> Self {
+        let fixture = Self::empty("cache467-smoke-", "rs");
         fs::write(fixture.root.join("alpha.rs"), "pub fn cache467alpha() {}\n").unwrap();
         fs::write(fixture.root.join("beta.rs"), "pub fn cache467beta() {}\n").unwrap();
         for subcommand in ["content-index", "def-index"] {
@@ -90,10 +99,13 @@ struct Server {
 
 impl Server {
     fn start(root: &Path, watch: bool) -> Self {
+        Self::start_with(root, watch, "rs", command())
+    }
+
+    fn start_with(root: &Path, watch: bool, extensions: &str, mut server_command: Command) -> Self {
         let stderr = fs::File::create(root.join("stderr.log")).unwrap();
-        let mut server_command = command();
         server_command.args(["serve", "--standalone", "--dir"]).arg(root)
-            .args(["--ext", "rs", "--definitions", "--debug-log"])
+            .args(["--ext", extensions, "--definitions", "--debug-log"])
             .env("XRAY_GUIDANCE_PREFIX", "0").current_dir(root)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
         if watch {
@@ -116,7 +128,614 @@ impl Server {
         writeln!(server.input, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
         server
     }
+}
 
+#[cfg(feature = "lang-typescript")]
+mod typescript {
+    use super::*;
+
+    fn put(fixture: &Fixture, relative: &str, source: &str) {
+        let path = fixture.root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+
+    fn callers(server: &mut Server, direction: &str, method: &str) -> Value {
+        server.call("xray_callers", json!({"method": [method], "direction": direction, "depth": 1}))
+    }
+
+    fn assert_edge(output: &Value, method: &str, file: &str) {
+        let tree = output["callTree"].as_array().unwrap_or_else(|| panic!("{output}"));
+        assert_eq!(tree.len(), 1, "{output}");
+        assert_eq!(tree[0]["method"], method, "{output}");
+        assert_eq!(tree[0]["file"], file, "{output}");
+    }
+
+    fn assert_import_failure(output: &Value, reason: &str, candidates: &[&str]) {
+        assert_eq!(output["callTree"], json!([]), "{output}");
+        assert_eq!(output["resultStatus"]["status"], "partial", "{output}");
+        assert_eq!(output["resultStatus"]["safeForExactSemantics"], false, "{output}");
+        assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false, "{output}");
+        let diagnostic = &output["typescriptModuleDiagnostics"]["items"][0];
+        assert_eq!(diagnostic["resolution"]["reason"], reason, "{output}");
+        assert_eq!(diagnostic["resolution"]["candidates"], json!(candidates), "{output}");
+    }
+
+    #[test]
+    fn typescript_modules_resolve_the_public_callers_matrix() {
+        let fixture = Fixture::empty("ts403-matrix-", "ts,tsx");
+        for (file, source) in [
+            ("a.ts", "export function create() {}\nexport function unique() {}\nexport default function actual() {}\n"),
+            ("b.ts", "export function create() {}\nexport function make() {}\n"),
+            ("ui.tsx", "export function screen() {}\n"),
+            ("directory/index.ts", "export function fromIndex() {}\n"),
+            ("pick.ts", "export function preferred() {}\n"),
+            ("pick/index.ts", "export function preferred() {}\n"),
+            ("barrel.ts", "export { create as fromA, unique } from './a';\n"),
+            ("bridge.ts", "export * from './barrel';\nexport { unique } from './a';\n"),
+            ("diamond.ts", "export * from './barrel';\nexport * from './bridge';\n"),
+            ("conflict.ts", "export * from './a';\nexport * from './b';\n"),
+            ("cycle-a.ts", "export * from './cycle-b';\n"),
+            ("cycle-b.ts", "export * from './cycle-a';\nexport * from './barrel';\n"),
+            ("pure-a.ts", "export * from './pure-b';\n"),
+            ("pure-b.ts", "export * from './pure-a';\n"),
+            ("type-barrel.ts", "export type { create } from './a';\n"),
+            ("star-default.ts", "export * from './a';\n"),
+            ("arrow.ts", "const fn = () => {};\nexport { fn as exposed };\n"),
+            ("anonymous.ts", "export default () => {};\n"),
+            ("tsconfig.json", "{ // configuration is data\n\"compilerOptions\":{\"baseUrl\":\".\", \"paths\":{\"@lib/*\":[\"absent/*\",\"*\"], \"@lib/alias\":[\"b\"]},},}\n"),
+            ("nested/jsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"*\"]}}}\n"),
+            ("nested/a.ts", "export function create() {}\n"),
+            ("nested/caller.ts", "import { create } from '@lib/a';\nexport function nearestCase() { create(); }\n"),
+            ("invalid/tsconfig.json", "{\"compilerOptions\":{\"paths\":[]}}\n"),
+            ("invalid/caller.ts", "import { create } from '@lib/a';\nexport function invalidCase() { create(); }\n"),
+            ("consumer.ts", concat!(
+                "import { create as make, unique as differently } from './a';\n",
+                "import chosen from './a';\nimport * as ns from './a';\n",
+                "import { screen } from './ui.js';\nimport { fromIndex } from './directory';\n",
+                "import { preferred } from './pick';\nimport { fromA } from './barrel';\n",
+                "import { unique as viaDiamond } from './diamond';\n",
+                "import { create as mapped } from '@lib/a';\n",
+                "import { create as exactMapped } from '@lib/alias';\n",
+                "import { create as baseOnly } from 'a';\n",
+                "import type { create as wholeType } from './a';\n",
+                "import { type create as inlineType } from './a';\n",
+                "import { create as reexportedType } from './type-barrel';\n",
+                "import { create as conflicted } from './conflict';\n",
+                "import { fromA as cyclic } from './cycle-a';\n",
+                "import { create as noExit } from './pure-a';\n",
+                "import { create as unknown } from 'runtime:external';\n",
+                "import defaultFromStar from './star-default';\n",
+                "import { exposed } from './arrow';\nimport anon from './anonymous';\n",
+                "export function aliasCase() { make(); }\nexport function upCase() { differently(); }\n",
+                "export function defaultCase() { chosen(); }\nexport function namespaceCase() { ns.create(); }\n",
+                "export function extensionCase() { screen(); }\nexport function indexCase() { fromIndex(); }\n",
+                "export function fileBeforeIndexCase() { preferred(); }\nexport function barrelCase() { fromA(); }\n",
+                "export function diamondCase() { viaDiamond(); }\nexport function mappedCase() { mapped(); }\n",
+                "export function exactMappingCase() { exactMapped(); }\nexport function baseCase() { baseOnly(); }\n",
+                "export function wholeTypeCase() { wholeType(); }\nexport function inlineTypeCase() { inlineType(); }\n",
+                "export function typeBarrelCase() { reexportedType(); }\n",
+                "export function conflictCase() { conflicted(); }\nexport function cycleExitCase() { cyclic(); }\n",
+                "export function cycleCase() { noExit(); }\nexport function unsupportedCase() { unknown(); }\n",
+                "export function defaultStarCase() { defaultFromStar(); }\nexport function arrowCase() { exposed(); }\n",
+                "export function anonymousCase() { anon(); }\n",
+                "export function shadowCase() { const make = () => {}; make(); }\n",
+            )),
+        ] {
+            put(&fixture, file, source);
+        }
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        for (method, target, file) in [
+            ("aliasCase", "create", "a.ts"),
+            ("defaultCase", "actual", "a.ts"),
+            ("namespaceCase", "create", "a.ts"),
+            ("extensionCase", "screen", "ui.tsx"),
+            ("indexCase", "fromIndex", "directory/index.ts"),
+            ("fileBeforeIndexCase", "preferred", "pick.ts"),
+            ("barrelCase", "create", "a.ts"),
+            ("diamondCase", "unique", "a.ts"),
+            ("mappedCase", "create", "a.ts"),
+            ("exactMappingCase", "create", "b.ts"),
+            ("nearestCase", "create", "nested/a.ts"),
+            ("baseCase", "create", "a.ts"),
+            ("cycleExitCase", "create", "a.ts"),
+            ("arrowCase", "fn", "arrow.ts"),
+            ("anonymousCase", "default", "anonymous.ts"),
+            ("shadowCase", "make", "consumer.ts"),
+        ] {
+            let output = callers(&mut server, "down", method);
+            assert_edge(&output, target, file);
+            assert!(output.get("typescriptModuleDiagnostics").is_none(), "{output}");
+        }
+        let output = callers(&mut server, "up", "unique");
+        let mut names: Vec<_> = output["callTree"].as_array().unwrap().iter()
+            .map(|node| node["method"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["diamondCase", "upCase"], "{output}");
+        for (method, reason, candidates) in [
+            ("wholeTypeCase", "typescript_type_only_binding", &[][..]),
+            ("inlineTypeCase", "typescript_type_only_binding", &[][..]),
+            ("typeBarrelCase", "typescript_type_only_binding", &["type-barrel.ts"][..]),
+            ("conflictCase", "typescript_export_ambiguous", &["a.ts", "b.ts"][..]),
+            ("cycleCase", "typescript_reexport_cycle", &["pure-a.ts"][..]),
+            ("unsupportedCase", "typescript_module_unsupported", &[][..]),
+            ("defaultStarCase", "typescript_export_not_found", &["star-default.ts"][..]),
+            ("invalidCase", "typescript_config_invalid", &["invalid/tsconfig.json"][..]),
+        ] {
+            let output = callers(&mut server, "down", method);
+            assert_import_failure(&output, reason, candidates);
+        }
+        let batch = server.call("xray_callers", json!({
+            "method": ["aliasCase", "conflictCase"], "direction": "down", "depth": 1,
+        }));
+        assert_eq!(batch["resultStatus"]["status"], "partial", "{batch}");
+        let results = batch["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "{batch}");
+        let ambiguous = results.iter().find(|row| row["method"] == "conflictCase").unwrap();
+        assert_eq!(ambiguous["typescriptModuleDiagnostics"]["items"][0]["resolution"]["status"], "ambiguous");
+    }
+
+    #[test]
+    fn typescript_modules_respect_directory_intent_and_mapping_precedence() {
+        let fixture = Fixture::empty("ts403-precedence-", "ts");
+        for (file, source) in [
+            ("project.ts", "export function fromSibling() {}\nexport { fromSibling as fromFolder };\n"),
+            ("project/index.ts", "export function fromFolder() {}\n"),
+            ("project/dot.ts", "import { fromFolder } from '.';\nexport function dot() { fromFolder(); }\n"),
+            ("project/sub/parent.ts", "import { fromFolder } from '..';\nexport function parent() { fromFolder(); }\n"),
+            ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"mapped":["./missing"],"blocked":["../shared","./mapped"],"mappedDot":["./project/."]}}}"#),
+            ("mapped.ts", "export function decoy() {}\n"),
+            ("consumer.ts", concat!(
+                "import { fromFolder } from './project/';\n",
+                "import { decoy as mapped } from 'mapped';\nimport { decoy as blocked } from 'blocked';\n",
+                "import { fromFolder as mappedDot } from 'mappedDot';\n",
+                "export function slash() { fromFolder(); }\n",
+                "export function exhausted() { mapped(); }\nexport function external() { blocked(); }\n",
+                "export function configuredDot() { mappedDot(); }\n",
+            )),
+        ] {
+            put(&fixture, file, source);
+        }
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let down = ["dot", "parent", "slash"].map(|name| callers(&mut server, "down", name));
+        let exhausted = callers(&mut server, "down", "exhausted");
+        let external = callers(&mut server, "down", "external");
+        assert!(down.iter().all(|result| result["callTree"][0]["file"] == "project/index.ts")
+            && exhausted["callTree"] == json!([]) && external["callTree"] == json!([]),
+            "directory results: {down:?}\nexhausted mapping: {exhausted}\nout-of-scope mapping: {external}");
+        for output in down {
+            assert_edge(&output, "fromFolder", "project/index.ts");
+        }
+        let up = callers(&mut server, "up", "fromFolder");
+        let mut callers_found: Vec<_> = up["callTree"].as_array().unwrap().iter()
+            .map(|node| node["method"].as_str().unwrap()).collect();
+        callers_found.sort_unstable();
+        assert_eq!(callers_found, ["dot", "parent", "slash"], "{up}");
+        assert_import_failure(&exhausted, "typescript_module_not_found",
+            &["missing.ts", "missing.tsx", "missing/index.ts", "missing/index.tsx"]);
+        assert_import_failure(&external, "typescript_module_outside_workspace", &[]);
+        assert_edge(&callers(&mut server, "down", "configuredDot"), "fromSibling", "project.ts");
+    }
+
+    #[test]
+    fn typescript_modules_report_uncertain_static_callers_to_the_imported_class() {
+        let fixture = Fixture::empty("ts403-static-", "ts");
+        put(&fixture, "service.ts", concat!(
+            "export default class Service { static create() {} }\n",
+            "export { Service };\n",
+        ));
+        put(&fixture, "barrel.ts", concat!(
+            "export { Service as Public } from './service';\n",
+            "export type { Service as TypeOnly } from './service';\n",
+        ));
+        put(&fixture, "callers.ts", concat!(
+            "import DefaultService, { Service, Service as Renamed } from './service';\n",
+            "import { Public, TypeOnly } from './barrel';\n",
+            "export function run() { Service.create(); Renamed.create(); DefaultService.create(); Public.create(); TypeOnly.create(); }\n",
+        ));
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let output = server.call("xray_callers", json!({
+            "method": ["create"], "class": "Service", "direction": "up", "depth": 1,
+        }));
+        assert_eq!(output["resultStatus"]["status"], "partial", "{output}");
+        assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false, "{output}");
+        assert_eq!(output["typescriptModuleDiagnostics"]["total"], 4, "{output}");
+        let diagnostics = output["typescriptModuleDiagnostics"]["items"].as_array().unwrap();
+        assert!(diagnostics.iter().all(|site| site["file"] == "callers.ts"
+            && site["resolution"]["reason"] == "typescript_export_unsupported"), "{output}");
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn typescript_modules_do_not_downgrade_unrelated_upward_queries() {
+        let fixture = Fixture::empty("ts403-scopes-", "cs,ts");
+        put(&fixture, "orders.cs", "class Orders {\npublic void Get() {}\npublic void Load() {\nthis.Get();\n}\n}\n");
+        put(&fixture, "service.ts", concat!(
+            "import * as net from 'package';\nexport function request() { net.get(); net.fetch(); }\n",
+            "export class Service {\nfetch() {}\nload() { this.fetch(); }\n}\n",
+        ));
+        put(&fixture, "ts-orders.ts", "export class Orders { static Get() {} }\n");
+        put(&fixture, "ts-orders-caller.ts", concat!(
+            "import { Orders } from './ts-orders';\n",
+            "export function readOrders() { Orders.Get(); }\n",
+        ));
+        let mut server = Server::start_with(&fixture.root, false, "cs,ts", command());
+        server.wait_ready();
+        let definitions = server.call("xray_definitions", json!({
+            "name": ["Get"], "exactNameOnly": true, "file": ["orders.cs"],
+        }));
+        let symbol_id = definitions["definitions"][0]["symbolId"].as_str().expect("C# callable symbolId");
+        let results = [
+            (json!({"method": ["Get"], "class": "Orders", "ext": ["cs"]}), "Load", "orders.cs"),
+            (json!({"targets": [{"symbolId": symbol_id}]}), "Load", "orders.cs"),
+            (json!({"method": ["fetch"], "class": "Service"}), "load", "service.ts"),
+        ].map(|(mut args, caller, file)| {
+            args["direction"] = json!("up");
+            args["depth"] = json!(1);
+            (server.call("xray_callers", args), caller, file)
+        });
+        for (output, caller, file) in results {
+            assert_edge(&output, caller, file);
+            assert_eq!(output["resultStatus"]["status"], "complete", "{output}");
+            assert!(output.get("typescriptModuleDiagnostics").is_none(), "{output}");
+        }
+        let mixed = server.call("xray_callers", json!({
+            "method": ["Get"], "class": "Orders", "direction": "up", "depth": 1,
+        }));
+        assert_edge(&mixed, "Load", "orders.cs");
+        assert_eq!(mixed["resultStatus"]["status"], "partial", "{mixed}");
+        assert_eq!(mixed["typescriptModuleDiagnostics"]["total"], 1, "{mixed}");
+        assert_eq!(mixed["typescriptModuleDiagnostics"]["items"][0]["file"], "ts-orders-caller.ts", "{mixed}");
+    }
+
+    #[test]
+    fn typescript_modules_preserve_partial_class_queries_for_unverified_receivers() {
+        let fixture = Fixture::empty("ts403-receivers-", "ts");
+        for (file, source) in [
+            ("logger.ts", "export class Logger { info() {} }\nexport const logger = new Logger();\n"),
+            ("app.ts", "import { logger } from './logger';\nexport function run() { logger.info(); }\n"),
+            ("service.ts", "export class Service { static create() {} }\n"),
+            ("other.ts", "export class Other { static create() {} }\n"),
+            ("decoy.ts", "import { Other as Service } from './other';\nexport function decoy() { Service.create(); }\n"),
+            ("configured/tsconfig.json", r#"{"extends":"unresolved","compilerOptions":{"paths":{"@app/*":["../*"]}}}"#),
+            ("configured/app.ts", "import { Service as S } from '@app/service';\nexport function configure() { S.create(); }\n"),
+            ("configured/opaque.ts", concat!(
+                "import { Unrelated as Service } from '@app/unknown';\n",
+                "export function opaque() { Service.create(); }\n",
+            )),
+            ("objects.ts", "export const object = { create() {} };\n"),
+            ("object_caller.ts", "import { object } from './objects';\nexport function callObject() { object.create(); }\n"),
+        ] {
+            put(&fixture, file, source);
+        }
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let logger = server.call("xray_callers", json!({
+            "method": ["info"], "class": "Logger", "direction": "up", "depth": 1,
+        }));
+        let service = server.call("xray_callers", json!({
+            "method": ["create"], "class": "Service", "direction": "up", "depth": 1,
+        }));
+        assert!(logger["resultStatus"]["status"] == "partial" && service["resultStatus"]["status"] == "partial",
+            "unverified instance: {logger}\nunresolved config: {service}");
+        for (result, file, reason) in [
+            (logger, "app.ts", "typescript_export_unsupported"),
+            (service, "configured/app.ts", "typescript_config_unsupported"),
+        ] {
+            assert_eq!(result["callTree"], json!([]), "{result}");
+            assert_eq!(result["resultStatus"]["safeForExhaustiveClaims"], false, "{result}");
+            assert_eq!(result["typescriptModuleDiagnostics"]["total"], 1, "{result}");
+            assert_eq!(result["typescriptModuleDiagnostics"]["items"][0]["file"], file, "{result}");
+            assert_eq!(result["typescriptModuleDiagnostics"]["items"][0]["resolution"]["reason"], reason, "{result}");
+        }
+    }
+
+    #[test]
+    fn typescript_modules_preserve_partial_class_queries_for_inherited_members() {
+        let fixture = Fixture::empty("ts403-inherited-", "ts");
+        for (file, source) in [
+            ("base.ts", "export class Base { static create() {} run() {} }\n"),
+            ("derived.ts", concat!(
+                "import { Base } from './base';\n",
+                "export class Derived extends Base {}\n",
+                "export const derived = new Derived();\n",
+            )),
+            ("other.ts", concat!(
+                "import { Base } from './base';\n",
+                "export class Other extends Base {}\n",
+            )),
+            ("unused.ts", "import { Base } from './base';\nexport class Unused extends Base {}\n"),
+            ("calls.ts", concat!(
+                "import { Derived, derived } from './derived';\n",
+                "export function calls() { Derived.create(); derived.run(); }\n",
+            )),
+            ("barrel.ts", "export { Derived as Public, derived as instance } from './derived';\n"),
+            ("via_barrel.ts", concat!(
+                "import { Public as Renamed, instance } from './barrel';\n",
+                "export function viaBarrel() { Renamed.create(); instance.run(); }\n",
+            )),
+            ("decoy.ts", "import { Other as Derived } from './other';\nexport function decoy() { Derived.create(); }\n"),
+        ] {
+            put(&fixture, file, source);
+        }
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let query = |server: &mut Server, class, method| server.call("xray_callers", json!({
+            "method": [method], "class": class, "direction": "up", "depth": 1,
+        }));
+        let static_call = query(&mut server, "Derived", "create");
+        let instance_call = query(&mut server, "Derived", "run");
+        let owner_static = query(&mut server, "Base", "create");
+        let owner_instance = query(&mut server, "Base", "run");
+        let unrelated = query(&mut server, "Unused", "create");
+        assert!(static_call["resultStatus"]["status"] == "partial"
+            && instance_call["resultStatus"]["status"] == "partial",
+            "inherited static: {static_call}\ninherited instance: {instance_call}");
+        for (result, expected) in [
+            (static_call, &["calls.ts", "via_barrel.ts"][..]),
+            (instance_call, &["calls.ts", "via_barrel.ts"][..]),
+            (owner_static, &["calls.ts", "decoy.ts", "via_barrel.ts"][..]),
+            (owner_instance, &["calls.ts", "via_barrel.ts"][..]),
+        ] {
+            assert_eq!(result["callTree"], json!([]), "{result}");
+            assert_eq!(result["resultStatus"]["status"], "partial", "{result}");
+            assert_eq!(result["resultStatus"]["safeForExhaustiveClaims"], false, "{result}");
+            assert_eq!(result["typescriptModuleDiagnostics"]["total"], expected.len(), "{result}");
+            let mut files: Vec<_> = result["typescriptModuleDiagnostics"]["items"].as_array().unwrap().iter()
+                .map(|site| {
+                    assert_eq!(site["resolution"]["reason"], "typescript_export_unsupported", "{result}");
+                    site["file"].as_str().unwrap()
+                }).collect();
+            files.sort_unstable();
+            assert_eq!(files, expected, "{result}");
+        }
+        assert_eq!(unrelated["resultStatus"]["safeForExhaustiveClaims"], true, "{unrelated}");
+        assert!(unrelated.get("typescriptModuleDiagnostics").is_none(), "{unrelated}");
+    }
+
+    #[test]
+    fn typescript_modules_keep_class_identity_in_extension_scoped_upward_queries() {
+        let fixture = Fixture::empty("ts403-class-identity-", "ts,tsx");
+        for file in ["main.ts", "sibling.tsx"] {
+            put(&fixture, file, "export class Service { static create() {} }\n");
+        }
+        put(&fixture, "caller.ts", concat!(
+            "import { Service as Target } from './main';\n",
+            "export function caller() { Target.create(); }\n",
+        ));
+        put(&fixture, "decoy.ts", concat!(
+            "import { Service as Target } from './sibling';\n",
+            "export function decoy() { Target.create(); }\n",
+        ));
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        let result = server.call("xray_callers", json!({
+            "method": ["create"], "class": "Service", "ext": ["ts"],
+            "direction": "up", "depth": 1,
+        }));
+        assert_eq!(result["callTree"], json!([]), "{result}");
+        assert_eq!(result["resultStatus"]["status"], "partial", "{result}");
+        assert_eq!(result["resultStatus"]["safeForExhaustiveClaims"], false, "{result}");
+        assert_eq!(result["typescriptModuleDiagnostics"]["total"], 1, "{result}");
+        assert_eq!(result["typescriptModuleDiagnostics"]["items"][0]["file"], "caller.ts", "{result}");
+    }
+
+    fn check_until(server: &mut Server, method: &str, accept: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let result = callers(server, "down", method);
+            if accept(&result) { return result; }
+            assert!(started.elapsed() < Duration::from_secs(30), "watch did not converge: {result}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn typescript_modules_resolve_the_value_namespace_before_testing_callability() {
+        let fixture = Fixture::empty("ts403-values-", "ts");
+        for (file, source) in [
+            ("callable.ts", "export function create() {}\n"),
+            ("constant.ts", "export const { create } = { create: 0 };\n"),
+            ("barrel.ts", "export * from './callable';\nexport * from './constant';\n"),
+            ("merged.ts", "export interface run {}\nexport function run() {}\n"),
+            ("caller.ts", concat!(
+                "import { create as make } from './barrel';\nimport { run } from './merged';\n",
+                "export function conflict() { make(); }\nexport function merged() { run(); }\n",
+            )),
+        ] {
+            put(&fixture, file, source);
+        }
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let conflict = callers(&mut server, "down", "conflict");
+        let merged = callers(&mut server, "down", "merged");
+        assert!(conflict["callTree"] == json!([]) && merged["callTree"][0]["method"] == "run",
+            "conflicting value exports: {conflict}\nmerged type and value: {merged}");
+        assert_import_failure(&conflict, "typescript_export_ambiguous", &["callable.ts", "constant.ts"]);
+        assert_edge(&merged, "run", "merged.ts");
+        assert_eq!(merged["callTree"][0]["line"], 2);
+        assert!(merged.get("typescriptModuleDiagnostics").is_none(), "{merged}");
+        assert_edge(&callers(&mut server, "up", "run"), "merged", "caller.ts");
+    }
+
+    #[test]
+    fn typescript_modules_rebuild_old_cache_and_keep_watch_edges_fresh() {
+        let fixture = Fixture::empty("ts403-watch-", "ts");
+        put(&fixture, "tsconfig.json", r#"{"compilerOptions":{"paths":{"@wire":["./barrel"]}}}"#);
+        put(&fixture, "barrel.ts", "export { wire as connect } from './one';\n");
+        put(&fixture, "other.ts", "export { alternative as connect } from './two';\n");
+        put(&fixture, "one.ts", "export function wire() {}\n");
+        put(&fixture, "two.ts", "export function alternative() {}\n");
+        put(&fixture, "consumer.ts", "import { connect as alias } from '@wire';\nexport function execute() { alias(); }\n");
+        fs::write(&fixture.definitions, bincode::serialize(&(
+            code_xray::clean_path(&fixture.root.to_string_lossy()), 20u32,
+        )).unwrap()).unwrap();
+
+        {
+            let mut server = Server::start_with(&fixture.root, false, "ts", command());
+            server.wait_ready();
+            assert_edge(&callers(&mut server, "down", "execute"), "wire", "one.ts");
+            assert_edge(&callers(&mut server, "up", "wire"), "execute", "consumer.ts");
+        }
+        let cached = fs::read(&fixture.definitions).unwrap();
+        assert_eq!(&cached[..4], b"XRYS", "v20 cache was not replaced");
+        fs::write(&fixture.debug, "").unwrap();
+        {
+            let mut restarted = Server::start_with(&fixture.root, false, "ts", command());
+            restarted.wait_ready();
+            assert_edge(&callers(&mut restarted, "down", "execute"), "wire", "one.ts");
+            assert_edge(&callers(&mut restarted, "up", "wire"), "execute", "consumer.ts");
+        }
+        assert_eq!(fs::read(&fixture.definitions).unwrap(), cached);
+        let log = fs::read_to_string(&fixture.debug).unwrap();
+        assert!(log.lines().any(|line| line.contains("| indexLoad |")
+            && line.contains("indexLabel=definition-index")), "{log}");
+
+        let mut server = Server::start_with(&fixture.root, true, "ts", command());
+        server.wait_ready();
+        assert_edge(&callers(&mut server, "down", "execute"), "wire", "one.ts");
+        fs::rename(fixture.root.join("one.ts"), fixture.root.join("moved.ts")).unwrap();
+        let missing_module = |output: &Value| {
+            output["typescriptModuleDiagnostics"]["items"][0]["resolution"]["reason"]
+                == "typescript_module_not_found"
+        };
+        let renamed = check_until(&mut server, "execute", missing_module);
+        assert_import_failure(&renamed, "typescript_module_not_found",
+            &["one.ts", "one.tsx", "one/index.ts", "one/index.tsx"]);
+        assert_eq!(callers(&mut server, "up", "wire")["callTree"], json!([]));
+
+        put(&fixture, "barrel.ts", "export { wire as connect } from './moved';\n");
+        let moved = check_until(&mut server, "execute", |output| output["callTree"][0]["file"] == "moved.ts");
+        assert_edge(&moved, "wire", "moved.ts");
+        put(&fixture, "tsconfig.json", r#"{"compilerOptions":{"paths":{"@wire":["./other"]}}}"#);
+        let retargeted = check_until(&mut server, "execute", |output| output["callTree"][0]["file"] == "two.ts");
+        assert_edge(&retargeted, "alternative", "two.ts");
+        assert_eq!(callers(&mut server, "up", "wire")["callTree"], json!([]));
+        assert_edge(&callers(&mut server, "up", "alternative"), "execute", "consumer.ts");
+
+        fs::remove_file(fixture.root.join("two.ts")).unwrap();
+        let removed = check_until(&mut server, "execute", missing_module);
+        assert_import_failure(&removed, "typescript_module_not_found",
+            &["two.ts", "two.tsx", "two/index.ts", "two/index.tsx"]);
+        drop(server);
+        {
+            let mut restarted = Server::start_with(&fixture.root, true, "ts", command());
+            restarted.wait_ready();
+            let after_restart = check_until(&mut restarted, "execute", missing_module);
+            assert_eq!(after_restart["typescriptModuleDiagnostics"], removed["typescriptModuleDiagnostics"]);
+        }
+        fs::remove_file(&fixture.definitions).unwrap();
+        let mut clean = Server::start_with(&fixture.root, false, "ts", command());
+        clean.wait_ready();
+        let fresh = callers(&mut clean, "down", "execute");
+        assert_eq!(fresh["callTree"], removed["callTree"]);
+        assert_eq!(fresh["typescriptModuleDiagnostics"], removed["typescriptModuleDiagnostics"]);
+    }
+
+    fn benchmark_query(server: &mut Server, i: usize, candidate: bool) -> f64 {
+        let project = (i / 4 * 37 % 2500) / 25;
+        let group = i / 4 * 37 % 25;
+        let id = format!("{project}_{group}");
+        let (direction, query, expected, file) = match i % 4 {
+            0 => ("down", format!("imported_{id}"), format!("unique_{id}"), format!("p{project}/module{group}.ts")),
+            1 => ("up", format!("unique_{id}"), format!("imported_{id}"), format!("p{project}/caller{group}.ts")),
+            2 => ("down", format!("local_{id}"), format!("helper_{id}"), format!("caller{group}.ts")),
+            _ => ("up", format!("helper_{id}"), format!("local_{id}"), format!("caller{group}.ts")),
+        };
+        let start = Instant::now();
+        let result = callers(server, direction, &query);
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        if candidate || i % 4 >= 2 {
+            assert_edge(&result, &expected, &file);
+        } else {
+            assert_eq!(result["callTree"], json!([]), "{result}");
+        }
+        elapsed
+    }
+
+    fn benchmark_trial(binary: &Path, candidate: bool, trial: usize) -> (Vec<f64>, u64) {
+        let fixture = Fixture::empty("ts403-benchmark-", "ts");
+        for project in 0..100 {
+            put(&fixture, &format!("p{project}/tsconfig.json"),
+                r#"{"compilerOptions":{"baseUrl":".","paths":{"@local/*":["./*"]}}}"#);
+            for group in 0..25 {
+                let id = format!("{project}_{group}");
+                put(&fixture, &format!("p{project}/module{group}.ts"),
+                    &format!("export function unique_{id}() {{}}\nexport function create() {{}}\n"));
+                put(&fixture, &format!("p{project}/barrel{group}.ts"),
+                    &format!("export {{ unique_{id} as selected }} from './module{group}';\n"));
+                put(&fixture, &format!("p{project}/relay{group}.ts"),
+                    &format!("export * from './barrel{group}';\n"));
+                let from = if project % 2 == 0 { format!("@local/relay{group}") } else { format!("./barrel{group}") };
+                put(&fixture, &format!("p{project}/caller{group}.ts"), &format!(
+                    "import {{ selected as alias }} from '{from}';\nexport function imported_{id}() {{\n{}}}\n\
+                    function helper_{id}() {{}}\nexport function local_{id}() {{ helper_{id}(); }}\n",
+                    "alias();\n".repeat(8),
+                ));
+            }
+        }
+        let started = Instant::now();
+        let mut server = Server::start_with(&fixture.root, false, "ts", command_for(binary));
+        server.wait_ready();
+        let build_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let first = benchmark_query(&mut server, 0, candidate);
+        for i in 0..100 {
+            benchmark_query(&mut server, i, candidate);
+        }
+        let mut samples: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::new());
+        for i in 0..1000 {
+            samples[i % 4].push(benchmark_query(&mut server, i, candidate));
+        }
+        let bytes = fs::metadata(&fixture.definitions).unwrap().len();
+        let label = if candidate { "candidate" } else { "baseline" };
+        let mut p95s = Vec::new();
+        for (samples, query) in samples.iter_mut().zip(["import DOWN", "import UP", "local DOWN", "local UP"]) {
+            samples.sort_unstable_by(f64::total_cmp);
+            let p50 = samples[samples.len().div_ceil(2) - 1];
+            let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+            p95s.push(p95);
+            println!("{label} trial={trial} {query} p50={p50:.3}ms p95={p95:.3}ms");
+        }
+        drop(server);
+        let started = Instant::now();
+        let mut resumed = Server::start_with(&fixture.root, false, "ts", command_for(binary));
+        resumed.wait_ready();
+        let restart_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let restart_first = benchmark_query(&mut resumed, 0, candidate);
+        let mutation = resumed.call("xray_edit", json!({
+            "path": "p0/caller0.ts",
+            "operations": [{"startLine": 1, "endLine": 0, "content": "// benchmark edit"}],
+        }));
+        assert_eq!(mutation["defIndexUpdated"], true, "{mutation}");
+        let after_mutation = benchmark_query(&mut resumed, 0, candidate);
+        println!("{label} trial={trial} build={build_ms:.1}ms first={first:.3}ms restart={restart_ms:.1}ms \
+            restart_first={restart_first:.3}ms post_edit_first={after_mutation:.3}ms definition_index={bytes} bytes");
+        (p95s, bytes)
+    }
+
+    #[test]
+    #[ignore = "requires two locally built release binaries; see docs/benchmarks.md"]
+    fn typescript_modules_large_benchmark() {
+        let binary = |name| fs::canonicalize(std::env::var_os(name).expect(name)).unwrap();
+        let baseline = binary("XRAY_403_BASELINE");
+        let candidate = binary("XRAY_403_CANDIDATE");
+        assert_ne!(baseline, candidate);
+        for trial in 1..=3 {
+            let (before, before_bytes) = benchmark_trial(&baseline, false, trial);
+            let (after, after_bytes) = benchmark_trial(&candidate, true, trial);
+            assert!(after[0] <= 100.0 && after[1] <= 250.0, "candidate import p95: {after:?}");
+            for i in 2..4 {
+                assert!(after[i] <= before[i] * 1.20 + 2.0, "local p95 {i}: {} vs {}", after[i], before[i]);
+            }
+            assert!(after_bytes * 4 <= before_bytes * 5, "index bytes: {after_bytes} vs {before_bytes}");
+        }
+    }
+}
+
+impl Server {
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;

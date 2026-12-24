@@ -1490,6 +1490,8 @@ fn load_or_build_definition_index(
             template_owners: HashMap::new(),
             template_parents: HashMap::new(),
             angular_components: HashMap::new(),
+            typescript_inputs: HashMap::new(),
+            typescript_graph: Default::default(),
             template_children: HashMap::new(),
             respect_git_exclude,
             definition_generation: 0,

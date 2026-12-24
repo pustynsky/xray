@@ -423,12 +423,12 @@ export function scenario(param: () => void): void {
         kind("reassigned"),
         CallSiteKind::TypeScriptUnresolvedLocal
     );
-    assert_eq!(kind("importedFn"), CallSiteKind::TypeScriptImported);
+    assert_eq!(kind("importedFn"), CallSiteKind::TypeScriptModuleCall { binding: 2, member: false });
 
-    assert_eq!(kind("defaultFn"), CallSiteKind::TypeScriptImported);
-    assert_eq!(kind("namespaceFn"), CallSiteKind::TypeScriptImported);
+    assert_eq!(kind("defaultFn"), CallSiteKind::TypeScriptModuleCall { binding: 0, member: false });
+    assert_eq!(kind("namespaceFn"), CallSiteKind::TypeScriptModuleCall { binding: 1, member: false });
 
-    assert_eq!(kind("remote"), CallSiteKind::TypeScriptImported);
+    assert_eq!(kind("remote"), CallSiteKind::TypeScriptModuleCall { binding: 1, member: true });
     assert_eq!(kind("error"), CallSiteKind::TypeScriptUnresolvedLocal);
     let changing_kinds: Vec<_> = scenario_calls
         .iter()
@@ -1706,7 +1706,7 @@ class EscapedComponent {}
     parser
         .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
         .unwrap();
-    let ((definitions, _, _), components) =
+    let ((definitions, _, _), components, _) =
         parse_typescript_definitions_with_components(&mut parser, source, 0);
     let component = |name: &str| {
         components
