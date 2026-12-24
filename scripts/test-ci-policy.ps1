@@ -115,7 +115,7 @@ try {
     foreach ($path in @('src/definitions/mod.rs', 'src/mcp/handlers/callers.rs',
         'src/mcp/handlers/xml_on_demand.rs', 'src/cli/serve.rs',
         'src/cli/workspace_profiles.rs', 'src/cli/workspace_profiles/onboarding.rs', 'src/tips.rs',
-        'src/tips_tests.rs', 'src/main_tests.rs',
+        'src/tips_tests.rs', 'src/main_tests.rs', 'tests/cache_snapshot_stdio.rs',
         'Cargo.toml', 'Cargo.lock', 'build.rs', 'deny.toml',
         'tests/fixture.md', 'docs/new-guide.md', 'docs/tool.ps1', '.gitignore',
         '.github/workflows/ci.yml', '.github/hooks/check.ps1',
@@ -130,7 +130,7 @@ try {
         }
     }
     foreach ($path in @('src/example.rs', 'src/git/history.rs', 'src/cli/args.rs',
-        'src/main.rs', 'tests/fixture.rs')) {
+        'src/main.rs', 'tests/fixture.rs', 'tests/cache_snapshot_stdio_extra.rs')) {
         Test-Case "core source change: $path" {
             $f = New-Fixture
             Write-FixtureFile $f.Repo $path 'updated'

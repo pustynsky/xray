@@ -11,7 +11,8 @@ function Invoke-CiGit {
 function Test-CiFeatureSensitivePath {
     param([Parameter(Mandatory)][string]$Path)
 
-    return $Path -cmatch '\Asrc/(definitions|mcp)/|\Asrc/cli/(serve\.rs|workspace_profiles(?:/|\.rs\z))|\Asrc/(main_tests|tips|tips_tests)\.rs\z'
+    return $Path -ceq 'tests/cache_snapshot_stdio.rs' -or
+        $Path -cmatch '\Asrc/(definitions|mcp)/|\Asrc/cli/(serve\.rs|workspace_profiles(?:/|\.rs\z))|\Asrc/(main_tests|tips|tips_tests)\.rs\z'
 }
 
 function Get-CiMode {
