@@ -621,11 +621,22 @@ mod typescript {
         assert_import_failure(&removed, "typescript_module_not_found",
             &["two.ts", "two.tsx", "two/index.ts", "two/index.tsx"]);
         drop(server);
+
+        // Make recovery exercise a stale cache regardless of watcher checkpoint timing.
+        fs::write(&fixture.definitions, &cached).unwrap();
+        fs::write(&fixture.debug, "").unwrap();
         {
             let mut restarted = Server::start_with(&fixture.root, true, "ts", command());
             restarted.wait_ready();
-            let after_restart = check_until(&mut restarted, "execute", missing_module);
+            let after_restart = check_until(&mut restarted, "execute", |output| {
+                output["callTree"] == removed["callTree"]
+                    && output["typescriptModuleDiagnostics"] == removed["typescriptModuleDiagnostics"]
+            });
+            assert_eq!(after_restart["callTree"], removed["callTree"]);
             assert_eq!(after_restart["typescriptModuleDiagnostics"], removed["typescriptModuleDiagnostics"]);
+            let log = fs::read_to_string(&fixture.debug).unwrap();
+            assert!(log.lines().any(|line| line.contains("| definitionsReady |")
+                && line.contains("cacheHitDefinitions=true")), "{log}");
         }
         fs::remove_file(&fixture.definitions).unwrap();
         let mut clean = Server::start_with(&fixture.root, false, "ts", command());
