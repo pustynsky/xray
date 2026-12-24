@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 
 use super::types::*;
 use super::typescript_modules::{
-    ExportFact, ExportTarget, ImportFact, ImportKind, ModuleFacts, TsInvocationShape,
+    AngularRootEvidence, AngularRootFact, AngularRootTarget, ExportFact, ExportTarget, ImportFact,
+    ImportKind, ModuleFacts, TsInvocationShape,
     TsOverloadGroup, TsOverloadSignature, TsSymbolFacts,
 };
 use super::tree_sitter_utils::{find_child_by_kind, find_descendant_by_kind, find_child_by_field, count_named_children, walk_code_stats, warn_ast_depth_exceeded_at, MAX_PARSE_SOURCE_BYTES, PARSE_TIMEOUT_MICROS, TYPESCRIPT_CODE_STATS_CONFIG};
@@ -191,6 +192,7 @@ fn parse_typescript_definitions_impl(
     }
 
     facts.exports = collect_ts_exports(tree.root_node(), source, &lexical_model);
+    facts.angular_roots = collect_angular_roots(tree.root_node(), source, &lexical_model);
     facts.imports = lexical_model.imports;
     ((defs, call_sites, code_stats_entries), angular_components, facts)
 }
@@ -339,6 +341,29 @@ fn angular_property_name(node: tree_sitter::Node, source: &str) -> Option<String
         "string" => decode_ts_string_literal(node_text(node, source)),
         _ => None,
     }
+}
+
+/// Name of a root-metadata property (`pair` key or method name): `Ok(Some(name))`
+/// when static, `Err(())` for a computed name that is unknown and so may
+/// override any property.
+fn angular_root_property_name(name: Option<tree_sitter::Node>, source: &str) -> Result<Option<String>, ()> {
+    let Some(name) = name else { return Ok(None) };
+    if name.kind() != "computed_property_name" {
+        return Ok(angular_property_name(name, source));
+    }
+    let expression = name.named_child(0).map(unwrap_ts_expression);
+    match expression.filter(|expression| expression.kind() == "string") {
+        Some(literal) => decode_ts_string_literal(node_text(literal, source)).map(Some).ok_or(()),
+        None => Err(()),
+    }
+}
+
+fn angular_root_pair_key(pair: tree_sitter::Node, source: &str) -> Result<Option<String>, ()> {
+    angular_root_property_name(find_child_by_field(pair, "key"), source)
+}
+
+fn angular_root_method_name(method: tree_sitter::Node, source: &str) -> Result<Option<String>, ()> {
+    angular_root_property_name(find_child_by_field(method, "name"), source)
 }
 
 fn angular_static_string(node: tree_sitter::Node, source: &str) -> StaticValue<String> {
@@ -2464,6 +2489,480 @@ fn collect_ts_imports(node: tree_sitter::Node, source: &str) -> Vec<ImportFact> 
         }
     }
     imports
+}
+
+struct AngularRootCollector<'a, 'tree> {
+    source: &'a str,
+    model: &'a TsLexicalModel<'tree>,
+    root: tree_sitter::Node<'tree>,
+    visited_routes: std::collections::HashSet<usize>,
+    facts: Vec<AngularRootFact>,
+}
+
+/// Collects statically written Angular route and bootstrap component references.
+/// Framework entry points count only when imported from their Angular package.
+fn collect_angular_roots<'tree>(
+    root: tree_sitter::Node<'tree>,
+    source: &str,
+    model: &TsLexicalModel<'tree>,
+) -> Vec<AngularRootFact> {
+    let mut collector = AngularRootCollector {
+        source,
+        model,
+        root,
+        visited_routes: std::collections::HashSet::new(),
+        facts: Vec::new(),
+    };
+    if !model.analysis_incomplete && model.imports.iter().any(|fact| fact.module.starts_with("@angular/")) {
+        collector.walk(root, 0);
+    }
+    let mut facts = collector.facts;
+    facts.sort_by_key(|fact| fact.line);
+    facts
+}
+
+impl<'tree> AngularRootCollector<'_, 'tree> {
+    fn line(node: tree_sitter::Node) -> u32 {
+        node.start_position().row as u32 + 1
+    }
+
+    fn scope(&self, node: tree_sitter::Node) -> usize {
+        let mut current = Some(node);
+        while let Some(candidate) = current {
+            if let Some(&scope) = self.model.scope_by_node.get(&candidate.id()) {
+                return scope;
+            }
+            current = candidate.parent();
+        }
+        0
+    }
+
+    fn binding(&self, node: tree_sitter::Node, name: &str) -> Option<(usize, TsBareCallBindingKind)> {
+        let scope = self.scope(node);
+        let owner = self.model.binding_scope(scope, name)?;
+        Some((owner, self.model.binding_kind_at(scope, owner, name, node.start_byte())?))
+    }
+
+    /// Whether the identifier is an unshadowed import of `name` from `module`.
+    fn is_angular_import(&self, node: tree_sitter::Node, module: &str, name: &str) -> bool {
+        (node.kind() == "identifier" || node.kind() == "type_identifier")
+            && matches!(
+                self.binding(node, node_text(node, self.source)),
+                Some((_, TsBareCallBindingKind::Imported { binding }))
+                    if self.model.imports.get(binding as usize).is_some_and(|fact| {
+                        fact.module == module && fact.name == name && fact.kind == ImportKind::Named
+                    })
+            )
+    }
+
+    fn walk(&mut self, node: tree_sitter::Node<'tree>, depth: usize) {
+        if depth > MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
+            return;
+        }
+        match node.kind() {
+            "variable_declarator" => {
+                if let (Some(annotation), Some(value)) =
+                    (find_child_by_field(node, "type"), find_child_by_field(node, "value"))
+                {
+                    self.typed_routes(annotation, value);
+                }
+            }
+            "as_expression" | "satisfies_expression" => {
+                if let (Some(value), Some(annotation)) = (node.named_child(0), node.named_child(1)) {
+                    self.typed_routes(annotation, value);
+                }
+            }
+            "call_expression" => self.call(node),
+            "decorator" => self.decorator(node),
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.walk(child, depth + 1);
+        }
+    }
+
+    fn typed_routes(&mut self, annotation: tree_sitter::Node<'tree>, value: tree_sitter::Node<'tree>) {
+        let annotation = if annotation.kind() == "type_annotation" {
+            match annotation.named_child(0) {
+                Some(child) => child,
+                None => return,
+            }
+        } else {
+            annotation
+        };
+        let router = "@angular/router";
+        let element = match annotation.kind() {
+            "type_identifier" if self.is_angular_import(annotation, router, "Routes") => Some(false),
+            "type_identifier" if self.is_angular_import(annotation, router, "Route") => Some(true),
+            "array_type" => annotation.named_child(0)
+                .filter(|inner| inner.kind() == "type_identifier" && self.is_angular_import(*inner, router, "Route"))
+                .map(|_| false),
+            "generic_type" => {
+                let name = find_child_by_field(annotation, "name");
+                let argument = find_child_by_field(annotation, "type_arguments")
+                    .and_then(|arguments| arguments.named_child(0));
+                (name.is_some_and(|name| node_text(name, self.source) == "Array")
+                    && argument.is_some_and(|argument| {
+                        argument.kind() == "type_identifier" && self.is_angular_import(argument, router, "Route")
+                    }))
+                .then_some(false)
+            }
+            _ => None,
+        };
+        match element {
+            Some(true) => self.route(unwrap_ts_expression(value), 0),
+            Some(false) => self.routes(value, 0),
+            None => {}
+        }
+    }
+
+    fn call(&mut self, node: tree_sitter::Node<'tree>) {
+        let (Some(function), Some(arguments)) =
+            (find_child_by_field(node, "function"), find_child_by_field(node, "arguments"))
+        else {
+            return;
+        };
+        let Some(first) = arguments.named_child(0) else { return };
+        let router = "@angular/router";
+        let routes = match function.kind() {
+            "identifier" => self.is_angular_import(function, router, "provideRouter"),
+            "member_expression" => {
+                let object = find_child_by_field(function, "object");
+                let property = find_child_by_field(function, "property")
+                    .map(|property| node_text(property, self.source));
+                matches!(property, Some("forRoot" | "forChild"))
+                    && object.is_some_and(|object| self.is_angular_import(object, router, "RouterModule"))
+            }
+            _ => false,
+        };
+        if routes {
+            self.routes(first, 0);
+        } else if function.kind() == "identifier"
+            && self.is_angular_import(function, "@angular/platform-browser", "bootstrapApplication")
+        {
+            let target = self.component_target(unwrap_ts_expression(first));
+            self.push(AngularRootEvidence::BootstrapApplication, first, target);
+        }
+    }
+
+    fn decorator(&mut self, node: tree_sitter::Node<'tree>) {
+        let Some(call) = node.named_child(0).filter(|call| call.kind() == "call_expression") else { return };
+        let is_ng_module = find_child_by_field(call, "function")
+            .is_some_and(|function| self.is_angular_import(function, "@angular/core", "NgModule"));
+        let Some(metadata) = is_ng_module
+            .then(|| find_child_by_field(call, "arguments").and_then(|arguments| arguments.named_child(0)))
+            .flatten()
+            .filter(|metadata| metadata.kind() == "object")
+        else {
+            return;
+        };
+        // As in routes, only the last `bootstrap` counts and a later spread or
+        // unknown computed key may replace it.
+        let mut bootstrap = None;
+        let mut last_spread = None;
+        let mut cursor = metadata.walk();
+        for (position, property) in metadata.named_children(&mut cursor).enumerate() {
+            match property.kind() {
+                "pair" => match angular_root_pair_key(property, self.source) {
+                    Ok(Some(key)) if key == "bootstrap" => {
+                        bootstrap = Some((position, property, find_child_by_field(property, "value")));
+                    }
+                    Ok(_) => {}
+                    Err(()) => last_spread = Some((position, property)),
+                },
+                "shorthand_property_identifier" if node_text(property, self.source) == "bootstrap" => {
+                    bootstrap = Some((position, property, None));
+                }
+                "method_definition" => match angular_root_method_name(property, self.source) {
+                    Ok(Some(name)) if name == "bootstrap" => bootstrap = Some((position, property, None)),
+                    Ok(_) => {}
+                    Err(()) => last_spread = Some((position, property)),
+                },
+                "spread_element" => last_spread = Some((position, property)),
+                _ => {}
+            }
+        }
+        match (bootstrap, last_spread) {
+            (Some((position, _, _)), Some((spread_position, spread))) if spread_position > position => {
+                self.push(AngularRootEvidence::NgModuleBootstrap, spread, AngularRootTarget::Dynamic);
+            }
+            (None, Some((_, spread))) => {
+                self.push(AngularRootEvidence::NgModuleBootstrap, spread, AngularRootTarget::Dynamic);
+            }
+            (Some((_, property, value)), _) => {
+                let Some(value) = value.map(unwrap_ts_expression) else {
+                    self.push(AngularRootEvidence::NgModuleBootstrap, property, AngularRootTarget::Dynamic);
+                    return;
+                };
+                if value.kind() != "array" {
+                    self.push(AngularRootEvidence::NgModuleBootstrap, value, AngularRootTarget::Dynamic);
+                    return;
+                }
+                let mut elements = value.walk();
+                for element in value.named_children(&mut elements).filter(|element| element.kind() != "comment") {
+                    let target = self.component_target(unwrap_ts_expression(element));
+                    self.push(AngularRootEvidence::NgModuleBootstrap, element, target);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// A route array, or a same-file root-scope variable holding one.
+    fn routes(&mut self, node: tree_sitter::Node<'tree>, depth: usize) {
+        let node = unwrap_ts_expression(node);
+        if depth > MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
+            return;
+        }
+        if node.kind() == "identifier" {
+            if let Some((0, _)) = self.binding(node, node_text(node, self.source))
+                && let Some(value) = self.root_variable_value(node_text(node, self.source))
+            {
+                self.routes(value, depth + 1);
+            }
+            return;
+        }
+        if node.kind() != "array" || !self.visited_routes.insert(node.id()) {
+            return;
+        }
+        let mut cursor = node.walk();
+        for element in node.named_children(&mut cursor) {
+            let element = unwrap_ts_expression(element);
+            if element.kind() == "object" {
+                self.route(element, depth + 1);
+            }
+        }
+    }
+
+    fn root_variable_value(&self, name: &str) -> Option<tree_sitter::Node<'tree>> {
+        let mut cursor = self.root.walk();
+        let declarations: Vec<_> = self.root.named_children(&mut cursor).collect();
+        let mut found = None;
+        for statement in declarations {
+            let declaration = if statement.kind() == "export_statement" {
+                match find_child_by_field(statement, "declaration") {
+                    Some(declaration) => declaration,
+                    None => continue,
+                }
+            } else {
+                statement
+            };
+            if !matches!(declaration.kind(), "lexical_declaration" | "variable_declaration") {
+                continue;
+            }
+            let mut declarators = declaration.walk();
+            for declarator in declaration.named_children(&mut declarators) {
+                if declarator.kind() == "variable_declarator"
+                    && find_child_by_field(declarator, "name")
+                        .is_some_and(|name_node| name_node.kind() == "identifier" && node_text(name_node, self.source) == name)
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = find_child_by_field(declarator, "value");
+                }
+            }
+        }
+        found
+    }
+
+    fn route(&mut self, node: tree_sitter::Node<'tree>, depth: usize) {
+        if node.kind() != "object" || depth > MAX_TYPESCRIPT_AST_RECURSION_DEPTH || !self.visited_routes.insert(node.id()) {
+            return;
+        }
+        // Later properties, spreads and unknown computed keys override earlier
+        // ones, so only the last binding of each key counts, and a later
+        // override point makes it dynamic.
+        let mut component = None;
+        let mut load_component = None;
+        let mut children = None;
+        let mut last_spread = None;
+        let mut cursor = node.walk();
+        for (position, property) in node.named_children(&mut cursor).enumerate() {
+            match property.kind() {
+                "pair" => {
+                    let Some(value) = find_child_by_field(property, "value") else { continue };
+                    let Ok(key) = angular_root_pair_key(property, self.source) else {
+                        last_spread = Some((position, property));
+                        continue;
+                    };
+                    match key.as_deref() {
+                        Some("component") => {
+                            let target = self.component_target(unwrap_ts_expression(value));
+                            component = Some((position, property, target));
+                        }
+                        Some("loadComponent") => {
+                            let target = self.lazy_component_target(unwrap_ts_expression(value));
+                            load_component = Some((position, property, target));
+                        }
+                        Some("children") => children = Some((position, Some(value))),
+                        _ => {}
+                    }
+                }
+                "shorthand_property_identifier" => match node_text(property, self.source) {
+                    "component" => component = Some((position, property, self.identifier_target(property))),
+                    "loadComponent" => load_component = Some((position, property, AngularRootTarget::Dynamic)),
+                    "children" => children = Some((position, None)),
+                    _ => {}
+                },
+                "method_definition" => match angular_root_method_name(property, self.source) {
+                    Ok(Some(name)) => match name.as_str() {
+                        "component" => component = Some((position, property, AngularRootTarget::Dynamic)),
+                        "loadComponent" => load_component = Some((position, property, AngularRootTarget::Dynamic)),
+                        "children" => children = Some((position, None)),
+                        _ => {}
+                    },
+                    Ok(None) => {}
+                    Err(()) => last_spread = Some((position, property)),
+                },
+                "spread_element" => last_spread = Some((position, property)),
+                _ => {}
+            }
+        }
+        let overridden = |position: usize| last_spread.is_some_and(|(spread, _)| spread > position);
+        let unbound = component.is_none() && load_component.is_none();
+        for (evidence, binding) in [
+            (AngularRootEvidence::RouteComponent, component),
+            (AngularRootEvidence::RouteLoadComponent, load_component),
+        ] {
+            if let Some((position, property, target)) = binding {
+                let target = if overridden(position) { AngularRootTarget::Dynamic } else { target };
+                self.push(evidence, property, target);
+            }
+        }
+        if unbound && let Some((_, spread)) = last_spread {
+            self.push(AngularRootEvidence::RouteComponent, spread, AngularRootTarget::Dynamic);
+        }
+        match children {
+            Some((position, _)) if overridden(position) => {
+                if !unbound && let Some((_, spread)) = last_spread {
+                    self.push(AngularRootEvidence::RouteComponent, spread, AngularRootTarget::Dynamic);
+                }
+            }
+            Some((_, Some(value))) => self.routes(value, depth + 1),
+            _ => {}
+        }
+    }
+
+    fn component_target(&self, value: tree_sitter::Node) -> AngularRootTarget {
+        if value.kind() == "identifier" {
+            self.identifier_target(value)
+        } else {
+            AngularRootTarget::Dynamic
+        }
+    }
+
+    fn identifier_target(&self, identifier: tree_sitter::Node) -> AngularRootTarget {
+        let name = node_text(identifier, self.source);
+        match self.binding(identifier, name) {
+            Some((0, TsBareCallBindingKind::Class { .. })) => AngularRootTarget::Local { name: name.to_owned() },
+            Some((0, TsBareCallBindingKind::Imported { binding }))
+                if self.model.imports.get(binding as usize).is_some_and(|fact| fact.kind != ImportKind::Namespace) =>
+            {
+                AngularRootTarget::Import { binding }
+            }
+            _ => AngularRootTarget::Dynamic,
+        }
+    }
+
+    /// `() => import('m')` or `() => import('m').then(m => m.Name)`.
+    fn lazy_component_target(&self, value: tree_sitter::Node) -> AngularRootTarget {
+        let body = (value.kind() == "arrow_function")
+            .then(|| find_child_by_field(value, "body"))
+            .flatten()
+            .map(unwrap_ts_expression);
+        let Some(body) = body.filter(|body| body.kind() == "call_expression") else {
+            return AngularRootTarget::Dynamic;
+        };
+        if let Some(module) = self.import_call_module(body) {
+            return AngularRootTarget::Lazy { module, name: "default".to_owned() };
+        }
+        let Some(function) = find_child_by_field(body, "function").filter(|function| function.kind() == "member_expression")
+        else {
+            return AngularRootTarget::Dynamic;
+        };
+        let module = find_child_by_field(function, "object").and_then(|object| self.import_call_module(object));
+        let is_then = find_child_by_field(function, "property")
+            .is_some_and(|property| node_text(property, self.source) == "then");
+        let selector = find_child_by_field(body, "arguments")
+            .filter(|arguments| arguments.named_child_count() == 1)
+            .and_then(|arguments| arguments.named_child(0))
+            .and_then(|callback| self.module_member_selector(callback));
+        match (module, is_then, selector) {
+            (Some(module), true, Some(name)) => AngularRootTarget::Lazy { module, name },
+            _ => AngularRootTarget::Dynamic,
+        }
+    }
+
+    fn import_call_module(&self, node: tree_sitter::Node) -> Option<String> {
+        if node.kind() != "call_expression" {
+            return None;
+        }
+        let function = find_child_by_field(node, "function")?;
+        if function.kind() != "import" {
+            return None;
+        }
+        let arguments = find_child_by_field(node, "arguments")?;
+        let argument = (arguments.named_child_count() == 1).then(|| arguments.named_child(0)).flatten()?;
+        (argument.kind() == "string")
+            .then(|| decode_ts_string_literal(node_text(argument, self.source)))
+            .flatten()
+            .filter(|module| !module.is_empty())
+    }
+
+    /// `m => m.Name` or `(m) => m.Name`.
+    fn module_member_selector(&self, callback: tree_sitter::Node) -> Option<String> {
+        if callback.kind() != "arrow_function" {
+            return None;
+        }
+        let parameter = match find_child_by_field(callback, "parameter") {
+            Some(parameter) => parameter,
+            None => {
+                let parameters = find_child_by_field(callback, "parameters")?;
+                if parameters.named_child_count() != 1 {
+                    return None;
+                }
+                let parameter = parameters.named_child(0)?;
+                let pattern = find_child_by_field(parameter, "pattern")?;
+                if parameter.kind() != "required_parameter" || find_child_by_field(parameter, "value").is_some() {
+                    return None;
+                }
+                pattern
+            }
+        };
+        if parameter.kind() != "identifier" {
+            return None;
+        }
+        let body = unwrap_ts_expression(find_child_by_field(callback, "body")?);
+        if body.kind() != "member_expression" {
+            return None;
+        }
+        let object = find_child_by_field(body, "object")?;
+        let property = find_child_by_field(body, "property")?;
+        (object.kind() == "identifier"
+            && node_text(object, self.source) == node_text(parameter, self.source)
+            && property.kind() == "property_identifier")
+            .then(|| node_text(property, self.source).to_owned())
+    }
+
+    fn push(&mut self, evidence: AngularRootEvidence, node: tree_sitter::Node, target: AngularRootTarget) {
+        self.facts.push(AngularRootFact { evidence, line: Self::line(node), target });
+    }
+}
+
+fn unwrap_ts_expression(mut node: tree_sitter::Node) -> tree_sitter::Node {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" | "as_expression" | "satisfies_expression" | "non_null_expression" => {
+                match node.named_child(0) {
+                    Some(inner) => node = inner,
+                    None => return node,
+                }
+            }
+            _ => return node,
+        }
+    }
 }
 
 fn collect_ts_exports(root: tree_sitter::Node, source: &str, model: &TsLexicalModel) -> Vec<ExportFact> {

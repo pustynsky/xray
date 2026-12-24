@@ -52,6 +52,70 @@ pub(crate) struct ModuleFacts {
     /// The argument evidence for each indexed call site, in call-site order.
     pub invocation_shapes: BTreeMap<usize, Vec<Option<TsInvocationShape>>>,
     pub symbols: BTreeMap<usize, TsSymbolFacts>,
+    /// Statically observed Angular route and bootstrap references, in source order.
+    pub angular_roots: Vec<AngularRootFact>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum AngularRootEvidence {
+    RouteComponent,
+    RouteLoadComponent,
+    BootstrapApplication,
+    NgModuleBootstrap,
+}
+
+impl AngularRootEvidence {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::RouteComponent => "route_component",
+            Self::RouteLoadComponent => "route_load_component",
+            Self::BootstrapApplication => "bootstrap_application",
+            Self::NgModuleBootstrap => "ngmodule_bootstrap",
+        }
+    }
+
+    pub(crate) fn node_kind(self) -> &'static str {
+        match self {
+            Self::RouteComponent | Self::RouteLoadComponent => "angular_route_root",
+            Self::BootstrapApplication | Self::NgModuleBootstrap => "angular_bootstrap_root",
+        }
+    }
+
+    pub(crate) fn unresolved_reason(self, dynamic: bool) -> &'static str {
+        match (self, dynamic) {
+            (Self::RouteComponent | Self::RouteLoadComponent, true) => "angular_dynamic_route_component",
+            (Self::RouteComponent | Self::RouteLoadComponent, false) => "angular_route_component_unresolved",
+            (Self::BootstrapApplication | Self::NgModuleBootstrap, true) => "angular_dynamic_bootstrap_component",
+            (Self::BootstrapApplication | Self::NgModuleBootstrap, false) => "angular_bootstrap_component_unresolved",
+        }
+    }
+}
+
+/// A component reference as written in source; resolution happens per index generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum AngularRootTarget {
+    /// A top-level class declared in the same file.
+    Local { name: String },
+    /// An index into the file's import facts.
+    Import { binding: u32 },
+    /// `import('module').then(m => m.name)`; `default` for a bare dynamic import.
+    Lazy { module: String, name: String },
+    /// Not statically provable: computed, shadowed, local or unknown.
+    Dynamic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AngularRootFact {
+    pub evidence: AngularRootEvidence,
+    pub line: u32,
+    pub target: AngularRootTarget,
+}
+
+/// A literal custom-element start tag in an indexed HTML file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HostElementFact {
+    pub selector: String,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +173,15 @@ impl TsOverloadSignature {
 pub(crate) enum ModuleInput {
     Source(ModuleFacts),
     Config(Result<CompilerOptions, ConfigError>),
+    Host(Vec<HostElementFact>),
+    /// Indexed host markup that exceeded the scanner size limit; its elements are unknown.
+    HostUnavailable,
+}
+
+impl ModuleInput {
+    pub(crate) fn is_host(&self) -> bool {
+        matches!(self, Self::Host(_) | Self::HostUnavailable)
+    }
 }
 
 pub(crate) mod cache {
@@ -169,6 +242,19 @@ pub(crate) fn is_typescript_config(path: &Path) -> bool {
         && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
             name.eq_ignore_ascii_case("tsconfig.json") || name.eq_ignore_ascii_case("jsconfig.json")
         })
+}
+
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn host_input(source: &str) -> ModuleInput {
+    if source.len() > super::MAX_PARSE_SOURCE_BYTES {
+        return ModuleInput::HostUnavailable;
+    }
+    ModuleInput::Host(
+        super::extract_custom_element_starts(source)
+            .into_iter()
+            .map(|(selector, line)| HostElementFact { selector, line })
+            .collect(),
+    )
 }
 
 pub(crate) fn is_config_input(path: &Path, extensions: &[String]) -> bool {
@@ -319,6 +405,14 @@ pub(crate) struct ImportGraph {
     pub by_site: HashMap<(u32, usize), Arc<ImportResolution>>,
     pub by_target: HashMap<u32, Vec<(u32, usize)>>,
     pub partial_by_name: HashMap<String, Vec<(u32, usize)>>,
+    /// Component class definition to the `(file, fact)` route and bootstrap references.
+    pub angular_roots_by_target: HashMap<u32, Vec<(u32, usize)>>,
+    /// Route and bootstrap references without one exact class target, with their reason.
+    pub angular_root_gaps: Vec<(u32, usize, &'static str)>,
+    /// Lowercase selector to `(file, line)` literal host elements.
+    pub hosts_by_selector: HashMap<String, Vec<(u32, u32)>>,
+    /// Indexed host markup files whose elements could not be scanned.
+    pub unavailable_hosts: Vec<u32>,
 }
 
 impl DefinitionIndex {
@@ -446,6 +540,7 @@ impl ImportGraph {
             index,
             root: crate::path_identity_key(Path::new(&index.root)),
             config_by_directory: HashMap::new(),
+            class_values: false,
         };
         for (&file, input) in &index.typescript_inputs {
             let ModuleInput::Source(facts) = input else { continue };
@@ -509,7 +604,78 @@ impl ImportGraph {
                 (&index.files[def.file_id as usize], def.line_start, ordinal, caller)
             });
         }
+        resolver.class_values = true;
+        graph.build_angular_roots(&mut resolver);
         graph
+    }
+
+    fn build_angular_roots(&mut self, resolver: &mut Resolver<'_>) {
+        let index = resolver.index;
+        for (&file, input) in &index.typescript_inputs {
+            match input {
+                ModuleInput::Source(facts) => {
+                    for (position, root) in facts.angular_roots.iter().enumerate() {
+                        let resolution = match &root.target {
+                            AngularRootTarget::Local { name } => {
+                                let mut classes = index.file_index.get(&file).into_iter().flatten()
+                                    .copied().filter(|&id| {
+                                        let def = &index.definitions[id as usize];
+                                        def.kind == DefinitionKind::Class && def.parent.is_none() && def.name == *name
+                                    });
+                                match (classes.next(), classes.next()) {
+                                    (Some(class), None) => Some(class),
+                                    _ => None,
+                                }
+                            }
+                            AngularRootTarget::Import { binding } => facts.imports.get(*binding as usize)
+                                .filter(|fact| fact.kind != ImportKind::Namespace)
+                                .and_then(|fact| match resolver.resolve_import(file, fact, Some(&fact.name)) {
+                                    ImportResolution::Exact(class) => Some(class),
+                                    ImportResolution::Partial { .. } => None,
+                                }),
+                            AngularRootTarget::Lazy { module, name } => {
+                                let fact = ImportFact {
+                                    module: module.clone(),
+                                    local: String::new(),
+                                    name: name.clone(),
+                                    kind: if name == "default" { ImportKind::Default } else { ImportKind::Named },
+                                    type_only: false,
+                                };
+                                match resolver.resolve_import(file, &fact, Some(name)) {
+                                    ImportResolution::Exact(class) => Some(class),
+                                    ImportResolution::Partial { .. } => None,
+                                }
+                            }
+                            AngularRootTarget::Dynamic => None,
+                        };
+                        match resolution {
+                            Some(class) => self.angular_roots_by_target.entry(class).or_default().push((file, position)),
+                            None => self.angular_root_gaps.push((
+                                file,
+                                position,
+                                root.evidence.unresolved_reason(root.target == AngularRootTarget::Dynamic),
+                            )),
+                        }
+                    }
+                }
+                ModuleInput::Host(hosts) => {
+                    for host in hosts {
+                        self.hosts_by_selector.entry(host.selector.clone()).or_default().push((file, host.line));
+                    }
+                }
+                ModuleInput::HostUnavailable => self.unavailable_hosts.push(file),
+                ModuleInput::Config(_) => {}
+            }
+        }
+        let files = &index.files;
+        self.unavailable_hosts.sort_unstable_by_key(|&file| &files[file as usize]);
+        for sites in self.angular_roots_by_target.values_mut() {
+            sites.sort_unstable_by_key(|&(file, position)| (&files[file as usize], position));
+        }
+        for sites in self.hosts_by_selector.values_mut() {
+            sites.sort_unstable_by_key(|&(file, line)| (&files[file as usize], line));
+        }
+        self.angular_root_gaps.sort_unstable_by_key(|&(file, position, _)| (&files[file as usize], position));
     }
 }
 
@@ -517,6 +683,8 @@ struct Resolver<'a> {
     index: &'a DefinitionIndex,
     root: PathBuf,
     config_by_directory: HashMap<PathBuf, Option<u32>>,
+    /// Exact targets are top-level classes instead of callable values.
+    class_values: bool,
 }
 
 struct Failure {
@@ -692,12 +860,16 @@ impl Resolver<'_> {
                         }
                     } else {
                         result.values.insert((file, local.clone()));
-                        if let Some(line) = line {
+                        let class_values = self.class_values;
+                        if class_values || line.is_some() {
                             let definitions = self.index.file_index.get(&file).into_iter().flatten();
                             result.targets.extend(definitions.filter(|&&definition| {
                                 let def = &self.index.definitions[definition as usize];
-                                def.name == *local && def.parent.is_none() && def.line_start == *line
-                                    && def.is_typescript_function_value()
+                                def.name == *local && def.parent.is_none() && if class_values {
+                                    def.kind == DefinitionKind::Class
+                                } else {
+                                    Some(def.line_start) == *line && def.is_typescript_function_value()
+                                }
                             }).map(|&definition| self.index.ts_symbol_graph_root(definition)));
                         }
                     }

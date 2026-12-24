@@ -1527,13 +1527,18 @@ fn definition_path_eligibility(
     if crate::definitions::is_definition_source(path, &ctx.def_extensions) {
         return DefinitionPathEligibility::Eligible;
     }
-    if !crate::mcp::watcher::is_angular_template_path(path) {
+    let host_markup = path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+    });
+    if !host_markup {
         return DefinitionPathEligibility::Ineligible;
     }
     match def_index.read() {
-        Ok(index) if index
-            .template_owners
-            .contains_key(&crate::definitions::definition_input_key(path)) =>
+        Ok(index) if crate::definitions::is_definition_source(path, &index.extensions)
+            || (crate::mcp::watcher::is_angular_template_path(path)
+                && index
+                    .template_owners
+                    .contains_key(&crate::definitions::definition_input_key(path))) =>
         {
             DefinitionPathEligibility::Eligible
         }

@@ -494,6 +494,8 @@ Path removal uses the path-aware definition cleanup, which also tombstones the `
 
 Definition index v11 stores a monotonic `definition_generation` and `DefinitionInputFingerprint { size, modified_nanos, content_hash }` for every definition-indexed source and each available external Angular template. Source hashes cover the decoded parser input after BOM handling or lossy UTF-8 conversion; external-template hashes cover the validated raw UTF-8 bytes. Incremental updates compare the prepared baseline under the write lock before mutating any index, then publish definitions, Angular records/edges, source states, and fingerprints together. A format-version mismatch triggers the normal automatic rebuild.
 
+Definition index v27 adds Angular root facts to the persisted TypeScript module facts (`typescript_inputs`): `angular_roots` holds route and bootstrap references with their evidence kind, line and local, imported, lazy or dynamic target, and HTML host pages (`html` / `htm`, when selected by `--ext` with `ts` or `tsx`) store their first custom-element start tag per selector, or `HostUnavailable` when the page exceeds the scanner size limit. Head validation rejects facts with an empty selector, name or module, a zero line, or an import binding outside the file's imports. Reverse lookups (`angular_roots_by_target`, `angular_root_gaps`, `hosts_by_selector`) are not persisted; they are rebuilt from these facts with the derived TypeScript import graph after every generation change. Host pages count as definition input files and take part in fingerprints, but have no definitions.
+
 ### GitHistoryCache
 
 ```rust

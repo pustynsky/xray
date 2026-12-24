@@ -499,7 +499,16 @@ fn template_navigation_next_step_hint(
     direction: &str,
     args: &Value,
 ) -> (String, Option<Value>) {
-    let Some(first_node) = template_results.first() else {
+    // Downward results keep their first node; upward roots carry no class of their own.
+    let first_node = if direction == "down" {
+        template_results.first()
+    } else {
+        template_results.iter().find(|node| node.get("class").is_some())
+    };
+    let Some(first_node) = first_node else {
+        if !template_results.is_empty() {
+            return ("Template-navigation result: nodes are Angular route, bootstrap, or host-markup roots; source.path and source.line locate each reference and target identifies the component.".to_string(), None);
+        }
         let relation = if direction == "down" { "child components" } else { "parent templates" };
         return (format!(
             "Template-navigation result: no Angular {} found for '{}'; no selected component is available for an exact read.",
@@ -658,6 +667,148 @@ struct TemplateTraversalContext<'a> {
 impl TemplateTraversalContext<'_> {
     fn includes_definition(&self, definition_index: u32) -> bool {
         self.scope.includes_definition(definition_index, self.def_idx)
+    }
+}
+
+fn angular_root_source(file: u32, line: u32, def_idx: &DefinitionIndex) -> Option<Value> {
+    let path = def_idx.files.get(file as usize).filter(|path| !path.is_empty())?;
+    Some(json!({ "path": template_navigation_hint_path(path, def_idx), "line": line }))
+}
+
+/// Route, bootstrap and unowned host-markup roots of one component, after scope filters.
+/// Host elements are omitted with a reason when another in-scope component shares the selector.
+fn angular_root_nodes(
+    definition_index: u32,
+    context: &TemplateTraversalContext<'_>,
+    reasons: &mut std::collections::BTreeSet<String>,
+) -> Vec<Value> {
+    let def_idx = context.def_idx;
+    let Some(definition) = def_idx.definitions.get(definition_index as usize) else {
+        return Vec::new();
+    };
+    let graph = def_idx.typescript_import_graph();
+    let target = json!({
+        "modulePath": def_idx.ts_symbol_module(definition.file_id),
+        "class": definition.name,
+    });
+    let in_scope = |file: u32| {
+        def_idx.files.get(file as usize).is_some_and(|path| {
+            !path.is_empty()
+                && passes_caller_file_filters(
+                    path,
+                    context.scope.production_only,
+                    context.scope.exclude_patterns,
+                    context.scope.exclude_file_lower,
+                    context.scope.ext_filter_list,
+                )
+        })
+    };
+    let mut nodes = Vec::new();
+    for &(file, position) in graph.angular_roots_by_target.get(&definition_index).into_iter().flatten() {
+        let Some(crate::definitions::typescript_modules::ModuleInput::Source(facts)) =
+            def_idx.typescript_inputs.get(&file)
+        else {
+            continue;
+        };
+        let Some(root) = facts.angular_roots.get(position) else { continue };
+        if !in_scope(file) {
+            continue;
+        }
+        let Some(source) = angular_root_source(file, root.line, def_idx) else { continue };
+        nodes.push(json!({
+            "nodeKind": root.evidence.node_kind(),
+            "evidenceKind": root.evidence.code(),
+            "source": source,
+            "target": target,
+        }));
+    }
+    let Some(selector) = angular_component_selector(definition_index, def_idx)
+        .map(|selector| selector.to_ascii_lowercase())
+    else {
+        return nodes;
+    };
+    let Some(hosts) = graph.hosts_by_selector.get(&selector) else {
+        return nodes;
+    };
+    let hosts: Vec<_> = hosts
+        .iter()
+        .filter(|&&(file, _)| {
+            in_scope(file)
+                && def_idx.files.get(file as usize).is_some_and(|path| {
+                    !def_idx
+                        .template_owners
+                        .get(&crate::definitions::definition_input_key(Path::new(path)))
+                        .is_some_and(|owners| !owners.is_empty())
+                })
+        })
+        .collect();
+    if hosts.is_empty() {
+        return nodes;
+    }
+    let competing = def_idx
+        .selector_index
+        .get(&selector)
+        .into_iter()
+        .flatten()
+        .filter(|&&candidate| {
+            is_angular_component_definition(candidate, def_idx) && context.includes_definition(candidate)
+        })
+        .count();
+    if competing > 1 {
+        reasons.insert("angular_host_selector_ambiguous".to_string());
+        return nodes;
+    }
+    for &(file, line) in hosts {
+        let Some(source) = angular_root_source(file, line, def_idx) else { continue };
+        nodes.push(json!({
+            "nodeKind": "angular_host_element",
+            "evidenceKind": "host_markup",
+            "source": source,
+            "target": target,
+            "selector": selector,
+        }));
+    }
+    nodes
+}
+
+/// Partial-result reasons for in-scope route/bootstrap references Xray cannot resolve exactly.
+fn record_angular_root_coverage_reasons(
+    context: &TemplateTraversalContext<'_>,
+    reasons: &mut std::collections::BTreeSet<String>,
+) {
+    let def_idx = context.def_idx;
+    for &(file, _, reason) in &def_idx.typescript_import_graph().angular_root_gaps {
+        if def_idx.files.get(file as usize).is_some_and(|path| {
+            !path.is_empty()
+                && passes_caller_file_filters(
+                    path,
+                    context.scope.production_only,
+                    context.scope.exclude_patterns,
+                    context.scope.exclude_file_lower,
+                    context.scope.ext_filter_list,
+                )
+        }) {
+            reasons.insert(reason.to_string());
+        }
+    }
+    // Host markup elements are unknown, so any of its unowned pages may host the component.
+    if def_idx.typescript_import_graph().unavailable_hosts.iter().any(|&file| {
+        def_idx.files.get(file as usize).is_some_and(|path| {
+            !path.is_empty()
+                && passes_caller_file_filters(
+                    path,
+                    context.scope.production_only,
+                    context.scope.exclude_patterns,
+                    context.scope.exclude_file_lower,
+                    context.scope.ext_filter_list,
+                )
+                && !def_idx
+                    .template_owners
+                    .get(&crate::definitions::definition_input_key(Path::new(path)))
+                    .is_some_and(|owners| !owners.is_empty())
+        })
+    }) {
+        reasons.insert("angular_host_markup_unavailable".to_string());
     }
 }
 
@@ -1516,6 +1667,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         if record_unavailable {
             template_resolution_reasons.insert("component_record_unavailable".to_string());
         }
+        record_angular_root_coverage_reasons(&template_traversal, &mut template_resolution_reasons);
     }
     let template_results = if template_navigation_requested {
         let mut visited = HashSet::new();
@@ -1546,28 +1698,60 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
                     &def_idx,
                     &mut template_resolution_reasons,
                 );
-                let Some(selector) = root.selector.as_deref() else {
-                    continue;
-                };
-                results.extend(find_template_parents_with_reasons(
-                    selector,
-                    max_depth,
-                    0,
-                    &template_traversal,
-                    &mut visited,
-                    &mut template_resolution_reasons,
-                ));
+                if let Some(selector) = root.selector.as_deref() {
+                    results.extend(find_template_parents_with_reasons(
+                        selector,
+                        max_depth,
+                        0,
+                        &template_traversal,
+                        &mut visited,
+                        &mut template_resolution_reasons,
+                    ));
+                }
+                if max_depth > 0 {
+                    results.extend(angular_root_nodes(
+                        root.definition_index,
+                        &template_traversal,
+                        &mut template_resolution_reasons,
+                    ));
+                }
             }
             results
         } else {
-            find_template_parents_with_reasons(
+            let mut results = find_template_parents_with_reasons(
                 &method_name,
                 max_depth,
                 0,
                 &template_traversal,
                 &mut visited,
                 &mut template_resolution_reasons,
-            )
+            );
+            let components = angular_template_roots_for_selector(&method_name, &template_traversal);
+            match components.as_slice() {
+                [component] if max_depth > 0 => results.extend(angular_root_nodes(
+                    component.definition_index,
+                    &template_traversal,
+                    &mut template_resolution_reasons,
+                )),
+                [_, _, ..] if max_depth > 0 => {
+                    // Host reasons come only from real host evidence; exact route and
+                    // bootstrap roots of several same-selector components are withheld.
+                    let mut has_roots = false;
+                    for component in &components {
+                        has_roots |= !angular_root_nodes(
+                            component.definition_index,
+                            &template_traversal,
+                            &mut template_resolution_reasons,
+                        )
+                        .is_empty();
+                    }
+                    if has_roots {
+                        template_resolution_reasons.insert("angular_selector_component_ambiguous".to_string());
+                    }
+                }
+                _ => {}
+            }
+            results
         }
     } else {
         Vec::new()
@@ -1619,6 +1803,12 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         }
         if legacy_template_ambiguous_root {
             output["summary"]["legacyAmbiguousRootFanOut"] = json!(true);
+        }
+        if !is_down && !def_idx.extensions.iter().any(|extension| {
+            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+        }) {
+            // Unowned host markup is read only from indexed HTML extensions.
+            output["summary"]["angularHostMarkupIndexed"] = json!(false);
         }
         let mut result_status = build_callers_result_status(
             template_node_count,
@@ -5799,9 +5989,10 @@ fn find_template_parents_with_reasons(
             node["file"] = json!(file_name);
         }
         let parent_selector = angular_component_selector(*parent_definition_index, def_idx);
+        let mut grandparents = Vec::new();
         if let Some(parent_selector) = parent_selector {
             node["selector"] = json!(parent_selector);
-            let grandparents = find_template_parents_with_reasons(
+            grandparents = find_template_parents_with_reasons(
                 &parent_selector,
                 max_depth,
                 current_depth + 1,
@@ -5809,9 +6000,12 @@ fn find_template_parents_with_reasons(
                 visited,
                 reasons,
             );
-            if !grandparents.is_empty() {
-                node["parents"] = json!(grandparents);
-            }
+        }
+        if current_depth + 1 < max_depth {
+            grandparents.extend(angular_root_nodes(*parent_definition_index, context, reasons));
+        }
+        if !grandparents.is_empty() {
+            node["parents"] = json!(grandparents);
         }
         parents.push(node);
     }

@@ -66,6 +66,21 @@ impl Fixture {
         Self { _temporary: temporary, root, content, definitions, debug, owned }
     }
 
+    /// Owns a definition cache whose extension key differs from the content key.
+    #[cfg(feature = "lang-typescript")]
+    fn own_definitions(&mut self, extensions: &str) {
+        let cache_dir = self.content.parent().unwrap().to_path_buf();
+        let hash = code_xray::stable_hash(&[self.root.to_string_lossy().as_bytes(), extensions.as_bytes(), b"definitions"]) as u32;
+        let prefix = code_xray::extract_semantic_prefix(&self.root);
+        self.definitions = cache_dir.join(format!("{prefix}_{hash:08x}.code-structure"));
+        let mut meta = self.definitions.clone().into_os_string();
+        meta.push(".meta");
+        for file in [self.definitions.clone(), meta.into()] {
+            assert!(!file.exists(), "fixture must not overwrite {}", file.display());
+            self.owned.push(file);
+        }
+    }
+
     fn new() -> Self {
         let fixture = Self::empty("cache467-smoke-", "rs");
         fs::write(fixture.root.join("alpha.rs"), "pub fn cache467alpha() {}\n").unwrap();
@@ -1126,6 +1141,137 @@ mod typescript {
         let fresh = callers(&mut clean, "down", "execute");
         assert_eq!(fresh["callTree"], removed["callTree"]);
         assert_eq!(fresh["typescriptModuleDiagnostics"], removed["typescriptModuleDiagnostics"]);
+    }
+
+    fn angular_roots_until(server: &mut Server, selector: &str, accept: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let result = callers(server, "up", selector);
+            if accept(&result) { return result; }
+            assert!(started.elapsed() < Duration::from_secs(30), "watch did not converge: {result}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn angular_root_kinds(output: &Value) -> Vec<String> {
+        output["callTree"].as_array().unwrap_or_else(|| panic!("{output}")).iter().map(|node| format!(
+            "{} {}:{}", node["evidenceKind"].as_str().unwrap_or("-"),
+            node["source"]["path"].as_str().unwrap_or("-"), node["source"]["line"],
+        )).collect()
+    }
+
+    #[test]
+    fn angular_roots_follow_watch_config_and_reload_like_a_clean_build() {
+        // Content cache keys sort extensions; definition keys keep parser-first order.
+        let mut fixture = Fixture::empty("ts424-roots-", "htm,html,ts");
+        fixture.own_definitions("ts,html,htm");
+        let component = |name: &str, selector: &str| format!(
+            "import {{ Component }} from '@angular/core';\n@Component({{ selector: '{selector}', template: '' }})\nexport class {name} {{}}\n");
+        put(&fixture, "tsconfig.json", r#"{"compilerOptions":{"paths":{"@page":["./one.component"]}}}"#);
+        put(&fixture, "one.component.ts", &component("PageComponent", "app-one"));
+        put(&fixture, "two.component.ts", &component("PageComponent", "app-two"));
+        put(&fixture, "app.routes.ts", concat!(
+            "import { Routes } from '@angular/router';\nimport { PageComponent } from '@page';\n",
+            "export const routes: Routes = [{ path: '', component: PageComponent }];\n"));
+        put(&fixture, "index.html", "<body>\n<app-one></app-one>\n</body>\n");
+
+        let mut server = Server::start_with(&fixture.root, true, "ts,html,htm", command());
+        server.wait_ready();
+        let one = callers(&mut server, "up", "app-one");
+        assert_eq!(angular_root_kinds(&one), ["route_component app.routes.ts:3", "host_markup index.html:2"], "{one}");
+        assert_eq!(one["callTree"][0]["target"], json!({"modulePath": "one.component.ts", "class": "PageComponent"}));
+        assert_eq!(one["summary"]["angularHostMarkupIndexed"], json!(null), "{one}");
+        assert_eq!(callers(&mut server, "up", "app-two")["callTree"], json!([]));
+
+        let deadline = Instant::now() + WAIT;
+        loop {
+            // A startup watcher pass can supersede the first rebuild; the error asks for a retry.
+            let reply = server.request_until("tools/call",
+                json!({"name": "xray_reindex_definitions", "arguments": {}}), deadline);
+            if reply["isError"] != json!(true) { break; }
+            let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+            assert!(text.contains("changed during rebuild") && Instant::now() < deadline, "{reply}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server.wait_ready();
+        assert_eq!(callers(&mut server, "up", "app-one")["callTree"], one["callTree"]);
+
+        put(&fixture, "shell.htm", "<app-one></app-one>\n");
+        let with_htm = angular_roots_until(&mut server, "app-one", |output| {
+            angular_root_kinds(output).contains(&"host_markup shell.htm:1".to_string())
+        });
+        assert_eq!(angular_root_kinds(&with_htm).len(), 3, "{with_htm}");
+        fs::rename(fixture.root.join("shell.htm"), fixture.root.join("moved.htm")).unwrap();
+        let moved = angular_roots_until(&mut server, "app-one", |output| {
+            let kinds = angular_root_kinds(output);
+            kinds.contains(&"host_markup moved.htm:1".to_string()) && kinds.len() == 3
+        });
+        assert!(!angular_root_kinds(&moved).contains(&"host_markup shell.htm:1".to_string()), "{moved}");
+        fs::remove_file(fixture.root.join("moved.htm")).unwrap();
+        let removed = angular_roots_until(&mut server, "app-one", |output| {
+            output["callTree"].as_array().is_some_and(|tree| tree.len() == 2)
+        });
+        assert_eq!(removed["callTree"], one["callTree"]);
+
+        put(&fixture, "tsconfig.json", r#"{"compilerOptions":{"paths":{"@page":["./two.component"]}}}"#);
+        let two = angular_roots_until(&mut server, "app-two", |output| {
+            output["callTree"].as_array().is_some_and(|tree| !tree.is_empty())
+        });
+        assert_eq!(angular_root_kinds(&two), ["route_component app.routes.ts:3"], "{two}");
+        assert_eq!(angular_root_kinds(&callers(&mut server, "up", "app-one")), ["host_markup index.html:2"]);
+
+        put(&fixture, "index.html", "<body>\n\n<app-two></app-two>\n</body>\n");
+        let two = angular_roots_until(&mut server, "app-two", |output| {
+            output["callTree"].as_array().is_some_and(|tree| tree.len() == 2)
+        });
+        assert_eq!(angular_root_kinds(&two), ["route_component app.routes.ts:3", "host_markup index.html:3"], "{two}");
+        fs::remove_file(fixture.root.join("app.routes.ts")).unwrap();
+        let two = angular_roots_until(&mut server, "app-two", |output| {
+            output["callTree"].as_array().is_some_and(|tree| tree.len() == 1)
+        });
+        assert_eq!(angular_root_kinds(&two), ["host_markup index.html:3"], "{two}");
+        assert_eq!(callers(&mut server, "up", "app-one")["callTree"], json!([]));
+        drop(server);
+
+        fs::write(&fixture.debug, "").unwrap();
+        {
+            let mut restarted = Server::start_with(&fixture.root, true, "ts,html,htm", command());
+            restarted.wait_ready();
+            // Hot load publishes the persisted checkpoint before the non-blocking
+            // startup reconciliation applies later edits; compare the reconciled result.
+            angular_roots_until(&mut restarted, "app-two", |result| result["callTree"] == two["callTree"]);
+            let log = fs::read_to_string(&fixture.debug).unwrap();
+            assert!(log.lines().any(|line| line.contains("| definitionsReady |")
+                && line.contains("cacheHitDefinitions=true")), "{log}");
+            assert_eq!(callers(&mut restarted, "up", "app-two")["callTree"], two["callTree"]);
+            assert_eq!(callers(&mut restarted, "up", "app-one")["callTree"], json!([]));
+        }
+        if fixture.definitions.exists() {
+            fs::remove_file(&fixture.definitions).unwrap();
+        }
+        let mut clean = Server::start_with(&fixture.root, false, "ts,html,htm", command());
+        clean.wait_ready();
+        assert_eq!(callers(&mut clean, "up", "app-two")["callTree"], two["callTree"]);
+        assert_eq!(callers(&mut clean, "up", "app-one")["callTree"], json!([]));
+    }
+
+    #[test]
+    fn angular_roots_without_html_extension_keep_route_roots_complete() {
+        let fixture = Fixture::empty("ts424-ts-only-", "ts");
+        put(&fixture, "page.component.ts", concat!(
+            "import { Component } from '@angular/core';\n",
+            "@Component({ selector: 'app-page', template: '' })\nexport class PageComponent {}\n"));
+        put(&fixture, "app.routes.ts", concat!(
+            "import { Routes } from '@angular/router';\nimport { PageComponent } from './page.component';\n",
+            "export const routes: Routes = [{ path: '', component: PageComponent }];\n"));
+        put(&fixture, "index.html", "<body>\n<app-page></app-page>\n</body>\n");
+
+        let mut server = Server::start_with(&fixture.root, false, "ts", command());
+        server.wait_ready();
+        let page = callers(&mut server, "up", "app-page");
+        assert_eq!(angular_root_kinds(&page), ["route_component app.routes.ts:3"], "{page}");
+        assert_eq!(page["summary"]["angularHostMarkupIndexed"], json!(false), "{page}");
+        assert_ne!(page["resultStatus"]["status"], "partial", "{page}");
     }
 
     fn benchmark_query(server: &mut Server, i: usize, candidate: bool) -> f64 {

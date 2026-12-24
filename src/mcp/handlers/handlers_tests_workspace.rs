@@ -2682,6 +2682,20 @@ fn test_effective_definition_build_extensions_uses_first_parser_fallback() {
     );
 }
 
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn test_effective_definition_build_extensions_keep_opted_in_host_markup_order() {
+    let mut ctx = make_ctx_with_defs();
+    ctx.def_extensions = vec!["ts".to_string()];
+    ctx.server_ext = "HTM, ts,html".to_string();
+    assert_eq!(super::effective_definition_build_extensions(&ctx), vec!["ts", "html", "htm"]);
+    assert_eq!(crate::definitions::definition_index_extensions(&["HTM", "ts", "html"]), vec!["ts", "html", "htm"]);
+
+    ctx.server_ext = "ts".to_string();
+    assert_eq!(super::effective_definition_build_extensions(&ctx), vec!["ts"]);
+    assert!(crate::definitions::definition_index_extensions(&["html", "md"]).is_empty());
+}
+
 #[cfg(feature = "lang-rust")]
 #[test]
 fn test_handle_xray_reindex_definitions_inner_omitted_ext_defaults_to_def_extensions() {

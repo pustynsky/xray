@@ -310,7 +310,8 @@ pub struct CallSite {
 /// Version 24 records the canonical TypeScript callable identity facts.
 /// Version 25 records static TypeScript JSX occurrences and lexical targets.
 /// Version 26 records lexical C# import scopes for extension calls.
-pub const DEFINITION_INDEX_VERSION: u32 = 26;
+/// Version 27 records Angular route and bootstrap references and indexed HTML host elements.
+pub const DEFINITION_INDEX_VERSION: u32 = 27;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
@@ -601,7 +602,24 @@ impl DefinitionIndex {
         for (id, input, fingerprint) in head.typescript_inputs {
             let file = head.files.get(id as usize).filter(|file| !file.is_empty())
                 .ok_or("TypeScript input has an invalid file ID")?;
+            if let ModuleInput::Host(hosts) = &input
+                && hosts.iter().any(|host| host.selector.is_empty() || host.line == 0)
+            {
+                return Err("Angular host evidence has an invalid selector or line");
+            }
             if let ModuleInput::Source(facts) = &input {
+                if facts.angular_roots.iter().any(|root| root.line == 0 || match &root.target {
+                    super::typescript_modules::AngularRootTarget::Import { binding } => {
+                        (*binding as usize) >= facts.imports.len()
+                    }
+                    super::typescript_modules::AngularRootTarget::Local { name } => name.is_empty(),
+                    super::typescript_modules::AngularRootTarget::Lazy { module, name } => {
+                        module.is_empty() || name.is_empty()
+                    }
+                    super::typescript_modules::AngularRootTarget::Dynamic => false,
+                }) {
+                    return Err("Angular root evidence has an invalid location or target");
+                }
                 let entries = head.file_index.get(&id).map_or(&[][..], Vec::as_slice);
                 let entry = |local: usize| {
                     let ordinal = *entries.get(local)?;
