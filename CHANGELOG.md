@@ -40,6 +40,12 @@
   no longer confirms a call based on one exact argument when another argument
   could select an overload that requires a conversion (#585).
 
+- **Navigate static TSX component relationships.** `xray_callers` follows
+  proven JSX component bindings up and down, with opening-tag locations and
+  canonical TypeScript IDs. Intrinsics and fragments are not calls; lazy and
+  other unsupported bindings are reported as unresolved, not guessed.
+  Definition indexes rebuild on upgrade (version 25, #407).
+
 - **Exclude the next midnight from Git date ranges.** `xray_git_activity`
   and `xray_git_authors` now stop at 23:59:59 UTC on the last requested
   day when using the Git CLI. A commit at midnight the next day no longer

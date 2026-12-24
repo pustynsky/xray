@@ -785,3 +785,49 @@ xray serve --dir <YOUR_DIR> --ext cs --watch --definitions
 # Runs 9 tests comparing rg vs xray.exe CLI with real class/method names
 .\docs\run-benchmarks.ps1 -SearchDir <YOUR_DIR>
 ```
+
+## Static JSX callers (#407)
+
+Use Windows release binaries built with `cargo build --locked --offline --release --bin xray`
+at the base and candidate revisions, with identical build settings. Preserve the
+base binary before building the candidate. Run the ignored stdio benchmark:
+
+```powershell
+$env:XRAY_407_BASELINE = '<absolute path to the base release binary>'
+$env:XRAY_407_CANDIDATE = '<absolute path to the candidate release binary>'
+cargo test --locked --offline --test cache_snapshot_stdio typescript_jsx_monorepo_benchmark -- --ignored --nocapture
+```
+
+On a shared machine, do not use the normal user cache for this comparison.
+In two disposable source copies named `base` and `candidate`, under the same
+parent, replace `index_dir` in `src/index.rs` with a call to a measurement-only
+`code_xray::index_dir()`. In `src/lib.rs` define that helper to require the
+absolute `XRAY_407_PRIVATE_INDEX` environment variable, compare its canonical
+path with the canonical path of `private-index` beside the two copies, and
+require a `.xray-407-private` marker containing `xray-407-private-cache-v1`
+(without a newline). Abort on failure; never fall back to the user cache.
+Create the cache and marker in a new directory you own. In the candidate copy,
+also use this helper for the fixture cache in `tests/cache_snapshot_stdio.rs`.
+Build both copies with the same guard, toolchain, lockfile and release profile.
+Use a different physical `CARGO_TARGET_DIR` for each copy and for the stock
+build. Verify that both release executables come from the guarded targets and
+that their cache provider has no fallback before running either binary. Run the
+benchmark command above from the candidate copy with the private-cache variable
+set. This measures the production indexing and query paths with only cache
+location and guard changed in both binaries.
+
+The generated workspace has 20 packages, 2,000 TSX files and 1,000 TS files,
+with path aliases, cross-package imports through barrels, repeated component
+names, static JSX openings, intrinsic elements and unresolved runtime tags.
+The five alternating pairs compare cold indexing, persisted reload and peak
+working set. Each trial runs 500 warmed queries per direction and per query
+type, plus 100 synchronous edit-to-query samples. The edit gate includes an
+observable line change: an ordinary edge on base and a JSX edge on the candidate.
+
+Compare medians of the five trials: at most 10% growth in cold indexing,
+reload and peak working set, at most the greater of 15% or 2 ms growth in each
+ordinary query p95, and at most the greater of 20% or 25 ms growth in edit p95.
+The absolute bounds account for noise in short queries and filesystem events.
+JSX query p95 and first graph-query latency are reported separately: the base
+doesn't have the same JSX edges to return, so its JSX timing isn't a
+like-for-like regression baseline.

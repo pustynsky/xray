@@ -224,6 +224,42 @@ fn parse_file_with_parsers(
     }))
 }
 
+#[cfg(windows)]
+fn ts_source_spelling_matches(root: &Path, key: &Path, spelling: &Path) -> bool {
+    spelling.strip_prefix(root).is_ok_and(|relative| !relative.as_os_str().is_empty())
+        && crate::path_identity_key(spelling) == key
+}
+
+#[cfg(windows)]
+fn recover_ts_source_spelling(root: &str, path: &Path, key: &Path) -> Option<String> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => {
+            let spelling = clean_path(&canonical.to_string_lossy());
+            if ts_source_spelling_matches(Path::new(root), key, Path::new(&spelling)) {
+                Some(spelling)
+            } else {
+                warn!(path = %path.display(), "Ignoring canonical TypeScript spelling outside the indexed path identity");
+                None
+            }
+        }
+        Err(error) => {
+            warn!(path = %path.display(), %error, "Could not recover canonical TypeScript source spelling");
+            None
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn ts_source_spelling_rejects_aliases_and_paths_outside_the_workspace() {
+    let root = Path::new(r"Q:\Fixture\repo");
+    let key = crate::path_identity_key(&root.join("ui\\card.tsx"));
+    assert!(ts_source_spelling_matches(root, &key, &root.join("UI\\Card.tsx")));
+    assert!(!ts_source_spelling_matches(root, &key, &root.join("Actual\\Card.tsx")));
+    let outside = Path::new(r"Q:\Fixture\repo-other\UI\Card.tsx");
+    assert!(!ts_source_spelling_matches(root, &crate::path_identity_key(outside), outside));
+}
+
 /// Apply pre-parsed file results to the index.
 /// This is the ONLY function that needs `&mut DefinitionIndex`.
 /// Typically runs in <1ms per file.
@@ -232,19 +268,27 @@ pub fn apply_parsed_result(
     result: ParsedFileResult,
 ) {
     let path = &result.path;
-    let path_str = path.to_string_lossy().to_string();
     let input_key = definition_input_key(path);
+    let path_key = crate::path_identity_key(path);
 
     // Get or assign file_id
-    let file_id = if let Some(&id) = index.path_to_id.get(&crate::path_identity_key(path)) {
+    let file_id = if let Some(&id) = index.path_to_id.get(&path_key) {
         // Existing file — remove old definitions
         remove_file_definitions(index, id);
         id
     } else {
         // New file
         let id = index.files.len() as u32;
-        index.files.push(path_str);
-        index.path_to_id.insert(crate::path_identity_key(path), id);
+        // Watcher identity keys are folded on Windows, but TS symbol IDs use
+        // the spelling of the declaring path, just as on a full rebuild.
+        #[cfg(windows)]
+        let spelling = matches!(result.typescript_input, Some(super::typescript_modules::ModuleInput::Source(_)))
+            .then(|| recover_ts_source_spelling(&index.root, path, &path_key)).flatten()
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        #[cfg(not(windows))]
+        let spelling = path.to_string_lossy().into_owned();
+        index.files.push(spelling);
+        index.path_to_id.insert(path_key, id);
         id
     };
 

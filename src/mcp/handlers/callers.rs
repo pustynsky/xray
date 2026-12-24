@@ -222,7 +222,7 @@ fn append_typescript_diagnostics(
         let ImportResolution::Partial { reason, candidates, total_candidates, .. } =
             graph.by_site.get(&(caller, ordinal))?.as_ref() else { return None };
         let call = index.method_calls.get(&caller)?.get(ordinal)?;
-        let CallSiteKind::TypeScriptModuleCall { binding, member } = call.call_kind else { return None };
+        let (binding, member) = call.call_kind.typescript_import()?;
         let fact = index.typescript_import_fact(caller, binding)?;
         let file = &index.files[index.definitions[caller as usize].file_id as usize];
         Some((file, call.line, ordinal, fact, member, call, reason, candidates, total_candidates))
@@ -233,7 +233,7 @@ fn append_typescript_diagnostics(
     });
     let total = items.len();
     let items: Vec<_> = items.into_iter().take(16).map(|(file, line, _, fact, member, call, reason, candidates, total_candidates)| {
-        json!({
+        let mut item = json!({
             "file": typescript_relative_path(index, file),
             "line": line,
             "module": fact.module,
@@ -245,11 +245,29 @@ fn append_typescript_diagnostics(
                 "totalCandidates": total_candidates,
                 "candidatesTruncated": candidates.len() < *total_candidates,
             },
-        })
+        });
+        if let Some(column) = call.call_kind.jsx_column() {
+            item["kind"] = json!("typescriptJsx");
+            item["column"] = json!(column);
+        }
+        item
     }).collect();
     output["typescriptModuleDiagnostics"] = json!({
         "items": items, "total": total, "truncated": items.len() < total,
     });
+}
+
+const MAX_JSX_SITES_PER_EDGE: usize = 16;
+
+fn append_jsx_call_site(node: &mut Value, file: &str, line: u32, column: u32) {
+    let sites = node.as_object_mut().expect("call graph node must be an object")
+        .entry("jsxCallSites").or_insert_with(|| json!([]))
+        .as_array_mut().expect("JSX sites must be an array");
+    if sites.len() < MAX_JSX_SITES_PER_EDGE {
+        sites.push(json!({"kind": "typescriptJsx", "file": file, "line": line, "column": column}));
+    } else {
+        node["jsxCallSitesTruncated"] = json!(true);
+    }
 }
 
 fn typescript_relative_path(index: &DefinitionIndex, file: &str) -> String {
@@ -3674,7 +3692,7 @@ fn verify_call_site_target_with_policy(
         .enumerate()
         .filter(|(_, cs)| {
             cs.line == call_line && cs.method_name.to_lowercase() == method_name_lower
-                && !matches!(cs.call_kind, CallSiteKind::TypeScriptModuleCall { .. })
+                && cs.call_kind.typescript_import().is_none() && cs.call_kind.jsx_column().is_none()
         })
         .collect();
 
@@ -4803,6 +4821,8 @@ impl CallerTreeBuilder<'_> {
             file_path: String,
             call_sites: Vec<u32>,
             has_import_edge: bool,
+            jsx_sites: Vec<(u32, u32)>,
+            jsx_sites_truncated: bool,
             ambiguous_call_sites: Vec<u32>,
             ambiguous_candidates: Vec<u32>,
         }
@@ -4955,10 +4975,19 @@ impl CallerTreeBuilder<'_> {
                             }
                         }
                     }
-                    let line = index.method_calls[&caller][ordinal].line;
+                    let call = &index.method_calls[&caller][ordinal];
+                    let line = call.line;
+                    let jsx_site = call.call_kind.jsx_column().map(|column| (line, column));
                     if let Some(existing) = caller_map.get_mut(&caller) {
                         if !existing.call_sites.contains(&line) {
                             existing.call_sites.push(line);
+                        }
+                        if let Some(site) = jsx_site {
+                            if existing.jsx_sites.len() < MAX_JSX_SITES_PER_EDGE {
+                                existing.jsx_sites.push(site);
+                            } else {
+                                existing.jsx_sites_truncated = true;
+                            }
                         }
                     } else if caller_map.len() < collection_limit {
                         let def = &index.definitions[caller as usize];
@@ -4967,6 +4996,7 @@ impl CallerTreeBuilder<'_> {
                             name: def.name.clone(), parent: def.parent.clone(),
                             line: def.line_start, di: caller, file_path: file.clone(),
                             call_sites: vec![line], has_import_edge: true, ambiguous_call_sites: Vec::new(),
+                            jsx_sites: jsx_site.into_iter().collect(), jsx_sites_truncated: false,
                             ambiguous_candidates: Vec::new(),
                         });
                     } else {
@@ -5205,6 +5235,8 @@ impl CallerTreeBuilder<'_> {
                         file_path: file_path.clone(),
                         call_sites: if is_ambiguous { Vec::new() } else { vec![line] },
                         has_import_edge: false,
+                        jsx_sites: Vec::new(),
+                        jsx_sites_truncated: false,
                         ambiguous_call_sites: if is_ambiguous { vec![line] } else { Vec::new() },
                         ambiguous_candidates,
                     });
@@ -5337,6 +5369,21 @@ impl CallerTreeBuilder<'_> {
                 continue;
             }
 
+            let add_jsx_sites = |node: &mut Value| {
+                if !info.jsx_sites.is_empty() {
+                    let index = self.ctx.def_idx;
+                    let file = typescript_relative_path(index, &info.file_path);
+                    for &(line, column) in &info.jsx_sites {
+                        append_jsx_call_site(node, &file, line, column);
+                    }
+                    if info.jsx_sites_truncated {
+                        node["jsxCallSitesTruncated"] = json!(true);
+                    }
+                    if let Some(id) = index.ts_symbol_id(info.di) {
+                        node["symbolId"] = json!(id);
+                    }
+                }
+            };
             // Impact analysis: check if this caller is a test method
             if self.ctx.impact_analysis {
                 let caller_def = &self.ctx.def_idx.definitions[info.di as usize];
@@ -5368,6 +5415,7 @@ impl CallerTreeBuilder<'_> {
                     if info.has_import_edge {
                         node["file"] = json!(typescript_relative_path(self.ctx.def_idx, &info.file_path));
                     }
+                    add_jsx_sites(&mut node);
 
                     if self.ctx.include_body {
                         let caller_line_end = self.ctx.def_idx.definitions.get(info.di as usize)
@@ -5418,6 +5466,7 @@ impl CallerTreeBuilder<'_> {
             if info.has_import_edge {
                 node["file"] = json!(typescript_relative_path(self.ctx.def_idx, &info.file_path));
             }
+            add_jsx_sites(&mut node);
 
             // Inject body if requested
             if self.ctx.include_body {
@@ -5916,7 +5965,7 @@ impl CalleeTreeBuilder<'_> {
         }
 
         let mut callees: Vec<Value> = Vec::new();
-        let mut seen_callees: HashSet<u32> = HashSet::new();
+        let mut seen_callees: HashMap<u32, Option<usize>> = HashMap::new();
         let mut seen_ambiguous_calls: HashSet<(u32, &str, u32)> = HashSet::new();
         let mut level_candidates_seen = 0usize;
 
@@ -5928,11 +5977,13 @@ impl CalleeTreeBuilder<'_> {
             };
 
             for (call_ordinal, call) in call_sites.iter().enumerate() {
-                if matches!(call.call_kind, CallSiteKind::TypeScriptModuleCall { .. }) {
+                let jsx_column = call.call_kind.jsx_column();
+                if call.call_kind.typescript_import().is_some() || jsx_column.is_some() {
                     let outcome = def_idx.typescript_import_graph().by_site.get(&(method_di, call_ordinal));
                     let reason = match outcome.map(AsRef::as_ref) {
                         Some(ImportResolution::Exact(_)) => None,
                         Some(ImportResolution::Partial { reason, .. }) => Some(reason.code()),
+                        None if jsx_column.is_some() => Some("typescript_unresolved_jsx_binding"),
                         None => Some("typescript_module_facts_missing"),
                     };
                     if let Some(reason) = reason {
@@ -6046,15 +6097,28 @@ impl CalleeTreeBuilder<'_> {
                         continue;
                     }
 
-                    if seen_callees.contains(&callee_di) { continue; }
+                    let add_jsx_site = |node: &mut Value, column| {
+                        let caller_file = &def_idx.files[def_idx.definitions[method_di as usize].file_id as usize];
+                        append_jsx_call_site(node, &typescript_relative_path(def_idx, caller_file), call.line, column);
+                        if node.get("symbolId").is_none() && let Some(id) = def_idx.ts_symbol_id(callee_di) {
+                            node["symbolId"] = json!(id);
+                        }
+                        node["file"] = json!(typescript_relative_path(def_idx, callee_file));
+                    };
+                    if let Some(&previous) = seen_callees.get(&callee_di) {
+                        if let (Some(previous), Some(column)) = (previous, jsx_column) {
+                            add_jsx_site(&mut callees[previous], column);
+                        }
+                        continue;
+                    }
                     if level_candidates_seen >= limits.max_callers_per_level {
-                        seen_callees.insert(callee_di);
+                        seen_callees.insert(callee_di, None);
                         self.per_level_dropped += 1;
                         continue;
                     }
                     let candidate_position = level_candidates_seen;
                     level_candidates_seen += 1;
-                    seen_callees.insert(callee_di);
+                    seen_callees.insert(callee_di, None);
                     if !self.select_root_candidate(current_depth, candidate_position) {
                         continue;
                     }
@@ -6083,10 +6147,13 @@ impl CalleeTreeBuilder<'_> {
                     if let Some(ref parent) = callee_def.parent {
                         node["class"] = json!(parent);
                     }
-                    if matches!(call.call_kind, CallSiteKind::TypeScriptModuleCall { .. }) {
+                    if call.call_kind.typescript_import().is_some() {
                         node["file"] = json!(typescript_relative_path(def_idx, callee_file));
                     } else if let Some(fname) = Path::new(callee_file).file_name().and_then(|f| f.to_str()) {
                         node["file"] = json!(fname);
+                    }
+                    if let Some(column) = jsx_column {
+                        add_jsx_site(&mut node, column);
                     }
                     if let Some(PartialReceiver::Typed(_, ty)) = partial {
                         node["receiverType"] = json!(ty);
@@ -6113,6 +6180,7 @@ impl CalleeTreeBuilder<'_> {
                         );
                     }
 
+                    seen_callees.insert(callee_di, Some(callees.len()));
                     callees.push(node);
                 }
             }
@@ -6316,6 +6384,7 @@ fn call_site_kind_matches(call_kind: CallSiteKind, definition: &DefinitionEntry)
         CallSiteKind::TypeScriptDynamicCallableParameter
         | CallSiteKind::TypeScriptUnresolvedLocal
         | CallSiteKind::TypeScriptModuleCall { .. }
+        | CallSiteKind::TypeScriptJsx { .. }
         | CallSiteKind::TypeScriptUnknownGlobal => false,
     }
 }
@@ -6343,7 +6412,7 @@ fn resolve_call_site_for_graph_with_evidence(
     policy: ResolutionPolicy,
     production_only: bool,
 ) -> (CSharpCallResolution, Vec<u32>) {
-    if matches!(call.call_kind, CallSiteKind::TypeScriptModuleCall { .. }) {
+    if call.call_kind.typescript_import().is_some() || call.call_kind.jsx_column().is_some() {
         let targets = match def_idx.typescript_import_graph().by_site.get(&(caller_def_idx, call_ordinal))
             .map(AsRef::as_ref)
         {
@@ -7949,6 +8018,7 @@ fn resolve_call_site_with_evidence(
         CallSiteKind::TypeScriptDynamicCallableParameter
         | CallSiteKind::TypeScriptUnresolvedLocal
         | CallSiteKind::TypeScriptModuleCall { .. }
+        | CallSiteKind::TypeScriptJsx { .. }
         | CallSiteKind::TypeScriptUnknownGlobal => return CallSiteResolution::default(),
         CallSiteKind::TypeScriptAnalysisIncomplete => return CallSiteResolution::default(),
         _ => {}

@@ -163,6 +163,22 @@ mod typescript {
         assert_eq!(diagnostic["resolution"]["candidates"], json!(candidates), "{output}");
     }
 
+    fn jsx_test_id(server: &mut Server, name: &str, file: &str) -> String {
+        let result = server.call("xray_definitions", json!({
+            "name": [name], "file": [file], "exactNameOnly": true,
+        }));
+        let definitions = result["definitions"].as_array().unwrap_or_else(|| panic!("{result}"));
+        assert_eq!(definitions.len(), 1, "{result}");
+        definitions[0]["symbolId"].as_str()
+            .unwrap_or_else(|| panic!("missing exact TS root: {result}")).to_string()
+    }
+
+    fn exact_ts_callers(server: &mut Server, id: &str, direction: &str) -> Value {
+        server.call("xray_callers", json!({
+            "targets": [{"symbolId": id}], "direction": direction, "depth": 1,
+        }))
+    }
+
     #[test]
     fn typescript_modules_resolve_the_public_callers_matrix() {
         let fixture = Fixture::empty("ts403-matrix-", "ts,tsx");
@@ -348,6 +364,255 @@ mod typescript {
         let diagnostics = output["typescriptModuleDiagnostics"]["items"].as_array().unwrap();
         assert!(diagnostics.iter().all(|site| site["file"] == "callers.ts"
             && site["resolution"]["reason"] == "typescript_export_unsupported"), "{output}");
+    }
+
+    #[test]
+    fn typescript_jsx_exact_roots_resolve_static_component_usage() {
+        let fixture = Fixture::empty("ts407-jsx-", "ts,tsx");
+        put(&fixture, "a.tsx", concat!(
+            "export function Card() { return <span/>; }\n",
+            "export function Named() { return <b/>; }\n",
+            "export default function Actual() { return <i/>; }\n",
+        ));
+        put(&fixture, "b.tsx", "export function Card() { return <span/>; }\n");
+        let paired = "export function Parent() { Alias(); return <><Alias></Alias><Alias/></>; }";
+        put(&fixture, "parent.tsx", &[concat!(
+            "import DefaultCard, { Card as Alias, Named } from './a';\n",
+            "import * as UI from './a';\n",
+            "import type { Card as TypeOnly } from './b';\n",
+            "const Lazy = lazy(() => import('./a'));\n",
+            "const Local = () => <strong/>;\n",
+            "export function Variants() { return <><Named/><DefaultCard/><UI.Card/><Local/></>; }\n",
+            "export function Runtime(Alias: any, Items: any) { return <><Alias/><Lazy/><Items.Card/><TypeOnly/><Named/></>; }\n",
+        ), paired, "\n"].concat());
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        let card = jsx_test_id(&mut server, "Card", "a.tsx");
+        let parent = jsx_test_id(&mut server, "Parent", "parent.tsx");
+        let up = exact_ts_callers(&mut server, &card, "up");
+        let nodes = up["callTree"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2, "{up}");
+        let parent_node = nodes.iter().find(|node| node["symbolId"] == parent)
+            .unwrap_or_else(|| panic!("{up}"));
+        let sites = paired.match_indices("<Alias").map(|(column, _)| json!({
+            "kind": "typescriptJsx", "file": "parent.tsx", "line": 8, "column": column + 1,
+        })).collect::<Vec<_>>();
+        assert_eq!(parent_node["jsxCallSites"], json!(sites));
+        let down = exact_ts_callers(&mut server, &parent, "down");
+        assert_edge(&down, "Card", "a.tsx");
+        assert_eq!(down["callTree"][0]["symbolId"], card, "{down}");
+        assert_eq!(down["callTree"][0]["jsxCallSites"], json!(sites), "{down}");
+        let other = jsx_test_id(&mut server, "Card", "b.tsx");
+        let other = exact_ts_callers(&mut server, &other, "up");
+        assert_eq!(other["callTree"], json!([]), "{other}");
+
+        let variants = jsx_test_id(&mut server, "Variants", "parent.tsx");
+        let result = exact_ts_callers(&mut server, &variants, "down");
+        let nodes = result["callTree"].as_array().unwrap();
+        assert_eq!(nodes.len(), 4, "{result}");
+        for (name, file) in [("Named", "a.tsx"), ("Actual", "a.tsx"), ("Card", "a.tsx"), ("Local", "parent.tsx")] {
+            let id = jsx_test_id(&mut server, name, file);
+            assert!(nodes.iter().any(|node| node["symbolId"] == id && node["method"] == name
+                && node["jsxCallSites"].as_array().is_some_and(|sites| sites.len() == 1)), "{result}");
+            let ancestors = exact_ts_callers(&mut server, &id, "up");
+            assert!(ancestors["callTree"].as_array().unwrap().iter()
+                .any(|node| node["symbolId"] == variants), "{ancestors}");
+        }
+        assert!(result["summary"].get("unresolvedCallReasons").is_none(), "{result}");
+        let runtime = jsx_test_id(&mut server, "Runtime", "parent.tsx");
+        let result = exact_ts_callers(&mut server, &runtime, "down");
+        assert_edge(&result, "Named", "a.tsx");
+        assert_eq!(result["resultStatus"]["safeForExhaustiveClaims"], false, "{result}");
+        assert_eq!(result["summary"]["unresolvedCallReasons"]["typescript_unresolved_jsx_binding"], 3, "{result}");
+        assert_eq!(result["summary"]["unresolvedCallReasons"]["typescript_type_only_binding"], 1, "{result}");
+        assert_eq!(result["typescriptModuleDiagnostics"]["items"][0]["kind"], "typescriptJsx", "{result}");
+        let intrinsic = exact_ts_callers(&mut server, &card, "down");
+        assert_eq!(intrinsic["callTree"], json!([]), "{intrinsic}");
+        assert!(intrinsic["summary"].get("unresolvedCallReasons").is_none(), "{intrinsic}");
+    }
+
+    #[test]
+    fn typescript_jsx_reloads_exported_callable_variables() {
+        let fixture = Fixture::empty("ts407-exported-callables-", "ts,tsx");
+        put(&fixture, "page.tsx", concat!(
+            "export const Card = () => <span/>;\n",
+            "export const Header = function Heading() { return <h1/>; };\n",
+            "export const Page = () => <><Card/><Header/></>;\n",
+        ));
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        let page = jsx_test_id(&mut server, "Page", "page.tsx");
+        let mut before = Vec::new();
+        for component in ["Card", "Header"] {
+            let id = jsx_test_id(&mut server, component, "page.tsx");
+            let up = exact_ts_callers(&mut server, &id, "up");
+            assert_edge(&up, "Page", "page.tsx");
+            before.push((id, up["callTree"].clone()));
+        }
+        let down = exact_ts_callers(&mut server, &page, "down");
+        let nodes = down["callTree"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2, "{down}");
+        for (node, ((id, _), name)) in nodes.iter().zip(before.iter().zip(["Card", "Header"])) {
+            assert_eq!(node["method"], name, "{down}");
+            assert_eq!(node["symbolId"], *id, "{down}");
+            assert_eq!(node["jsxCallSites"][0]["kind"], "typescriptJsx", "{down}");
+        }
+        server.shutdown();
+        fs::write(&fixture.debug, "").unwrap();
+
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        assert_jsx_definition_cache_hit(&fixture);
+        assert_eq!(exact_ts_callers(&mut server, &page, "down")["callTree"], down["callTree"]);
+        for (id, up) in before {
+            assert_eq!(exact_ts_callers(&mut server, &id, "up")["callTree"], up);
+        }
+    }
+
+    fn assert_jsx_definition_cache_hit(fixture: &Fixture) {
+        let log = fs::read_to_string(&fixture.debug).unwrap();
+        assert!(log.lines().any(|line| line.contains("| indexLoad |")
+            && line.contains("indexLabel=definition-index")), "{log}");
+        assert!(!log.contains("| definitionsBuildQueued |"), "{log}");
+    }
+
+    #[test]
+    fn typescript_jsx_does_not_resolve_a_function_expression_name_to_an_outer_binding() {
+        let fixture = Fixture::empty("ts407-function-name-", "ts,tsx");
+        put(&fixture, "card.tsx", "export function Card() { return <span/>; }\n");
+        put(&fixture, "page.tsx", concat!(
+            "import { Card } from './card';\n",
+            "export const Inner = function Card() { return <Card/>; };\n",
+            "export function WithGenerator() { const g = function* Card() { yield <Card/>; }; }\n",
+            "export const Outer = () => <Card/>;\n",
+        ));
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        for name in ["Inner", "WithGenerator"] {
+            let id = jsx_test_id(&mut server, name, "page.tsx");
+            let down = exact_ts_callers(&mut server, &id, "down");
+            assert_eq!(down["callTree"], json!([]), "{down}");
+            assert_eq!(down["summary"]["unresolvedCallReasons"]["typescript_unresolved_jsx_binding"], 1, "{down}");
+        }
+        let card = jsx_test_id(&mut server, "Card", "card.tsx");
+        let up = exact_ts_callers(&mut server, &card, "up");
+        assert_edge(&up, "Outer", "page.tsx");
+    }
+
+    #[test]
+    fn typescript_jsx_reloads_and_tracks_import_updates_renames_and_deletes() {
+        let fixture = Fixture::empty("ts407-lifecycle-", "ts,tsx");
+        let component = "export function Card() { return <span/>; }\n";
+        let parent = |module| format!("import {{ Card as Alias }} from './{module}';\nexport function Render() {{ return <Alias/>; }}\n");
+        put(&fixture, "a.tsx", component);
+        put(&fixture, "b.tsx", component);
+        put(&fixture, "render.tsx", &parent("a"));
+        fs::write(&fixture.definitions, bincode::serialize(&(
+            code_xray::clean_path(&fixture.root.to_string_lossy()), 24u32,
+        )).unwrap()).unwrap();
+
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        let id = jsx_test_id(&mut server, "Render", "render.tsx");
+        let a = jsx_test_id(&mut server, "Card", "a.tsx");
+        let b = jsx_test_id(&mut server, "Card", "b.tsx");
+        let original = exact_ts_callers(&mut server, &id, "down");
+        assert_edge(&original, "Card", "a.tsx");
+        let original_up = exact_ts_callers(&mut server, &a, "up");
+        assert_edge(&original_up, "Render", "render.tsx");
+        server.shutdown();
+        let cache = fs::read(&fixture.definitions).unwrap();
+        assert_eq!(&cache[..4], b"XRYS");
+        fs::write(&fixture.debug, "").unwrap();
+
+        let mut server = Server::start_with(&fixture.root, true, "ts,tsx", command());
+        server.wait_ready();
+        assert_eq!(exact_ts_callers(&mut server, &id, "down")["callTree"], original["callTree"]);
+        assert_eq!(exact_ts_callers(&mut server, &a, "up")["callTree"], original_up["callTree"]);
+        assert_jsx_definition_cache_hit(&fixture);
+
+        put(&fixture, "render.tsx", &parent("b"));
+        check_until(&mut server, "Render", |out| out["callTree"][0]["symbolId"] == b);
+        assert_eq!(exact_ts_callers(&mut server, &a, "up")["callTree"], json!([]));
+        assert_edge(&exact_ts_callers(&mut server, &b, "up"), "Render", "render.tsx");
+        let missing = |out: &Value| out["typescriptModuleDiagnostics"]["items"][0]["resolution"]["reason"]
+            == "typescript_module_not_found" && out["callTree"] == json!([]);
+        fs::rename(fixture.root.join("b.tsx"), fixture.root.join("Moved.tsx")).unwrap();
+        check_until(&mut server, "Render", missing);
+        put(&fixture, "render.tsx", &parent("Moved"));
+        let moved = check_until(&mut server, "Render", |out| out["callTree"][0]["file"] == "Moved.tsx");
+        assert_ne!(moved["callTree"][0]["symbolId"], b, "{moved}");
+        let moved_id = jsx_test_id(&mut server, "Card", "Moved.tsx");
+        assert_edge(&exact_ts_callers(&mut server, &moved_id, "up"), "Render", "render.tsx");
+        let stale = |server: &mut Server, id: &str| {
+            let result = server.request("tools/call", json!({
+                "name": "xray_callers", "arguments": {"targets": [{"symbolId": id}], "direction": "up"},
+            }));
+            assert_eq!(result["isError"], true, "{result}");
+            let payload: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["code"], "stale_symbol_id", "{payload}");
+        };
+        stale(&mut server, &b);
+        fs::rename(fixture.root.join("Moved.tsx"), fixture.root.join("moved.tsx")).unwrap();
+        put(&fixture, "render.tsx", &parent("moved"));
+        let case_renamed = check_until(&mut server, "Render", |out| out["callTree"][0]["file"] == "moved.tsx");
+        let current = jsx_test_id(&mut server, "Card", "moved.tsx");
+        assert_ne!(moved_id, current, "{case_renamed}");
+        stale(&mut server, &moved_id);
+        assert_edge(&exact_ts_callers(&mut server, &current, "up"), "Render", "render.tsx");
+        {
+            let clean = Fixture::empty("ts407-clean-rename-", "ts,tsx");
+            put(&clean, "moved.tsx", component);
+            put(&clean, "render.tsx", &parent("moved"));
+            let mut rebuilt = Server::start_with(&clean.root, false, "ts,tsx", command());
+            rebuilt.wait_ready();
+            assert_eq!(jsx_test_id(&mut rebuilt, "Card", "moved.tsx"), current);
+            assert_eq!(exact_ts_callers(&mut rebuilt, &id, "down")["callTree"], case_renamed["callTree"]);
+            rebuilt.shutdown();
+        }
+        server.shutdown();
+        fs::write(&fixture.debug, "").unwrap();
+        let mut server = Server::start_with(&fixture.root, true, "ts,tsx", command());
+        server.wait_ready();
+        assert_jsx_definition_cache_hit(&fixture);
+        assert_eq!(jsx_test_id(&mut server, "Card", "moved.tsx"), current);
+        assert_eq!(exact_ts_callers(&mut server, &id, "down")["callTree"], case_renamed["callTree"]);
+        assert_edge(&exact_ts_callers(&mut server, &current, "up"), "Render", "render.tsx");
+
+        fs::remove_file(fixture.root.join("moved.tsx")).unwrap();
+        let removed = check_until(&mut server, "Render", missing);
+        assert_eq!(exact_ts_callers(&mut server, &a, "up")["callTree"], json!([]));
+        stale(&mut server, &current);
+        server.shutdown();
+        fs::remove_file(&fixture.definitions).unwrap();
+        let mut fresh = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        fresh.wait_ready();
+        let rebuilt = exact_ts_callers(&mut fresh, &id, "down");
+        assert_eq!(rebuilt["callTree"], removed["callTree"]);
+        assert_eq!(rebuilt["typescriptModuleDiagnostics"], removed["typescriptModuleDiagnostics"]);
+        assert_eq!(rebuilt["summary"]["unresolvedCallReasons"], removed["summary"]["unresolvedCallReasons"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn typescript_jsx_preserves_case_distinct_module_identities() {
+        let fixture = Fixture::empty("ts407-case-", "ts,tsx");
+        for (file, parent) in [("Card", "Upper"), ("card", "Lower")] {
+            put(&fixture, &format!("{file}.tsx"), "export function Card() { return <i/>; }\n");
+            put(&fixture, &format!("{parent}.tsx"), &format!(
+                "import {{ Card }} from './{file}';\nexport function {parent}() {{ return <Card/>; }}\n"));
+        }
+        let mut server = Server::start_with(&fixture.root, false, "ts,tsx", command());
+        server.wait_ready();
+        let result = server.call("xray_definitions", json!({"name": ["Card"], "exactNameOnly": true}));
+        let definitions = result["definitions"].as_array().unwrap();
+        assert_eq!(definitions.len(), 2, "{result}");
+        let id = |file: &str| definitions.iter().find(|def| def["file"].as_str()
+            .is_some_and(|path| path.rsplit('/').next() == Some(file))).unwrap()["symbolId"].as_str().unwrap();
+        assert_ne!(id("Card.tsx"), id("card.tsx"));
+        for (file, parent) in [("Card.tsx", "Upper"), ("card.tsx", "Lower")] {
+            assert_edge(&exact_ts_callers(&mut server, id(file), "up"), parent, &format!("{parent}.tsx"));
+        }
     }
 
     #[test]
@@ -882,6 +1147,163 @@ mod typescript {
             assert_eq!(result["callTree"], json!([]), "{result}");
         }
         elapsed
+    }
+
+    mod jsx_benchmark {
+        use super::*;
+
+        fn jsx_benchmark_trial(binary: &Path, candidate: bool, trial: usize) -> [f64; 7] {
+            let fixture = Fixture::empty("ts407-benchmark-", "ts,tsx");
+            for package in 0..20 {
+                put(&fixture, &format!("pkg{package:02}/tsconfig.json"),
+                    r#"{"compilerOptions":{"paths":{"@ui/*":["./*"]}}}"#);
+                for group in 0..50 {
+                    let dir = format!("pkg{package:02}");
+                    let key = package * 50 + group;
+                    put(&fixture, &format!("{dir}/card{group}.tsx"), &format!(
+                        "export function Card() {{ return <div><small/></div>; }}\nexport function Leaf{key}() {{}}\n"));
+                    put(&fixture, &format!("{dir}/barrel{group}.ts"), &format!(
+                        "export {{ Card as Screen, Leaf{key} }} from './card{group}';\n"));
+                    let dependency = if package % 2 == 0 { format!("@ui/barrel{group}") }
+                        else { format!("../pkg{:02}/barrel{group}", package - 1) };
+                    let target = (package / 2 * 2) * 50 + group;
+                    put(&fixture, &format!("{dir}/view{group}.tsx"), &format!(
+                        "import {{ Screen, Leaf{target} }} from '{dependency}';\n\
+                         const Local = () => <strong/>;\n\
+                         export function Render{key}(Runtime: any) {{ return <>{}<Local/><Runtime/></>; }}\n\
+                         export function Ordinary{key}() {{ Leaf{target}(); }}\n",
+                        "<Screen/>".repeat(14),
+                    ));
+                }
+            }
+            let start = |watch| Server::start_with(&fixture.root, watch, "ts,tsx", command_for(binary));
+            let millis = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+            let peak = |server: &mut Server| {
+                let info = server.call("xray_info", json!({}));
+                info["memoryEstimate"]["process"]["peakWorkingSetMB"].as_f64()
+                    .unwrap_or_else(|| panic!("Windows peak RSS missing: {info}"))
+            };
+            let started = Instant::now();
+            let mut server = start(false);
+            server.wait_ready();
+            let index_ms = millis(started);
+            let mut roots = Vec::new();
+            for i in 0..32 {
+                let package = i * 7 % 20;
+                let group = i * 13 % 50;
+                let key = package * 50 + group;
+                let target_package = package / 2 * 2;
+                let target = target_package * 50 + group;
+                let caller = format!("pkg{package:02}/view{group}.tsx");
+                let callee = format!("pkg{target_package:02}/card{group}.tsx");
+                roots.push([
+                    jsx_test_id(&mut server, &format!("Ordinary{key}"), &caller),
+                    jsx_test_id(&mut server, &format!("Leaf{target}"), &callee),
+                    jsx_test_id(&mut server, &format!("Render{key}"), &caller),
+                    jsx_test_id(&mut server, "Card", &callee),
+                ]);
+            }
+            let query = |server: &mut Server, id: &str, kind: usize| {
+                let output = exact_ts_callers(server, id, if kind.is_multiple_of(2) { "down" } else { "up" });
+                assert_eq!(output["rootResolution"]["symbolId"], id, "{output}");
+                let tree = output["callTree"].as_array().unwrap();
+                let count = if kind < 2 || candidate { if kind == 0 { 1 } else { 2 } } else { 0 };
+                assert_eq!(tree.len(), count, "{output}");
+                if candidate && kind >= 2 {
+                    let screen = if kind == 2 { tree.iter().find(|node| node["method"] == "Card").unwrap() }
+                        else { &tree[0] };
+                    assert_eq!(screen["jsxCallSites"].as_array().unwrap().len(), 14, "{output}");
+                }
+                output
+            };
+            let started = Instant::now();
+            query(&mut server, &roots[0][0], 0);
+            let cold_graph_ms = millis(started);
+            for roots in &roots {
+                for (kind, id) in roots.iter().enumerate() { query(&mut server, id, kind); }
+            }
+            let mut samples: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(500));
+            for i in 0..500 {
+                for (kind, times) in samples.iter_mut().enumerate() {
+                    let started = Instant::now();
+                    query(&mut server, &roots[i * 17 % roots.len()][kind], kind);
+                    times.push(millis(started));
+                }
+            }
+            let build_peak = peak(&mut server);
+            let bytes = fs::metadata(&fixture.definitions).unwrap().len();
+            server.shutdown();
+            fs::write(&fixture.debug, "").unwrap();
+
+            let started = Instant::now();
+            let mut server = start(false);
+            server.wait_ready();
+            let reload_ms = millis(started);
+            assert_jsx_definition_cache_hit(&fixture);
+            query(&mut server, &roots[0][0], 0);
+            let mut edits = Vec::with_capacity(100);
+            for i in 0..100 {
+                let started = Instant::now();
+                let edit = server.call("xray_edit", json!({
+                    "path": "pkg00/view0.tsx",
+                    "operations": [{"startLine": 1, "endLine": 0, "content": "// benchmark edit"}],
+                }));
+                assert_eq!(edit["defIndexUpdated"], true, "{edit}");
+                if candidate {
+                    let jsx = query(&mut server, &roots[0][2], 2);
+                    assert!(jsx["callTree"].as_array().unwrap().iter()
+                        .all(|node| node["jsxCallSites"][0]["line"] == 4 + i), "{jsx}");
+                } else {
+                    let ordinary = query(&mut server, &roots[0][0], 0);
+                    assert_eq!(ordinary["callTree"][0]["callSiteLine"], 5 + i, "{ordinary}");
+                }
+                edits.push(millis(started));
+            }
+            let peak_mb = build_peak.max(peak(&mut server));
+            server.shutdown();
+            let p95 = |values: &mut [f64]| {
+                values.sort_unstable_by(f64::total_cmp);
+                values[(values.len() * 95).div_ceil(100) - 1]
+            };
+            let [ordinary_down, ordinary_up, jsx_down, jsx_up] = samples.each_mut().map(|values| p95(values));
+            let edit_p95 = p95(&mut edits);
+            let label = if candidate { "candidate" } else { "baseline" };
+            println!("{label} trial={trial} build={index_ms:.2}ms reload={reload_ms:.2}ms peak={peak_mb:.1}MiB \
+                ordinary p95 down/up={ordinary_down:.3}/{ordinary_up:.3}ms JSX p95 down/up={jsx_down:.3}/{jsx_up:.3}ms \
+                edit p95={edit_p95:.3}ms cold graph={cold_graph_ms:.3}ms index={bytes} bytes");
+            [index_ms, reload_ms, peak_mb, ordinary_down, ordinary_up, edit_p95, cold_graph_ms]
+        }
+
+        #[test]
+        #[ignore = "requires matched Windows release binaries; see docs/benchmarks.md"]
+        fn typescript_jsx_monorepo_benchmark() {
+            let binary = |name| fs::canonicalize(std::env::var_os(name).expect(name)).unwrap();
+            let baseline = binary("XRAY_407_BASELINE");
+            let candidate = binary("XRAY_407_CANDIDATE");
+            assert_ne!(baseline, candidate);
+            let mut results: [[Vec<f64>; 7]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
+            for trial in 0..5 {
+                for is_candidate in [trial % 2 != 0, trial % 2 == 0] {
+                    let binary = if is_candidate { &candidate } else { &baseline };
+                    let measurements = jsx_benchmark_trial(binary, is_candidate, trial + 1);
+                    for (samples, value) in results[usize::from(is_candidate)].iter_mut().zip(measurements) {
+                        samples.push(value);
+                    }
+                }
+            }
+            let [before, after] = results.map(|metrics| metrics.map(|mut samples| {
+                samples.sort_unstable_by(f64::total_cmp);
+                samples[2]
+            }));
+            let names = ["cold build", "reload", "peak RSS", "ordinary down p95", "ordinary up p95", "edit p95"];
+            let budgets: [(f64, f64); 6] = [(0.10, 0.0), (0.10, 0.0), (0.10, 0.0),
+                (0.15, 2.0), (0.15, 2.0), (0.20, 25.0)];
+            for ((&name, (ratio, floor)), (&before, &after)) in names.iter().zip(budgets).zip(before.iter().zip(&after)) {
+                let max = before + (before * ratio).max(floor);
+                assert!(after <= max, "{name}: {after:.3} vs baseline {before:.3} (max {max:.3})");
+            }
+            println!("median baseline={before:.3?}; median candidate={after:.3?}");
+        }
     }
 
     fn benchmark_trial(binary: &Path, candidate: bool, trial: usize) -> (Vec<f64>, u64) {
