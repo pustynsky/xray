@@ -1233,9 +1233,16 @@ mod typescript {
         assert_eq!(callers(&mut server, "up", "app-one")["callTree"], json!([]));
         drop(server);
 
+        fs::write(&fixture.debug, "").unwrap();
         {
             let mut restarted = Server::start_with(&fixture.root, true, "ts,html,htm", command());
             restarted.wait_ready();
+            // Hot load publishes the persisted checkpoint before the non-blocking
+            // startup reconciliation applies later edits; compare the reconciled result.
+            angular_roots_until(&mut restarted, "app-two", |result| result["callTree"] == two["callTree"]);
+            let log = fs::read_to_string(&fixture.debug).unwrap();
+            assert!(log.lines().any(|line| line.contains("| definitionsReady |")
+                && line.contains("cacheHitDefinitions=true")), "{log}");
             assert_eq!(callers(&mut restarted, "up", "app-two")["callTree"], two["callTree"]);
             assert_eq!(callers(&mut restarted, "up", "app-one")["callTree"], json!([]));
         }
