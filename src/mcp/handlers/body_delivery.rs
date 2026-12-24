@@ -165,18 +165,25 @@ pub(crate) fn has_body_reads(output: &Value) -> bool {
 
 pub(crate) fn refresh_accounting(output: &mut Value) {
     let mut total = 0usize;
-    let mut partial = false;
+    let mut byte_cut = false;
     let mut found = false;
     visit_entries(output, &mut |entry| {
         if let Some(body) = entry.get("body").and_then(Value::as_array) {
             total += body.len();
             found = true;
-            partial |= entry["bodyComplete"] == false;
+            byte_cut |= entry["bodyByteBudgetCut"] == true;
         }
     });
     if !found { return; }
+    let source_unavailable = output.pointer("/resultStatus/reasons").and_then(Value::as_array)
+        .is_some_and(|reasons| reasons.iter().any(|reason| reason == "body_source_unavailable"));
+    let requested = output.pointer("/resultStatus/total/bodyLines").and_then(Value::as_u64)
+        .filter(|_| !source_unavailable);
     if let Some(summary) = output.get_mut("summary") {
         summary["totalBodyLinesReturned"] = json!(total);
+        if let Some(requested) = requested.filter(|requested| *requested > total as u64) {
+            summary["totalBodyLinesAvailable"] = json!(requested);
+        }
     }
     if let Some(status) = output.get_mut("resultStatus").and_then(Value::as_object_mut) {
         if let Some(shown) = status.get_mut("shown") { shown["bodyLines"] = json!(total); }
@@ -185,17 +192,25 @@ pub(crate) fn refresh_accounting(output: &mut Value) {
         {
             omitted["bodyLines"] = json!(available.saturating_sub(total as u64));
         }
-        if partial {
+        if byte_cut {
             status.insert("complete".to_string(), json!(false));
             status.insert("safeForExhaustiveClaims".to_string(), json!(false));
             status.insert("safeForExactSemantics".to_string(), json!(false));
-            status.insert("status".to_string(), json!("partial"));
+            if status.get("status").is_none_or(|value| value == "complete") {
+                status.insert("status".to_string(), json!("partial"));
+            }
             status.insert("evidenceLevel".to_string(), json!("truncated_body"));
+            if let Some(reasons) = status.entry("reasons").or_insert_with(|| json!([])).as_array_mut()
+                && !reasons.iter().any(|reason| reason == "body_byte_budget")
+            {
+                reasons.push(json!("body_byte_budget"));
+            }
         }
     }
 }
 
-pub(crate) fn fit_body_fragments(output: &mut Value, max_bytes: usize) {
+pub(crate) fn fit_body_fragments(output: &mut Value, max_bytes: usize) -> bool {
+    let mut changed = false;
     loop {
         if delivered_size(output) <= max_bytes { break; }
         let mut selected = None;
@@ -215,6 +230,7 @@ pub(crate) fn fit_body_fragments(output: &mut Value, max_bytes: usize) {
             position += 1;
         });
         let Some((selected, count)) = selected else { break; };
+        changed = true;
         let mut original = Value::Null;
         let mut minimum_size = 0;
         position = 0;
@@ -250,6 +266,7 @@ pub(crate) fn fit_body_fragments(output: &mut Value, max_bytes: usize) {
             refresh_accounting(output);
         }
     }
+    changed
 }
 
 fn crop_body(entry: &mut Value, keep: usize) {
@@ -265,6 +282,7 @@ fn crop_body(entry: &mut Value, keep: usize) {
         body.truncate(keep);
     }
     entry["bodyStartLine"] = json!(start + offset as u64);
+    entry["bodyByteBudgetCut"] = json!(true);
     super::utils::refresh_body_metadata(entry);
     refresh_continuation(entry);
 }
@@ -284,7 +302,8 @@ pub(crate) fn finalize_metadata(output: &mut Value) {
         if let Some(object) = entry.as_object_mut() {
             for key in ["bodyRead", "bodyFile", "bodySourceHash", "bodyDefinitionStartLine",
                 "bodyDefinitionEndLine", "bodyAvailableStartLine", "bodyRequestedStartLine",
-                "bodyRequestedEndLine", "bodyExplicitRange"]
+                "bodyRequestedEndLine", "bodyExplicitRange", "bodyLineBudgetCut",
+                "bodySourceUnavailable", "bodyByteBudgetCut"]
             {
                 object.remove(key);
             }
@@ -673,6 +692,72 @@ mod tests {
         let text = &result.content[0].text;
         let json = text.split_once("\n\n").map(|(_, suffix)| suffix).unwrap_or(text);
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn body_delivery_replay_after_rebuild_and_workspace_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::canonicalize_test_root(temp.path());
+        let first = base.join("first");
+        let second = base.join("second");
+        let path = first.join("sample.rs");
+        let source = "fn compute() {\n    // first\n    // second\n}\nfn control() {}\n";
+        for root in [&first, &second] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("sample.rs"), source).unwrap();
+        }
+        let ctx = HandlerContext {
+            def_index: Some(Arc::new(RwLock::new(DefinitionIndex::default()))),
+            server_ext: "rs".to_string(),
+            def_extensions: vec!["rs".to_string()],
+            index_base: base.join("indexes"),
+            ..Default::default()
+        };
+        {
+            let mut workspace = ctx.workspace.write().unwrap();
+            workspace.set_dir(crate::clean_path(&first.to_string_lossy()));
+            workspace.mode = super::super::WorkspaceBindingMode::ManualOverride;
+        }
+        let rebuild = |root: &std::path::Path| {
+            let result = dispatch_tool(&ctx, "xray_reindex_definitions", &json!({"dir": root}));
+            assert!(!result.is_error, "{}", result.content[0].text);
+        };
+        rebuild(&first);
+        let query = |file: &std::path::Path| json!({
+            "file": [file], "name": ["compute"], "exactNameOnly": true,
+            "includeBody": true, "maxBodyLines": 2,
+        });
+        let response = dispatch_tool(&ctx, "xray_definitions", &query(&path));
+        assert!(!response.is_error, "{}", response.content[0].text);
+        let output = payload(&response, 16384);
+        let next = &output["definitions"][0]["bodyContinuation"]["nextArgs"];
+        assert!(next.is_object());
+
+        rebuild(&first);
+        let response = dispatch_tool(&ctx, "xray_definitions", next);
+        assert!(!response.is_error, "{}", response.content[0].text);
+        assert_eq!(payload(&response, 16384)["definitions"][0]["body"], json!(["    // second", "}"]));
+
+        std::fs::write(&path, source.replace("second", "edited")).unwrap();
+        let stale = dispatch_tool(&ctx, "xray_definitions", next);
+        assert!(stale.is_error);
+        assert_eq!(payload(&stale, 16384)["error"]["code"], "body_source_changed");
+
+        std::fs::write(&path, "fn control() {}\n").unwrap();
+        rebuild(&first);
+        let missing = dispatch_tool(&ctx, "xray_definitions", next);
+        assert!(missing.is_error);
+        assert_eq!(payload(&missing, 16384)["error"]["code"], "body_target_changed");
+
+        // The old source still exists unchanged, but belongs to the previous workspace.
+        std::fs::write(&path, source).unwrap();
+        rebuild(&second);
+        let switched = dispatch_tool(&ctx, "xray_definitions", next);
+        assert!(switched.is_error, "{}", switched.content[0].text);
+        assert_eq!(payload(&switched, 16384)["error"]["code"], "body_target_changed");
+        let fresh = dispatch_tool(&ctx, "xray_definitions", &query(&second.join("sample.rs")));
+        assert!(!fresh.is_error, "{}", fresh.content[0].text);
+        assert_eq!(payload(&fresh, 16384)["definitions"][0]["body"], json!(["fn compute() {", "    // first"]));
     }
 
     #[test]

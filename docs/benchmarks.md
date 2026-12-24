@@ -48,6 +48,19 @@ forms. Each condition uses 20 warmups and 100 alternating samples per binary.
 The maximum allowed increase is 5% for the median and 10% for p95, each with a
 0.5 ms absolute noise floor. Startup and cache construction are not timed.
 
+## Small source-body responses
+
+Build and preserve both binaries as above, then run:
+
+```powershell
+python benches\compare_body_mcp.py <baseline-xray.exe> <candidate-xray.exe>
+```
+
+The harness serves identical copies of a deterministic 24-function Rust fixture
+and compares metadata-only, single-body, doc-comment, small-set and callers
+responses that deliver complete bodies without paging. Delivered entries and
+shown counts must match. It uses the same samples and limits as the grep comparison.
+
 ## Test environments
 
 Benchmarks were measured on two machines to show hardware-dependent variability:

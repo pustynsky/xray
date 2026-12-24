@@ -284,9 +284,38 @@ Example:
 
 Set `XRAY_TRANSPORT_MAX_BYTES` in the MCP server environment when a client needs a hard response-text limit. For example, `16384` caps the combined UTF-8 text blocks, including guidance and metrics, at 16 KiB. The value must be an integer of at least 512. It is read when finalizing each response; unset leaves the existing per-tool budgets in place. This is a text-content limit, not a limit on the surrounding JSON-RPC envelope. If useful content cannot fit, Xray returns a compact error instead of claiming a complete result.
 
-With `includeBody=true`, `containsLine` centers the available body window on the requested line. Explicit `bodyLineStart`/`bodyLineEnd` ranges take precedence. `bodyStartLine` and `bodyEndLine` describe the actual delivered fragment; `bodyAnchorVisible` reports whether it contains the anchor. `bodyComplete` covers the whole definition (and requested doc comments), while `bodyRangeComplete` covers only the requested range.
+With `includeBody=true`, `containsLine` centers the available body window on the
+requested line. The inclusive, 1-based `bodyLineStart`/`bodyLineEnd` range takes
+precedence and is intersected with the definition bounds. With
+`includeDocComments=true`, those bounds include adjacent doc comments. The
+per-body `maxBodyLines` and shared `maxTotalBodyLines` cap delivery within that
+range; zero disables only the corresponding line cap. The response byte budget
+still applies and can cut the fragment further at a line boundary.
 
-Partial bodies provide `bodyContinuation.beforeArgs` and/or `nextArgs` for `xray_definitions`. Pass these argument objects unchanged. They target one exact source file and definition range through `bodyTarget`, with a SHA-256 hash of the decoded file snapshot used for the read. A changed source or missing/ambiguous definition requires a fresh lookup. Cross-tool filters that cannot be represented by `xray_definitions` produce `bodyContinuationUnavailable` instead of a broader query.
+`bodyStartLine` and `bodyEndLine` describe the delivered fragment;
+`bodyAnchorVisible` reports whether it contains the anchor. `bodyComplete`
+covers the whole definition (including requested doc comments), while
+`bodyRangeComplete` covers only the range requested by this call. A range that
+does not intersect the definition is an empty request: the entry has an empty
+`body` with `bodyOmitted`, `bodyRangeComplete: true`, and no budget reason.
+Body-line accounting compares that request with the delivered lines. Budget reasons
+distinguish line limits (`body_line_budget`) from byte fitting
+(`body_byte_budget`); choosing a smaller range is not a budget cut.
+
+Partial bodies can provide `bodyContinuation.beforeArgs` and/or `nextArgs` for
+`xray_definitions`. Pass these argument objects unchanged. The exact file,
+name, kind, parent (when present), and indexed start/end lines identify the
+definition. `bodyTarget.sourceHash` is the SHA-256 of the decoded file snapshot.
+Changing only the budget can resize delivery for the same requested interval;
+changing the interval, target, doc-comment setting, or filters is a new read.
+Cross-tool filters that cannot be represented by `xray_definitions` produce
+`bodyContinuationUnavailable` instead of a broader query.
+
+An index rebuild alone does not invalidate an unchanged, authorized target.
+If Xray reports `body_source_changed` or `body_target_changed`, restart the
+lookup and do not combine those fragments with a new read. The target must
+remain authorized in the active workspace; switching workspaces does not
+rebind the continuation to an identically named file in the new workspace.
 
 For a local question, a complete requested range may be sufficient. For a
 whole-symbol read, track delivered ranges and every outstanding before/after
@@ -1050,8 +1079,11 @@ permitted exact raw read.
 
 When a definition's body exceeds `maxBodyLines`, the `body` array is truncated and `bodyTruncated: true` is set. When the global `maxTotalBodyLines` budget is exhausted, remaining definitions receive `bodyOmitted: true` with a `bodyWarning` message. If the source file cannot be read, `bodyError` is returned instead.
 
-`totalBodyLinesAvailable` describes available source lines, not a byte estimate
-or a required retry budget. Short bodies are previews; read enough source,
+`totalBodyLinesReturned` counts delivered body lines. When line or byte limits
+leave delivery short, `totalBodyLinesAvailable` counts the lines this call requested, after applying
+doc comments and explicit ranges; it is omitted when a source is unavailable.
+Definition, `containsLine`, and caller responses use the same accounting. It is
+not a byte estimate or a required retry budget. Short bodies are previews; read enough source,
 helpers and tests for the question. Follow returned `bodyContinuation` arguments
 for source still needed instead of blindly raising line caps or re-reading
 intentional parent metadata. Absolute `bodyLineStart`/`bodyLineEnd` ranges are

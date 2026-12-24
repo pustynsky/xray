@@ -17,6 +17,9 @@
   top-level, non-generic class without a primary constructor. Conflicts and
   possible shadowing prevent exhaustive claims. Older definition indexes rebuild
   on upgrade (version 20).
+- **Report what each source-body page actually delivers.** Definition and caller
+  responses account for the requested lines, including doc comments, and
+  distinguish line and byte limits from an intentional slice (#425).
 - **Handle a final 10 MiB MCP request without a newline.** The shared proxy
   now returns the reply and exits when the client closes stdin, matching
   standalone mode (#629). A client-supplied newline still counts toward the limit.
