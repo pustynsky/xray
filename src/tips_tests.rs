@@ -429,6 +429,26 @@ fn test_routing_critical_tools_have_hints() {
             tool_name, &tool.description[..80.min(tool.description.len())]
         );
     }
+
+    // The opening must stand alone: hosts may truncate or rank descriptions by their start.
+    for (tool_name, directive) in [
+        ("xray_grep", "ALWAYS use instead of built-in"),
+        ("xray_fast", "ALWAYS use instead of built-in"),
+        ("xray_definitions", "ALWAYS use instead of built-in"),
+        ("xray_callers", "use before text search"),
+    ] {
+        let tool = tools.iter().find(|t| t.name == tool_name).unwrap();
+        let opening: String = tool.description.chars().take(200).collect();
+        assert!(opening.starts_with("PREFERRED") && opening.contains(directive),
+            "{tool_name} should open with a firm routing directive ('{directive}'): {opening}");
+    }
+
+    let unavailable = tool_definitions(&[]);
+    for tool_name in ["xray_definitions", "xray_callers"] {
+        let tool = unavailable.iter().find(|t| t.name == tool_name).unwrap();
+        assert!(!tool.description.contains("PREFERRED") && !tool.description.contains("ALWAYS"),
+            "{tool_name} must not claim preference when unavailable: {}", tool.description);
+    }
 }
 
 /// Instructions should contain fallback rule for uncertainty.

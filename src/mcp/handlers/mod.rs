@@ -77,7 +77,7 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
     let mut tools = vec![
         ToolDefinition {
             name: "xray_grep".to_string(),
-            description: "Preferred indexed-content search; use before built-in text/regex search. Language-agnostic. Supports token, substring (default), regex, phrase, and lineRegex modes; multi-term OR/AND; scope and exclusion filters. Results use deterministic relevance ranking. Pagination runs after ranking and substring-OR auto-balance but before previews; `maxResults` is page size and `continuationToken` advances by complete files actually returned. `countOnly` is global and rejects cursors. Narrow with dir/ext/excludeDir for focused results. Each `terms` array entry is preserved, including literal commas.".to_string(),
+            description: "PREFERRED content search. ALWAYS use instead of built-in or shell text search (grep, rg, search_files) for indexed files. Built-in fallback: hidden, ignored or unindexed files. Language-agnostic. Supports token, substring (default), regex, phrase, and lineRegex modes; multi-term OR/AND; scope and exclusion filters. Results use deterministic relevance ranking. Pagination runs after ranking and substring-OR auto-balance but before previews; `maxResults` is page size and `continuationToken` advances by complete files actually returned. `countOnly` is global and rejects cursors. Narrow with dir/ext/excludeDir for focused results. Each `terms` array entry is preserved, including literal commas.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -178,7 +178,7 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
 
         ToolDefinition {
             name: "xray_fast".to_string(),
-            description: "PREFERRED indexed file lookup (auto-builds index). Use instead of built-in listings. Batch patterns with OR; list with pattern=['*'] or [] plus dir; dirsOnly=true sorts by fileCount. Results are unbounded by default: use countOnly for existence, scope large searches with dir/ext or cap with maxResults.".to_string(),
+            description: "PREFERRED file lookup (auto-builds index). ALWAYS use instead of built-in or shell file search and listing (glob, list_files, list_directory), for any extension. Built-in fallback: hidden, ignored or out-of-workspace paths. Batch patterns with OR; list with pattern=['*'] or [] plus dir; dirsOnly=true sorts by fileCount. Results are unbounded by default: use countOnly for existence, scope large searches with dir/ext or cap with maxResults.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -274,6 +274,8 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
             } else {
                 format!(
                     "PREFERRED for code exploration and source-body reading. \
+                     ALWAYS use instead of built-in file reads (view, read_file) for indexed definitions; \
+                     raw reads only when Xray cannot supply required context or edit ranges. \
                      Read identified symbols or containsLine targets directly with includeBody=true; no overview required. \
                      Verify file/signature/range. Bodies are not whole files; containers overlap members. \
                      For autoSummary, narrow metadata queries or use offset=0 for a list. \
@@ -455,7 +457,7 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
                 "Call chain analysis not available — definition index not configured. Start server with --definitions flag.".to_string()
             } else {
                 format!(
-                    "RECOMMENDED for DI-aware caller/callee trees with signatures, paths and lines. Supports {} with --definitions. \
+                    "PREFERRED for finding callers and callees; use before text search. DI-aware trees with signatures, paths and lines. Supports {} with --definitions. \
                      Specify class when known to avoid mixing names. AST matching supports direct receivers, injected fields, \
                      typed C#/TypeScript parameters and compatible ternary/coalescing receivers, but can miss locals or dynamic calls. \
                      For TSX, query an exact symbolId to navigate statically bound JSX components up or down. JSX edges include \
