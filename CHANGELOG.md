@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **State clearly when to use Xray instead of built-in tools.** The descriptions
+  of `xray_grep`, `xray_fast` and `xray_definitions` now open with the built-in
+  search, listing or read they replace and when a built-in is still right.
+  `xray_callers` asks to be used before text search. Tool schemas and results
+  are unchanged.
 - **Speed up `xray_grep` `lineRegex` searches that contain a word anywhere.**
   Xray now skips files that lack the words a pattern requires, even when the
   pattern starts with something else. For example, `//\s*(TODO|FIXME)` reads
