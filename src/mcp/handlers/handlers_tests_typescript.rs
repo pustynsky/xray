@@ -860,8 +860,9 @@ fn test_ts_xray_definitions_base_type_abstract() {
 fn test_ts_optional_members_and_parameters_survive_reload() {
     let temp = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let root = crate::canonicalize_test_root(temp.path()).to_string_lossy().into_owned();
-    let path = temp.path().join("type-a.ts");
+    let root = crate::canonicalize_test_root(temp.path());
+    let path = root.join("type-a.ts");
+    let root = root.to_string_lossy().into_owned();
     let source = r#"interface TypeA {
   readonly fieldA?: string | null;
   fieldB: string | null | undefined;
@@ -960,6 +961,7 @@ interface TypeC { methodA(): void; }
     let mut updated = crate::definitions::load_definition_index(&root, "ts", cache.path()).unwrap();
     std::fs::write(&path, source.replace("paramA?: string, paramB = 0", "paramA: string, paramB?: number")).unwrap();
     crate::definitions::update_file_definitions(&mut updated, &path);
+    assert_eq!(updated.files.len(), 1, "the update must replace the indexed file");
     crate::definitions::compact_definitions(&mut updated);
     let (list, _, _) = query(updated);
     let method = list.as_array().unwrap().iter().find(|def| def["name"] == "methodC").unwrap();
