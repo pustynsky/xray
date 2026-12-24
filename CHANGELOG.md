@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.0 (2026-12-24)
+
 - **Preserve UTF-8 BOMs when editing line 1.** `xray_edit` treats an existing BOM as file metadata, so text searches operate on BOM-free content and first-line edits keep the BOM at byte zero. A leading U+FEFF in first-line edit content does not duplicate it. Result hashes and post-write verification include the BOM.
 - **Speed up phrase searches in `xray grep` and `xray_grep` (#676).** Xray
   now looks up each word's prefix in the sorted token list instead of scanning
