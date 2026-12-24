@@ -164,6 +164,7 @@ fn parse_typescript_definitions_impl(
             parent_name,
             &field_types,
             &lexical_model,
+            &definition_by_callable_node,
         );
         if !calls.is_empty() {
             call_sites.push((def_local_idx, calls));
@@ -2116,8 +2117,8 @@ fn extract_type_from_new_expr(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TsBareCallBindingKind {
     Class { definition_line: u32 },
-    SameFile { definition_line: u32 },
-    LocalCallable { definition_line: u32 },
+    SameFile { definition_line: u32, node: usize },
+    LocalCallable { definition_line: u32, node: usize },
     DynamicCallableParameter,
     UnresolvedLocal,
     Imported { binding: u32 },
@@ -2258,10 +2259,10 @@ impl<'tree> TsLexicalModel<'tree> {
             return CallSiteKind::TypeScriptUnresolvedLocal;
         };
         match kind {
-            TsBareCallBindingKind::SameFile { definition_line } => {
+            TsBareCallBindingKind::SameFile { definition_line, .. } => {
                 CallSiteKind::TypeScriptSameFile { definition_line }
             }
-            TsBareCallBindingKind::LocalCallable { definition_line } => {
+            TsBareCallBindingKind::LocalCallable { definition_line, .. } => {
                 CallSiteKind::TypeScriptLocalCallable { definition_line }
             }
             TsBareCallBindingKind::DynamicCallableParameter => {
@@ -2469,8 +2470,8 @@ fn collect_ts_exports(root: tree_sitter::Node, source: &str, model: &TsLexicalMo
     let mut exports = Vec::new();
     let local_export = |name: String| {
         let line = model.scopes[0].bindings.get(&name).and_then(|binding| match binding.kind {
-            TsBareCallBindingKind::LocalCallable { definition_line }
-            | TsBareCallBindingKind::SameFile { definition_line } if binding.reassigned_at.is_empty() => {
+            TsBareCallBindingKind::LocalCallable { definition_line, .. }
+            | TsBareCallBindingKind::SameFile { definition_line, .. } if binding.reassigned_at.is_empty() => {
                 Some(definition_line)
             }
             _ => None,
@@ -2595,9 +2596,9 @@ fn collect_ts_lexical_scopes<'tree>(
             if !name.is_empty() {
                 let definition_line = node.start_position().row as u32 + 1;
                 let kind = if scope == 0 {
-                    TsBareCallBindingKind::SameFile { definition_line }
+                    TsBareCallBindingKind::SameFile { definition_line, node: node.id() }
                 } else {
-                    TsBareCallBindingKind::LocalCallable { definition_line }
+                    TsBareCallBindingKind::LocalCallable { definition_line, node: node.id() }
                 };
                 model.insert_binding(scope, name.clone(), kind);
                 model.named_callable_nodes.insert(node.id());
@@ -2626,7 +2627,19 @@ fn collect_ts_lexical_scopes<'tree>(
             }
             return;
         }
-        "method_definition" | "function_expression" | "arrow_function" => {
+        "method_definition" | "function_expression" | "generator_function" | "arrow_function" => {
+            let scope = if matches!(node.kind(), "function_expression" | "generator_function")
+                && let Some(name) = node.child_by_field_name("name")
+                && !name.is_missing()
+            {
+                // The expression name shadows outer bindings, but not its parameters.
+                let name_scope = model.add_scope(scope, name, false);
+                model.insert_binding(name_scope, node_text(name, source).to_string(),
+                    TsBareCallBindingKind::UnresolvedLocal);
+                name_scope
+            } else {
+                scope
+            };
             let callable_scope = model.add_scope(scope, node, true);
             register_ts_parameters(node, source, callable_scope, model);
             if let Some(body) = find_child_by_kind(node, "statement_block")
@@ -2754,34 +2767,32 @@ fn collect_ts_lexical_scopes<'tree>(
                     && value.is_some_and(|value| {
                         matches!(value.kind(), "arrow_function" | "function_expression")
                     });
-                if callable {
+                if let Some(value) = value.filter(|_| callable) {
                     let name = names[0].clone();
                     let definition_line = declarator.start_position().row as u32 + 1;
                     let kind = if declaration_scope == 0 {
-                        TsBareCallBindingKind::SameFile { definition_line }
+                        TsBareCallBindingKind::SameFile { definition_line, node: value.id() }
                     } else {
-                        TsBareCallBindingKind::LocalCallable { definition_line }
+                        TsBareCallBindingKind::LocalCallable { definition_line, node: value.id() }
                     };
                     model.insert_binding(declaration_scope, name.clone(), kind);
-                    if let Some(value) = value {
-                        model.named_callable_nodes.insert(value.id());
-                        model.callable_definitions.push(TsCallableDefinition {
-                            name: name.clone(),
-                            parent: class_name.map(str::to_string),
-                            node: value,
-                            line_start: definition_line,
-                            line_end: value.end_position().row as u32 + 1,
-                            is_local: declaration_scope != 0 || !is_exported(node),
-                        });
-                        collect_ts_lexical_scopes(
-                            value,
-                            source,
-                            declaration_scope,
-                            class_name,
-                            model,
-                            depth + 1,
-                        );
-                    }
+                    model.named_callable_nodes.insert(value.id());
+                    model.callable_definitions.push(TsCallableDefinition {
+                        name,
+                        parent: class_name.map(str::to_string),
+                        node: value,
+                        line_start: definition_line,
+                        line_end: value.end_position().row as u32 + 1,
+                        is_local: declaration_scope != 0 || !is_exported(node),
+                    });
+                    collect_ts_lexical_scopes(
+                        value,
+                        source,
+                        declaration_scope,
+                        class_name,
+                        model,
+                        depth + 1,
+                    );
                 } else {
                     for name in names {
                         model.insert_binding(
@@ -2884,6 +2895,7 @@ fn extract_ts_call_sites(
     class_name: &str,
     field_types: &HashMap<String, String>,
     lexical_model: &TsLexicalModel,
+    definition_by_callable_node: &HashMap<usize, usize>,
 ) -> (Vec<CallSite>, Vec<Option<TsInvocationShape>>) {
     let mut calls = Vec::new();
     if lexical_model.analysis_incomplete {
@@ -2920,6 +2932,7 @@ fn extract_ts_call_sites(
         class_name,
         field_types: &combined_types,
         lexical_model,
+        definition_by_callable_node,
         root_callable_node: callable_root.id(),
         static_context: (method_node.kind() == "method_definition")
             .then(|| has_ts_token(method_node, "static")),
@@ -2929,12 +2942,14 @@ fn extract_ts_call_sites(
     calls.sort_by(|(a, _), (b, _)| {
         a.line
             .cmp(&b.line)
+            .then_with(|| a.call_kind.jsx_column().cmp(&b.call_kind.jsx_column()))
             .then_with(|| a.method_name.cmp(&b.method_name))
             .then_with(|| a.receiver_type.cmp(&b.receiver_type))
     });
     calls.dedup_by(|(a, a_shape), (b, b_shape)| {
         a.line == b.line && a.method_name == b.method_name
             && a.receiver_type == b.receiver_type && a_shape == b_shape
+            && a.call_kind.jsx_column() == b.call_kind.jsx_column()
     });
 
     calls.into_iter().unzip()
@@ -3021,12 +3036,12 @@ fn normalize_ts_receiver_name(type_name: &str) -> Option<String> {
     }
 }
 
-/// Recursively walk AST looking for call_expression and new_expression nodes.
 struct TsInvocationWalkContext<'a, 'tree> {
     source: &'a str,
     class_name: &'a str,
     field_types: &'a HashMap<String, String>,
     lexical_model: &'a TsLexicalModel<'tree>,
+    definition_by_callable_node: &'a HashMap<usize, usize>,
     root_callable_node: usize,
     static_context: Option<bool>,
 }
@@ -3103,7 +3118,74 @@ fn walk_ts_for_invocations(
                 calls.push((call, shape));
             }
         }
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            if let Some(call) = extract_ts_jsx_site(node, scope, context) {
+                calls.push((call, None));
+            }
+        }
         _ => {}
+    }
+
+    fn extract_ts_jsx_site(
+        opening: tree_sitter::Node,
+        scope: usize,
+        context: &TsInvocationWalkContext<'_, '_>,
+    ) -> Option<CallSite> {
+        let tag = opening.child_by_field_name("name")?;
+        let source = context.source;
+        let (name, receiver) = match tag.kind() {
+            "identifier" => {
+                let name = node_text(tag, source);
+                if name.starts_with(|ch: char| ch.is_ascii_lowercase()) || name.contains('-') {
+                    return None;
+                }
+                (name, None)
+            }
+            "member_expression" => {
+                let member = tag.child_by_field_name("property")?;
+                (node_text(member, source), tag.child_by_field_name("object"))
+            }
+            _ => (node_text(tag, source), Some(tag)),
+        };
+        let model = context.lexical_model;
+        let binding = |name| {
+            if model.analysis_incomplete || tag.has_error() { return None; }
+            let owner = model.binding_scope(scope, name)?;
+            model.binding_kind_at(scope, owner, name, opening.start_byte())
+        };
+        let target = match receiver {
+            Some(object) if object.kind() == "identifier" => {
+                match binding(node_text(object, source)) {
+                    Some(TsBareCallBindingKind::Imported { binding })
+                        if model.imports[binding as usize].kind == ImportKind::Namespace => {
+                            TsJsxTarget::Import { binding, member: true }
+                        }
+                    _ => TsJsxTarget::Unresolved,
+                }
+            }
+            None => match binding(name) {
+                Some(TsBareCallBindingKind::Imported { binding })
+                    if model.imports[binding as usize].kind != ImportKind::Namespace => {
+                        TsJsxTarget::Import { binding, member: false }
+                    }
+                Some(TsBareCallBindingKind::SameFile { node, .. }
+                    | TsBareCallBindingKind::LocalCallable { node, .. }) => {
+                    context.definition_by_callable_node.get(&node)
+                        .and_then(|&ordinal| u32::try_from(ordinal).ok())
+                        .map_or(TsJsxTarget::Unresolved, TsJsxTarget::Local)
+                }
+                _ => TsJsxTarget::Unresolved,
+            },
+            _ => TsJsxTarget::Unresolved,
+        };
+        let position = opening.start_position();
+        Some(CallSite {
+            method_name: name.to_string(),
+            receiver_type: None,
+            line: position.row as u32 + 1,
+            call_kind: CallSiteKind::TypeScriptJsx { column: position.column as u32 + 1, target },
+            receiver_is_generic: false,
+        })
     }
 
     let mut cursor = node.walk();

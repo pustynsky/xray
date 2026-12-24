@@ -341,19 +341,19 @@ fn test_find_def_index_meta_rejects_extension_mismatch() {
 
 #[test]
 fn test_definition_index_version_is_pinned() {
-    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 24);
+    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 25);
 }
 
 #[test]
-fn test_definition_index_rejects_v21_through_v23_before_rebuild() {
+fn test_definition_index_rejects_v21_through_v24_before_rebuild() {
     use crate::definitions::DEFINITION_INDEX_VERSION;
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_str().unwrap();
     let base = temp.path().join("indexes");
-    // With no TypeScript source facts, this uses the shared v21-v23 layout.
+    // No TypeScript source facts or JSX sites are needed to check the version gate.
     let mut index = cache_467_definition_fixture(root, 'a', 1);
-    for version in [21, 22, 23] {
+    for version in [21, 22, 23, 24] {
         index.format_version = version;
         save_definition_index(&index, &base).unwrap();
         assert!(matches!(load_definition_index(root, "cs", &base),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CallSiteKind, DefinitionIndex, DefinitionKind};
+use super::{CallSiteKind, DefinitionIndex, DefinitionKind, TsJsxTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ImportKind {
@@ -274,6 +274,7 @@ pub(crate) enum ResolutionReason {
     Cycle,
     Ambiguous,
     Limit,
+    UnresolvedJsx,
 }
 
 impl ResolutionReason {
@@ -290,6 +291,7 @@ impl ResolutionReason {
             Self::Cycle => "typescript_reexport_cycle",
             Self::Ambiguous => "typescript_export_ambiguous",
             Self::Limit => "typescript_resolution_limit",
+            Self::UnresolvedJsx => "typescript_unresolved_jsx_binding",
         }
     }
 }
@@ -447,27 +449,44 @@ impl ImportGraph {
         };
         for (&file, input) in &index.typescript_inputs {
             let ModuleInput::Source(facts) = input else { continue };
-            if facts.imports.is_empty() { continue; }
+            if facts.imports.is_empty() && !Path::new(&index.files[file as usize])
+                .extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("tsx"))
+            {
+                continue;
+            }
             let Some(definitions) = index.file_index.get(&file) else { continue };
             let mut outcomes = HashMap::new();
             for &caller in definitions {
                 let Some(calls) = index.method_calls.get(&caller) else { continue };
                 for (ordinal, call) in calls.iter().enumerate() {
-                    let CallSiteKind::TypeScriptModuleCall { binding, member } = call.call_kind else {
+                    let (outcome, name) = if let Some((binding, member)) = call.call_kind.typescript_import() {
+                        let Some(fact) = facts.imports.get(binding as usize) else {
+                            tracing::warn!(file, binding, "Missing TypeScript import fact");
+                            continue;
+                        };
+                        let name = match (fact.kind, member) {
+                            (ImportKind::Namespace, true) => Some(call.method_name.as_str()),
+                            (ImportKind::Namespace, false) | (_, true) => None,
+                            (_, false) => Some(fact.name.as_str()),
+                        };
+                        let outcome = outcomes.entry((binding, name)).or_insert_with(|| {
+                            Arc::new(resolver.resolve_import(file, fact, name))
+                        });
+                        (Arc::clone(outcome), name)
+                    } else if let CallSiteKind::TypeScriptJsx { target, .. } = call.call_kind {
+                        let target = match target {
+                            TsJsxTarget::Local(local) => definitions.get(local as usize)
+                                .map(|&definition| index.ts_symbol_graph_root(definition)),
+                            _ => None,
+                        };
+                        let outcome = target.map_or_else(
+                            || Failure::new(ResolutionReason::UnresolvedJsx, BTreeSet::new()).resolution(),
+                            ImportResolution::Exact,
+                        );
+                        (Arc::new(outcome), None)
+                    } else {
                         continue;
                     };
-                    let Some(fact) = facts.imports.get(binding as usize) else {
-                        tracing::warn!(file, binding, "Missing TypeScript import fact");
-                        continue;
-                    };
-                    let name = match (fact.kind, member) {
-                        (ImportKind::Namespace, true) => Some(call.method_name.as_str()),
-                        (ImportKind::Namespace, false) | (_, true) => None,
-                        (_, false) => Some(fact.name.as_str()),
-                    };
-                    let outcome = outcomes.entry((binding, name)).or_insert_with(|| {
-                        Arc::new(resolver.resolve_import(file, fact, name))
-                    });
                     match outcome.as_ref() {
                         ImportResolution::Exact(target) => {
                             graph.by_target.entry(*target).or_default().push((caller, ordinal));
@@ -480,7 +499,7 @@ impl ImportGraph {
                             graph.partial_by_name.entry(written).or_default().push((caller, ordinal));
                         }
                     }
-                    graph.by_site.insert((caller, ordinal), Arc::clone(outcome));
+                    graph.by_site.insert((caller, ordinal), outcome);
                 }
             }
         }
@@ -678,9 +697,7 @@ impl Resolver<'_> {
                             result.targets.extend(definitions.filter(|&&definition| {
                                 let def = &self.index.definitions[definition as usize];
                                 def.name == *local && def.parent.is_none() && def.line_start == *line
-                                    && (def.kind == DefinitionKind::Function
-                                        || def.kind == DefinitionKind::Variable
-                                            && def.modifiers.iter().any(|modifier| modifier == "callable"))
+                                    && def.is_typescript_function_value()
                             }).map(|&definition| self.index.ts_symbol_graph_root(definition)));
                         }
                     }

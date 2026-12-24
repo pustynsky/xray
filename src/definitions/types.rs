@@ -163,6 +163,14 @@ pub struct DefinitionEntry {
     pub base_types: Vec<String>,
 }
 
+impl DefinitionEntry {
+    pub(crate) fn is_typescript_function_value(&self) -> bool {
+        self.kind == DefinitionKind::Function
+            || self.kind == DefinitionKind::Variable
+                && self.modifiers.iter().any(|modifier| modifier == "callable")
+    }
+}
+
 // ─── Code Stats ──────────────────────────────────────────────────────
 
 /// Code complexity metrics computed during AST walk.
@@ -207,9 +215,35 @@ pub enum CallSiteKind {
     RustUnexpandedMacro,
     RustAnalysisIncomplete,
     RustUnindexedNestedCallable,
+    TypeScriptJsx { column: u32, target: TsJsxTarget },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TsJsxTarget {
+    /// An ordinal in the source file's definition list, not a global index.
+    Local(u32),
+    Import { binding: u32, member: bool },
+    Unresolved,
 }
 
 impl CallSiteKind {
+    pub(crate) fn typescript_import(self) -> Option<(u32, bool)> {
+        match self {
+            Self::TypeScriptModuleCall { binding, member }
+            | Self::TypeScriptJsx { target: TsJsxTarget::Import { binding, member }, .. } => {
+                Some((binding, member))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn jsx_column(self) -> Option<u32> {
+        match self {
+            Self::TypeScriptJsx { column, .. } => Some(column),
+            _ => None,
+        }
+    }
+
     pub fn unresolved_reason(self) -> Option<&'static str> {
         match self {
             Self::TypeScriptDynamicCallableParameter => Some("dynamic_callable_parameter"),
@@ -274,7 +308,8 @@ pub struct CallSite {
 /// Version 22 records TypeScript optional members and parameter positions.
 /// Version 23 records TypeScript method declarations, overloads, and invocation evidence.
 /// Version 24 records the canonical TypeScript callable identity facts.
-pub const DEFINITION_INDEX_VERSION: u32 = 24;
+/// Version 25 records static TypeScript JSX occurrences and lexical targets.
+pub const DEFINITION_INDEX_VERSION: u32 = 25;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
@@ -604,6 +639,25 @@ impl DefinitionIndex {
                         .is_none_or(|calls| calls.len() != shapes.len())
                     {
                         return Err("TypeScript invocation evidence does not match its indexed calls");
+                    }
+                }
+                for owner in entries {
+                    for call in head.method_calls.get(owner).into_iter().flatten() {
+                        let CallSiteKind::TypeScriptJsx { column, target } = call.call_kind else { continue };
+                        let valid_target = match target {
+                            TsJsxTarget::Local(local) => entry(local as usize)
+                                .and_then(|id| definitions.get(id as usize))
+                                .is_some_and(|def| def.name == call.method_name
+                                    && def.is_typescript_function_value()),
+                            TsJsxTarget::Import { binding, member } => facts.imports
+                                .get(binding as usize).is_some_and(|fact| {
+                                    (fact.kind == super::typescript_modules::ImportKind::Namespace) == member
+                                }),
+                            TsJsxTarget::Unresolved => true,
+                        };
+                        if column == 0 || call.line == 0 || !valid_target {
+                            return Err("TypeScript JSX evidence has an invalid location or target");
+                        }
                     }
                 }
             }

@@ -456,6 +456,9 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
                     "RECOMMENDED for DI-aware caller/callee trees with signatures, paths and lines. Supports {} with --definitions. \
                      Specify class when known to avoid mixing names. AST matching supports direct receivers, injected fields, \
                      typed C#/TypeScript parameters and compatible ternary/coalescing receivers, but can miss locals or dynamic calls. \
+                     For TSX, query an exact symbolId to navigate statically bound JSX components up or down. JSX edges include \
+                     jsxCallSites with kind, workspace-relative file, 1-based line and UTF-8 byte column of the opening tag. \
+                     jsxCallSitesTruncated indicates additional openings on the same edge; unsupported bindings can make results partial. \
                      Upward advisories may suggest an interface class or xray_grep cross-check for 1-3 callers; suppressed on truncation. \
                      productionOnly=true excludes tests from the tree and resultStatus. For perLevelTruncated=true, \
                      reduce depth or narrow class/excludeDir instead of raising maxCallersPerLevel.",
