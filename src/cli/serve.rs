@@ -1400,11 +1400,7 @@ fn load_or_build_definition_index(
 ) -> LoadOrBuildDefinitionIndexResult {
     // Use compile-time definition extensions based on enabled Cargo features
     let supported_def_langs = definitions::definition_extensions();
-    let def_exts = supported_def_langs.iter()
-        .filter(|lang| extensions.iter().any(|e| e.eq_ignore_ascii_case(lang)))
-        .copied()
-        .collect::<Vec<&str>>()
-        .join(",");
+    let def_exts = definitions::definition_index_extensions(extensions).join(",");
 
     // Warn about unsupported extensions requested via --ext
     for ext in extensions {

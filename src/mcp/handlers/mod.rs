@@ -2309,7 +2309,18 @@ fn build_or_load_content_index(
 
 pub(crate) fn effective_definition_build_extensions(ctx: &HandlerContext) -> Vec<String> {
     if !ctx.def_extensions.is_empty() {
-        return ctx.def_extensions.clone();
+        // Keep the startup selection, including opted-in Angular host markup.
+        let requested: Vec<&str> = ctx.server_ext.split(',').map(str::trim)
+            .filter(|extension| extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm"))
+            .chain(ctx.def_extensions.iter().map(String::as_str))
+            .collect();
+        let mut extensions = ctx.def_extensions.clone();
+        extensions.extend(
+            crate::definitions::definition_index_extensions(&requested)
+                .into_iter()
+                .filter(|extension| extension == "html" || extension == "htm"),
+        );
+        return extensions;
     }
 
     crate::definitions::definition_extensions()
@@ -3513,9 +3524,16 @@ fn handle_xray_reindex_definitions_inner(ctx: &HandlerContext, args: &Value) -> 
             }
             if let Some((_, tickets)) = &rebuild_baseline {
                 let walk_gaps = new_index.freshness.walk_gaps();
-                let unresolved_templates: std::collections::HashSet<_> = new_index.template_owners.keys()
-                    .filter(|key| !new_index.input_fingerprints.contains_key(*key))
-                    .map(|key| code_xray::path_identity_key(std::path::Path::new(key)))
+                let unresolved_templates: std::collections::HashSet<_> = new_index.template_owners.iter()
+                    .filter(|(key, owners)| !new_index.input_fingerprints.contains_key(*key)
+                        || owners.iter().any(|owner| matches!(
+                            new_index.angular_components.get(owner),
+                            Some(crate::definitions::AngularComponentRecord {
+                                template: crate::definitions::AngularTemplateSource::UnavailableExternal { .. },
+                                ..
+                            })
+                        )))
+                    .map(|(key, _)| code_xray::path_identity_key(std::path::Path::new(key)))
                     .collect();
                 let mut new_index = new_index;
                 let unresolved = tickets.keys().filter(|path| {

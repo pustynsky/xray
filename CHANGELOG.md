@@ -39,6 +39,24 @@
   now find `Run() => Run(1)` when searching for `Run(int)`, without treating
   the declaration itself as a call (#605).
 
+- **Find Angular route, bootstrap and host-page roots of a component.** Upward
+  `xray_callers` on a component class or selector now also lists typed
+  `Routes` / `Route[]` entries, `provideRouter`, `RouterModule.forRoot` /
+  `forChild`, `loadComponent`, `bootstrapApplication`, `@NgModule` `bootstrap`
+  and custom elements in HTML pages that no component owns (#424). Each root
+  reports `nodeKind`, `evidenceKind`, `source` and the resolved `target` class.
+  Dynamic or unresolvable references, including a route `component`, route
+  `children` or `@NgModule` `bootstrap` that a later object spread, computed
+  key or computed method/accessor name may replace, make the result partial
+  instead of being guessed.
+  Scope filters apply before ambiguity, and same-selector components or host
+  pages too large to scan are reported as partial. Host pages are scanned only
+  when `--ext` includes `html` or `htm` with `ts` or `tsx`; otherwise
+  `summary.angularHostMarkupIndexed` is `false`, which means "not scanned", not
+  "no host". Those pages count as definition index files but add no symbols.
+  Existing template parents are unchanged. Definition indexes rebuild on upgrade
+  (version 27).
+
 - **Keep possible C# overloads when an argument type is unknown.** `xray_callers`
   no longer confirms a call based on one exact argument when another argument
   could select an overload that requires a conversion (#585).

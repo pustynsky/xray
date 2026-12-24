@@ -1986,7 +1986,7 @@ fn update_definition_index_batch(
         }
     };
 
-    let (workspace_root, existing_owner_keys, freshness, tickets) = match def_idx.read() {
+    let (workspace_root, existing_owner_keys, freshness, tickets, indexed_extensions) = match def_idx.read() {
         Ok(index) => {
             if scope.is_some_and(|scope| !scope.matches(&index.root)) {
                 return DefUpdateResult::unchanged();
@@ -2000,7 +2000,7 @@ fn update_definition_index_batch(
                 .filter(|owner_key| index.template_owners.contains_key(owner_key))
                 .collect();
             let tickets = index.freshness.observe(&all_changed_paths, false);
-            (index.root.clone(), owner_keys, Arc::clone(&index.freshness), tickets)
+            (index.root.clone(), owner_keys, Arc::clone(&index.freshness), tickets, index.extensions.clone())
         }
         Err(error) => {
             error!(%error, "Failed to acquire definition index read lock (poisoned)");
@@ -2062,6 +2062,11 @@ fn update_definition_index_batch(
             }
         }
     }
+    // HTML is a host input only when the index selected it; owned templates update separately.
+    parsed.retain(|result: &definitions::ParsedFileResult| {
+        !result.typescript_input.as_ref().is_some_and(definitions::typescript_modules::ModuleInput::is_host)
+            || definitions::is_definition_source(&result.path, &indexed_extensions)
+    });
 
     let mut stable_dirty: Vec<PathBuf> = dirty_clean
         .iter()

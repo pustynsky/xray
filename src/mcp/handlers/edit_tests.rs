@@ -4898,6 +4898,47 @@ export class ParentComponent {}"#,
 
 #[cfg(feature = "lang-typescript")]
 #[test]
+fn test_sync_reindex_updates_unowned_htm_host_when_definition_index_includes_htm() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    std::fs::write(
+        root.join("widget.ts"),
+        "@Component({ selector: 'app-widget' }) export class WidgetComponent {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("page.htm"), "<main>\n  <app-other></app-other>\n</main>\n").unwrap();
+    let definition_index = crate::definitions::build_definition_index(
+        &crate::definitions::DefIndexArgs {
+            dir: root.to_string_lossy().to_string(),
+            ext: "ts,htm".to_string(),
+            threads: 1,
+            respect_git_exclude: false,
+        },
+    );
+    assert!(definition_index.typescript_import_graph().hosts_by_selector.contains_key("app-other"));
+    let generation = definition_index.definition_generation;
+
+    let mut ctx = make_ctx_with_ext(&root, "ts,htm");
+    ctx.def_extensions = vec!["ts".to_string()];
+    ctx.def_index = Some(Arc::new(RwLock::new(definition_index)));
+    let result = handle_xray_edit(&ctx, &json!({
+        "path": "page.htm",
+        "edits": [{"search": "app-other", "replace": "app-widget"}],
+    }));
+
+    assert!(!result.is_error, "{}", result.content[0].text);
+    let response: serde_json::Value = serde_json::from_str(&result.content[0].text).unwrap();
+    assert_eq!(response["contentIndexUpdated"], true, "{response}");
+    assert_eq!(response["defIndexUpdated"], true, "{response}");
+    assert_eq!(response["definitionGeneration"], generation + 1, "{response}");
+    let definition_index = ctx.def_index.as_ref().unwrap().read().unwrap();
+    let graph = definition_index.typescript_import_graph();
+    assert!(!graph.hosts_by_selector.contains_key("app-other"));
+    assert_eq!(graph.hosts_by_selector["app-widget"].iter().map(|&(_, line)| line).collect::<Vec<_>>(), vec![2]);
+}
+
+#[cfg(feature = "lang-typescript")]
+#[test]
 fn test_sync_reindex_reports_pending_after_two_definition_conflicts() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::canonicalize_test_root(temp.path());

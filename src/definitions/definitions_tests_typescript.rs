@@ -1988,6 +1988,112 @@ export class ParentComponent {}"#,
 }
 
 #[test]
+fn test_owned_html_host_keeps_its_definition_input_fingerprint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let component = root.join("page.component.ts");
+    let page = root.join("page.html");
+    let big = root.join("big.html");
+    std::fs::write(&component, "@Component({ selector: 'app-page', templateUrl: './page.html' }) export class PageComponent {}").unwrap();
+    std::fs::write(root.join("big.component.ts"), "@Component({ selector: 'app-big', templateUrl: './big.html' }) export class BigComponent {}").unwrap();
+    std::fs::write(&page, "<app-child></app-child>").unwrap();
+    std::fs::write(&big, format!("<app-big></app-big>\n{}", " ".repeat(super::MAX_PARSE_SOURCE_BYTES))).unwrap();
+    let args = DefIndexArgs {
+        dir: root.to_string_lossy().to_string(),
+        ext: "ts,html".to_string(),
+        threads: 1,
+        respect_git_exclude: false,
+    };
+    let host_input = |index: &DefinitionIndex, path: &std::path::Path| {
+        index.path_to_id.get(&crate::path_identity_key(path))
+            .and_then(|id| index.typescript_inputs.get(id))
+            .is_some_and(|input| input.is_host())
+            && index.input_fingerprints.contains_key(&super::definition_input_key(path))
+    };
+    let fingerprint_keys = |index: &DefinitionIndex| {
+        let mut keys: Vec<_> = index.input_fingerprints.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+
+    let mut index = build_definition_index(&args);
+    assert!(index.template_owners.contains_key(&super::definition_input_key(&page)));
+    assert!(host_input(&index, &page));
+
+    std::fs::write(&page, "<app-other></app-other>").unwrap();
+    update_file_definitions(&mut index, &page);
+    std::fs::write(&component, "export class PageComponent {}").unwrap();
+    update_file_definitions(&mut index, &component);
+    assert!(!index.template_owners.contains_key(&super::definition_input_key(&page)));
+    assert!(host_input(&index, &page), "losing the template owner must keep the host input");
+
+    let cold = build_definition_index(&args);
+    assert!(cold.template_owners.contains_key(&super::definition_input_key(&big)));
+    assert!(host_input(&cold, &big), "an oversized owned template must keep the host input");
+    assert_eq!(fingerprint_keys(&index), fingerprint_keys(&cold));
+}
+
+#[test]
+fn test_reconcile_retries_unreadable_template_of_owned_html_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let page = root.join("page.html");
+    std::fs::write(
+        root.join("page.component.ts"),
+        "@Component({ selector: 'app-page', templateUrl: './page.html' }) export class PageComponent {}",
+    )
+    .unwrap();
+    std::fs::write(&page, "<app-child></app-child>").unwrap();
+    let mut index = build_definition_index(&DefIndexArgs {
+        dir: root.to_string_lossy().to_string(),
+        ext: "ts,html".to_string(),
+        threads: 1,
+        respect_git_exclude: false,
+    });
+    let owner = index.selector_index["app-page"][0];
+    let unreadable = "external template could not be read";
+    // State left by a template read that failed while the page's metadata stayed readable.
+    super::remove_angular_template_edges(&mut index, owner);
+    index.angular_components.get_mut(&owner).unwrap().template = AngularTemplateSource::UnavailableExternal {
+        relative_path: "./page.html".to_string(),
+        reason: unreadable.to_string(),
+    };
+    assert!(index.input_fingerprints.contains_key(&super::definition_input_key(&page)));
+    let generation = index.definition_generation;
+    let index = std::sync::Arc::new(std::sync::RwLock::new(index));
+    let extensions = ["ts".to_string(), "html".to_string()];
+    // Move the mtime watermark past the 2 s safety window so only the template matcher can restage the page.
+    let reconcile = || {
+        let mut idx = index.write().unwrap();
+        idx.created_at = idx.created_at.saturating_add(3600);
+        drop(idx);
+        reconcile_definition_index_nonblocking(&index, &root.to_string_lossy(), &extensions, false).1
+    };
+
+    assert!(reconcile() > 0, "a recovered template must be re-read despite the host fingerprint");
+    {
+        let index = index.read().unwrap();
+        assert_eq!(index.template_parents["app-child"], vec![owner]);
+        assert!(matches!(index.angular_components[&owner].template, AngularTemplateSource::External { .. }));
+    }
+
+    std::fs::write(&page, b"<app-child></app-child>\xff").unwrap();
+    assert!(reconcile() > 0);
+    let generation_after_bad_bytes = {
+        let index = index.read().unwrap();
+        assert!(matches!(
+            &index.angular_components[&owner].template,
+            AngularTemplateSource::UnavailableExternal { reason, .. } if reason == unreadable
+        ));
+        assert!(index.input_fingerprints.contains_key(&super::definition_input_key(&page)));
+        index.definition_generation
+    };
+    assert!(generation_after_bad_bytes > generation);
+    assert_eq!(reconcile(), 0, "a permanently unreadable template must stay stable");
+    assert_eq!(index.read().unwrap().definition_generation, generation_after_bad_bytes);
+}
+
+#[test]
 fn test_periodic_reconcile_preserves_transient_input_and_applies_stable_peer() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::canonicalize_test_root(temp.path());
@@ -2145,6 +2251,13 @@ fn test_periodic_permission_denied_quarantine_stops_new_file_retry_cycle() {
 
 
 // B2: extract_custom_elements tests
+
+#[test]
+fn test_extract_custom_element_starts_reports_first_start_tag_line() {
+    let html = "<!-- <app-root> -->\n<script>'<app-root>'</script>\n<div\n  ><app-root a=\"\n\"></app-root>\n<app-root></app-root>\n</app-x>";
+    let result = super::extract_custom_element_starts(html);
+    assert_eq!(result, vec![("app-root".to_string(), 4)]);
+}
 
 #[test]
 fn test_extract_custom_elements_basic() {

@@ -1922,6 +1922,558 @@ export class ComponentB {}"#,
     );
 }
 
+fn angular_roots_write(root: &std::path::Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+fn angular_roots_context(root: &std::path::Path, ext: &str) -> HandlerContext {
+    let dir = root.to_string_lossy().to_string();
+    let def_index = crate::definitions::build_definition_index(&DefIndexArgs {
+        dir: dir.clone(),
+        ext: ext.to_string(),
+        threads: 1,
+        respect_git_exclude: false,
+    });
+    let content_index = crate::build_content_index(&crate::ContentIndexArgs {
+        dir: dir.clone(),
+        ext: ext.to_string(),
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    HandlerContext {
+        index: Arc::new(RwLock::new(content_index)),
+        def_index: Some(Arc::new(RwLock::new(def_index))),
+        workspace: Arc::new(RwLock::new(WorkspaceBinding::pinned(dir))),
+        server_ext: ext.to_string(),
+        ..Default::default()
+    }
+}
+
+fn angular_roots_up(context: &HandlerContext, method: &str, extra: Value) -> Value {
+    let mut args = json!({ "method": [method], "direction": "up", "depth": 1 });
+    for (key, value) in extra.as_object().unwrap() {
+        args[key] = value.clone();
+    }
+    let result = dispatch_tool(context, "xray_callers", &args);
+    assert!(!result.is_error, "{}", result.content[0].text);
+    serde_json::from_str(&result.content[0].text).unwrap()
+}
+
+/// `nodeKind evidenceKind path:line -> modulePath#class` for every root node in the tree.
+fn angular_root_lines(output: &Value) -> Vec<String> {
+    fn walk(nodes: &Value, lines: &mut Vec<String>) {
+        for node in nodes.as_array().into_iter().flatten() {
+            if node.get("source").is_some() {
+                lines.push(format!(
+                    "{} {} {}:{} -> {}#{}",
+                    node["nodeKind"].as_str().unwrap(),
+                    node["evidenceKind"].as_str().unwrap(),
+                    node["source"]["path"].as_str().unwrap(),
+                    node["source"]["line"],
+                    node["target"]["modulePath"].as_str().unwrap(),
+                    node["target"]["class"].as_str().unwrap(),
+                ));
+            }
+            walk(&node["parents"], lines);
+        }
+    }
+    let mut lines = Vec::new();
+    walk(&output["callTree"], &mut lines);
+    lines
+}
+
+fn angular_reasons(output: &Value) -> Vec<String> {
+    output["resultStatus"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Template reasons without the call-graph status every class-less component query carries.
+fn angular_root_reasons(output: &Value) -> Vec<String> {
+    angular_reasons(output).into_iter().filter(|reason| reason != "no_call_graph_matches").collect()
+}
+
+fn angular_component(name: &str, selector: &str, template: &str) -> &'static str {
+    format!(
+        "import {{ Component }} from '@angular/core';\n@Component({{ selector: '{selector}', template: '{template}' }})\nexport class {name} {{}}\n"
+    ).leak()
+}
+
+fn angular_roots_app(root: &std::path::Path) {
+    angular_roots_write(root, &[
+        ("src/app/home.component.ts", angular_component("HomeComponent", "app-home", "<p></p>")),
+        ("src/app/child.component.ts", angular_component("ChildComponent", "app-child", "")),
+        ("src/app/lazy.component.ts", angular_component("LazyComponent", "app-lazy", "")),
+        (
+            "src/app/default.component.ts",
+            "import { Component } from '@angular/core';\n@Component({ selector: 'app-default', template: '' })\nexport default class DefaultComponent {}\n",
+        ),
+        ("src/app/root.component.ts", angular_component("RootComponent", "app-root", "<app-home></app-home>")),
+        ("src/app/legacy.component.ts", angular_component("LegacyComponent", "app-legacy", "")),
+        (
+            "src/app/legacy.module.ts",
+            "import { NgModule } from '@angular/core';\nimport { LegacyComponent } from './legacy.component';\n@NgModule({ declarations: [LegacyComponent], bootstrap: [LegacyComponent] })\nexport class LegacyModule {}\n",
+        ),
+        (
+            "src/app/app.routes.ts",
+            concat!(
+                "import { Routes } from '@angular/router';\n",
+                "import { HomeComponent } from './home.component';\n",
+                "import { ChildComponent } from './child.component';\n",
+                "export const routes: Routes = [\n",
+                "  { path: '', component: HomeComponent },\n",
+                "  { path: 'parent', children: [\n",
+                "    { path: 'child', component: ChildComponent },\n",
+                "  ] },\n",
+                "  { path: 'lazy', loadComponent: () => import('./lazy.component').then(m => m.LazyComponent) },\n",
+                "  { path: 'default', loadComponent: () => import('./default.component') },\n",
+                "  { path: 'old', redirectTo: '' },\n",
+                "];\n",
+            ),
+        ),
+        (
+            "src/main.ts",
+            "import { bootstrapApplication } from '@angular/platform-browser';\nimport { RootComponent } from './app/root.component';\nbootstrapApplication(RootComponent);\n",
+        ),
+        ("src/index.html", "<!doctype html>\n<html>\n<body>\n  <app-root></app-root>\n</body>\n</html>\n"),
+    ]);
+}
+
+#[test]
+fn test_angular_route_bootstrap_and_host_roots_are_upward_callers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_app(&root);
+    let context = angular_roots_context(&root, "ts,html");
+
+    for (method, expected) in [
+        ("HomeComponent", "angular_route_root route_component src/app/app.routes.ts:5 -> src/app/home.component.ts#HomeComponent"),
+        ("ChildComponent", "angular_route_root route_component src/app/app.routes.ts:7 -> src/app/child.component.ts#ChildComponent"),
+        ("LazyComponent", "angular_route_root route_load_component src/app/app.routes.ts:9 -> src/app/lazy.component.ts#LazyComponent"),
+        ("DefaultComponent", "angular_route_root route_load_component src/app/app.routes.ts:10 -> src/app/default.component.ts#DefaultComponent"),
+        ("LegacyComponent", "angular_bootstrap_root ngmodule_bootstrap src/app/legacy.module.ts:3 -> src/app/legacy.component.ts#LegacyComponent"),
+    ] {
+        let output = angular_roots_up(&context, method, json!({}));
+        assert_eq!(angular_root_lines(&output), vec![expected.to_string()], "{output}");
+        assert_eq!(output["resultStatus"]["status"], "complete", "{output}");
+        assert!(output["summary"].get("angularHostMarkupIndexed").is_none(), "{output}");
+    }
+
+    let expected_root = vec![
+        "angular_bootstrap_root bootstrap_application src/main.ts:3 -> src/app/root.component.ts#RootComponent".to_string(),
+        "angular_host_element host_markup src/index.html:4 -> src/app/root.component.ts#RootComponent".to_string(),
+    ];
+    for method in ["RootComponent", "app-root"] {
+        let output = angular_roots_up(&context, method, json!({}));
+        assert_eq!(angular_root_lines(&output), expected_root, "{output}");
+        let host = output["callTree"].as_array().unwrap().iter()
+            .find(|node| node["nodeKind"] == "angular_host_element").unwrap();
+        assert_eq!(host["selector"], "app-root", "{output}");
+        assert_eq!(output["resultStatus"]["status"], "complete", "{output}");
+    }
+
+    let paged = angular_roots_up(&context, "RootComponent", json!({ "maxResults": 1 }));
+    assert_eq!(paged["callTree"].as_array().unwrap().len(), 1, "{paged}");
+    assert_eq!(paged["summary"]["totalNodes"], 2, "{paged}");
+
+    // The template parent keeps its legacy shape; its own roots appear only one level deeper.
+    let shallow = angular_roots_up(&context, "app-home", json!({}));
+    let parent = &shallow["callTree"].as_array().unwrap().iter()
+        .find(|node| node["nodeKind"] == "template_parent").unwrap().clone();
+    assert_eq!(parent["class"], "RootComponent", "{shallow}");
+    assert!(parent.get("parents").is_none(), "{shallow}");
+    let deep = angular_roots_up(&context, "app-home", json!({ "depth": 2 }));
+    let lines = angular_root_lines(&deep);
+    assert!(lines.contains(&expected_root[0]) && lines.contains(&expected_root[1]), "{deep}");
+    assert!(lines.iter().any(|line| line.ends_with("#HomeComponent")), "{deep}");
+
+    let down = dispatch_tool(&context, "xray_callers", &json!({
+        "method": ["RootComponent"], "direction": "down", "depth": 1
+    }));
+    let down: Value = serde_json::from_str(&down.content[0].text).unwrap();
+    assert!(angular_root_lines(&down).is_empty(), "{down}");
+}
+
+#[test]
+fn test_angular_roots_without_indexed_html_report_unindexed_host_markup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_app(&root);
+    let context = angular_roots_context(&root, "ts");
+    let output = angular_roots_up(&context, "RootComponent", json!({}));
+    assert_eq!(
+        angular_root_lines(&output),
+        vec!["angular_bootstrap_root bootstrap_application src/main.ts:3 -> src/app/root.component.ts#RootComponent".to_string()],
+        "{output}"
+    );
+    assert_eq!(output["summary"]["angularHostMarkupIndexed"], false, "{output}");
+}
+
+#[test]
+fn test_angular_roots_reject_lookalikes_and_report_dynamic_references_in_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_write(&root, &[
+        ("home.component.ts", angular_component("HomeComponent", "app-home", "")),
+        ("not-router.ts", "export type Routes = unknown[];\nexport function provideRouter(value: unknown) {}\n"),
+        (
+            "lookalike.ts",
+            "import { Routes, provideRouter } from './not-router';\nimport { HomeComponent } from './home.component';\nexport const routes: Routes = [{ path: '', component: HomeComponent }];\nprovideRouter([{ path: '', component: HomeComponent }]);\n",
+        ),
+        (
+            "legacy/shadow.ts",
+            "import { Routes } from '@angular/router';\nimport type { HomeComponent as Typed } from './home.component';\nexport function build(HomeComponent: any): Routes {\n  const local: Routes = [{ path: '', component: HomeComponent }];\n  return local;\n}\nexport const typed: Routes = [{ path: 't', component: Typed }];\n",
+        ),
+        (
+            "legacy/dynamic.routes.ts",
+            "import { Routes } from '@angular/router';\ndeclare function pick(): any;\nexport const routes: Routes = [{ path: 'x', component: pick() }];\n",
+        ),
+        (
+            "index.html",
+            "<!-- <app-home></app-home> -->\n<script>document.write('<app-home></app-home>')</script>\n<p>plain</p>\n",
+        ),
+    ]);
+    let context = angular_roots_context(&root, "ts,html");
+
+    let output = angular_roots_up(&context, "HomeComponent", json!({}));
+    assert!(angular_root_lines(&output).is_empty(), "{output}");
+    assert_eq!(output["resultStatus"]["status"], "partial", "{output}");
+    let reasons = angular_reasons(&output);
+    assert!(reasons.contains(&"angular_dynamic_route_component".to_string()), "{output}");
+
+    let scoped = angular_roots_up(&context, "HomeComponent", json!({ "excludeDir": ["legacy"] }));
+    assert!(angular_root_lines(&scoped).is_empty(), "{scoped}");
+    assert!(!angular_reasons(&scoped).contains(&"angular_dynamic_route_component".to_string()), "{scoped}");
+}
+
+#[test]
+fn test_angular_roots_keep_class_identity_and_scope_before_ambiguity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_write(&root, &[
+        ("a/dup-a.component.ts", angular_component("DupAComponent", "app-dup", "")),
+        ("b/dup-b.component.ts", angular_component("DupBComponent", "app-dup", "")),
+        ("index.html", "<app-dup></app-dup>\n"),
+        ("a/shared.component.ts", angular_component("SharedComponent", "app-shared-a", "")),
+        ("b/shared.component.ts", angular_component("SharedComponent", "app-shared-b", "")),
+        (
+            "app.routes.ts",
+            "import { Routes } from '@angular/router';\nimport { SharedComponent } from './a/shared.component';\nexport const routes: Routes = [{ path: '', component: SharedComponent }];\n",
+        ),
+        (
+            "app.routes.spec.ts",
+            "import { Routes } from '@angular/router';\nimport { SharedComponent } from './b/shared.component';\nexport const routes: Routes = [{ path: '', component: SharedComponent }];\n",
+        ),
+    ]);
+    let context = angular_roots_context(&root, "ts,html");
+
+    for method in ["DupAComponent", "app-dup"] {
+        let output = angular_roots_up(&context, method, json!({}));
+        assert!(angular_root_lines(&output).is_empty(), "{output}");
+        assert!(angular_reasons(&output).contains(&"angular_host_selector_ambiguous".to_string()), "{output}");
+        assert_eq!(output["resultStatus"]["status"], "partial", "{output}");
+    }
+    let scoped = angular_roots_up(&context, "DupAComponent", json!({ "excludeDir": ["b"] }));
+    assert_eq!(
+        angular_root_lines(&scoped),
+        vec!["angular_host_element host_markup index.html:1 -> a/dup-a.component.ts#DupAComponent".to_string()],
+        "{scoped}"
+    );
+    assert!(angular_reasons(&scoped).is_empty(), "{scoped}");
+
+    let a = "angular_route_root route_component app.routes.ts:3 -> a/shared.component.ts#SharedComponent".to_string();
+    let b = "angular_route_root route_component app.routes.spec.ts:3 -> b/shared.component.ts#SharedComponent".to_string();
+    assert_eq!(angular_root_lines(&angular_roots_up(&context, "app-shared-a", json!({}))), vec![a.clone()]);
+    assert_eq!(angular_root_lines(&angular_roots_up(&context, "app-shared-b", json!({}))), vec![b.clone()]);
+    let production = angular_roots_up(&context, "app-shared-b", json!({ "productionOnly": true }));
+    assert!(angular_root_lines(&production).is_empty(), "{production}");
+    let filtered = angular_roots_up(&context, "app-shared-a", json!({ "excludeDir": ["a"] }));
+    assert!(!angular_root_lines(&filtered).contains(&b), "{filtered}");
+}
+
+#[test]
+fn test_angular_route_spreads_after_component_are_partial_not_exact() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_write(&root, &[
+        ("home.component.ts", angular_component("HomeComponent", "app-home", "")),
+        ("other.component.ts", angular_component("OtherComponent", "app-other", "")),
+        (
+            "before.routes.ts",
+            "import { Routes } from '@angular/router';\nimport { HomeComponent } from './home.component';\ndeclare const base: object;\nexport const routes: Routes = [{ ...base, path: 'x', component: HomeComponent }];\n",
+        ),
+        (
+            "late/after.routes.ts",
+            "import { Routes } from '@angular/router';\nimport { OtherComponent } from '../other.component';\ndeclare const overrides: object;\nexport const routes: Routes = [{ path: 'x', component: OtherComponent, ...overrides }];\n",
+        ),
+        (
+            "spread/only.routes.ts",
+            "import { Routes } from '@angular/router';\ndeclare const base: object;\nexport const routes: Routes = [{ ...base, path: 'y' }];\n",
+        ),
+    ]);
+    let context = angular_roots_context(&root, "ts");
+
+    let control = angular_roots_up(&context, "HomeComponent", json!({ "excludeDir": ["late", "spread"] }));
+    assert_eq!(
+        angular_root_lines(&control),
+        vec!["angular_route_root route_component before.routes.ts:4 -> home.component.ts#HomeComponent".to_string()],
+        "{control}"
+    );
+    assert_eq!(control["resultStatus"]["status"], "complete", "{control}");
+
+    let overridden = angular_roots_up(&context, "OtherComponent", json!({ "excludeDir": ["spread"] }));
+    assert!(angular_root_lines(&overridden).is_empty(), "{overridden}");
+    assert_eq!(angular_root_reasons(&overridden), vec!["angular_dynamic_route_component".to_string()], "{overridden}");
+    assert_eq!(overridden["resultStatus"]["status"], "partial", "{overridden}");
+
+    let unbound = angular_roots_up(&context, "HomeComponent", json!({ "excludeDir": ["late"] }));
+    assert_eq!(angular_root_lines(&unbound).len(), 1, "{unbound}");
+    assert_eq!(angular_root_reasons(&unbound), vec!["angular_dynamic_route_component".to_string()], "{unbound}");
+}
+
+#[test]
+fn test_angular_spreads_and_repeated_keys_override_children_and_ngmodule_bootstrap() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_write(&root, &[
+        ("child.component.ts", angular_component("ChildComponent", "app-child", "")),
+        ("kept.component.ts", angular_component("KeptComponent", "app-kept", "")),
+        ("mod.component.ts", angular_component("ModComponent", "app-mod", "")),
+        ("early.component.ts", angular_component("EarlyComponent", "app-early", "")),
+        ("old.component.ts", angular_component("OldComponent", "app-old", "")),
+        (
+            "kids/late.routes.ts",
+            "import { Routes } from '@angular/router';\nimport { ChildComponent } from '../child.component';\ndeclare const overrides: object;\nexport const routes: Routes = [{ path: 'x', children: [{ path: 'y', component: ChildComponent }], ...overrides }];\n",
+        ),
+        (
+            "early.routes.ts",
+            "import { Routes } from '@angular/router';\nimport { KeptComponent } from './kept.component';\nimport { EarlyComponent } from './early.component';\ndeclare const base: object;\nexport const routes: Routes = [{ ...base, path: 'x', component: EarlyComponent, children: [{ path: 'y', component: KeptComponent }] }];\n",
+        ),
+        (
+            "mods/late.module.ts",
+            "import { NgModule } from '@angular/core';\nimport { ModComponent } from '../mod.component';\ndeclare const overrides: object;\n@NgModule({ bootstrap: [ModComponent], ...overrides })\nexport class LateModule {}\n",
+        ),
+        (
+            "early.module.ts",
+            "import { NgModule } from '@angular/core';\nimport { EarlyComponent } from './early.component';\ndeclare const base: object;\n@NgModule({ ...base, bootstrap: [EarlyComponent] })\nexport class EarlyModule {}\n",
+        ),
+        (
+            "repeated.ts",
+            "import { NgModule } from '@angular/core';\nimport { Routes } from '@angular/router';\nimport { OldComponent } from './old.component';\nexport const routes: Routes = [{ path: 'x', children: [{ path: 'y', component: OldComponent }], children: [] }];\n@NgModule({ bootstrap: [OldComponent], bootstrap: [] })\nexport class RepeatedModule {}\n",
+        ),
+        ("key.component.ts", angular_component("KeyComponent", "app-key", "")),
+        ("literal.component.ts", angular_component("LiteralComponent", "app-literal", "")),
+        (
+            "computed/late.ts",
+            "import { NgModule } from '@angular/core';\nimport { Routes } from '@angular/router';\nimport { KeyComponent } from '../key.component';\nconst key: string = 'component';\nexport const routes: Routes = [{ path: 'x', component: KeyComponent, [key]: KeyComponent }];\n@NgModule({ bootstrap: [KeyComponent], [key]: [] })\nexport class ComputedModule {}\n",
+        ),
+        (
+            "literal.ts",
+            "import { NgModule } from '@angular/core';\nimport { Routes } from '@angular/router';\nimport { LiteralComponent } from './literal.component';\nexport const routes: Routes = [{ path: 'x', ['component']: LiteralComponent }];\n@NgModule({ ['bootstrap']: [LiteralComponent] })\nexport class LiteralModule {}\n",
+        ),
+        ("accessor.component.ts", angular_component("AccessorComponent", "app-accessor", "")),
+        (
+            "accessor/late.ts",
+            "import { NgModule } from '@angular/core';\nimport { Routes } from '@angular/router';\nimport { AccessorComponent } from '../accessor.component';\nconst key: string = 'bootstrap';\nexport const routes: Routes = [{ path: 'x', component: AccessorComponent, get [key]() { return AccessorComponent; } }];\n@NgModule({ bootstrap: [AccessorComponent], get [key]() { return []; } })\nexport class AccessorModule {}\n",
+        ),
+    ]);
+    let context = angular_roots_context(&root, "ts");
+    let statics = json!({ "excludeDir": ["kids", "mods", "computed", "accessor"] });
+
+    let kept = angular_roots_up(&context, "KeptComponent", statics.clone());
+    assert_eq!(
+        angular_root_lines(&kept),
+        vec!["angular_route_root route_component early.routes.ts:5 -> kept.component.ts#KeptComponent".to_string()],
+        "{kept}"
+    );
+    assert!(angular_root_reasons(&kept).is_empty(), "{kept}");
+    let early = angular_roots_up(&context, "EarlyComponent", statics.clone());
+    assert_eq!(
+        angular_root_lines(&early),
+        vec![
+            "angular_bootstrap_root ngmodule_bootstrap early.module.ts:4 -> early.component.ts#EarlyComponent".to_string(),
+            "angular_route_root route_component early.routes.ts:5 -> early.component.ts#EarlyComponent".to_string(),
+        ],
+        "{early}"
+    );
+    assert!(angular_root_reasons(&early).is_empty(), "{early}");
+    let old = angular_roots_up(&context, "OldComponent", statics.clone());
+    assert!(angular_root_lines(&old).is_empty(), "{old}");
+    assert!(angular_root_reasons(&old).is_empty(), "{old}");
+    let literal = angular_roots_up(&context, "LiteralComponent", statics);
+    assert_eq!(
+        angular_root_lines(&literal),
+        vec![
+            "angular_route_root route_component literal.ts:4 -> literal.component.ts#LiteralComponent".to_string(),
+            "angular_bootstrap_root ngmodule_bootstrap literal.ts:5 -> literal.component.ts#LiteralComponent".to_string(),
+        ],
+        "{literal}"
+    );
+    assert!(angular_root_reasons(&literal).is_empty(), "{literal}");
+
+    let computed = angular_roots_up(&context, "KeyComponent", json!({ "excludeDir": ["kids", "mods", "accessor"] }));
+    assert!(angular_root_lines(&computed).is_empty(), "{computed}");
+    let mut reasons = angular_root_reasons(&computed);
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        vec!["angular_dynamic_bootstrap_component".to_string(), "angular_dynamic_route_component".to_string()],
+        "{computed}"
+    );
+    let accessor = angular_roots_up(&context, "AccessorComponent", json!({ "excludeDir": ["kids", "mods", "computed"] }));
+    assert!(angular_root_lines(&accessor).is_empty(), "{accessor}");
+    let mut reasons = angular_root_reasons(&accessor);
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        vec!["angular_dynamic_bootstrap_component".to_string(), "angular_dynamic_route_component".to_string()],
+        "{accessor}"
+    );
+
+    let child = angular_roots_up(&context, "ChildComponent", json!({ "excludeDir": ["mods", "computed", "accessor"] }));
+    assert!(angular_root_lines(&child).is_empty(), "{child}");
+    assert_eq!(angular_root_reasons(&child), vec!["angular_dynamic_route_component".to_string()], "{child}");
+    assert_eq!(child["resultStatus"]["status"], "partial", "{child}");
+    let module = angular_roots_up(&context, "ModComponent", json!({ "excludeDir": ["kids", "computed", "accessor"] }));
+    assert!(angular_root_lines(&module).is_empty(), "{module}");
+    assert_eq!(angular_root_reasons(&module), vec!["angular_dynamic_bootstrap_component".to_string()], "{module}");
+    assert_eq!(module["resultStatus"]["status"], "partial", "{module}");
+}
+
+#[test]
+fn test_angular_selector_query_reports_component_ambiguity_without_host_markup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_write(&root, &[
+        ("a/dup-a.component.ts", angular_component("DupAComponent", "app-dup", "")),
+        ("b/dup-b.component.ts", angular_component("DupBComponent", "app-dup", "")),
+        (
+            "app.routes.ts",
+            "import { Routes } from '@angular/router';\nimport { DupAComponent } from './a/dup-a.component';\nexport const routes: Routes = [{ path: '', component: DupAComponent }];\n",
+        ),
+    ]);
+    let context = angular_roots_context(&root, "ts");
+
+    let output = angular_roots_up(&context, "app-dup", json!({}));
+    assert!(angular_root_lines(&output).is_empty(), "{output}");
+    assert_eq!(angular_root_reasons(&output), vec!["angular_selector_component_ambiguous".to_string()], "{output}");
+    assert_eq!(output["resultStatus"]["status"], "partial", "{output}");
+
+    let scoped = angular_roots_up(&context, "app-dup", json!({ "excludeDir": ["b"] }));
+    assert_eq!(
+        angular_root_lines(&scoped),
+        vec!["angular_route_root route_component app.routes.ts:3 -> a/dup-a.component.ts#DupAComponent".to_string()],
+        "{scoped}"
+    );
+    assert_eq!(scoped["resultStatus"]["status"], "complete", "{scoped}");
+}
+
+#[test]
+fn test_angular_oversized_host_markup_is_reported_unavailable_in_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let page = format!("<app-home></app-home>\n{}", " ".repeat(crate::definitions::MAX_PARSE_SOURCE_BYTES));
+    angular_roots_write(&root, &[
+        ("home.component.ts", angular_component("HomeComponent", "app-home", "")),
+        ("pages/index.html", page.as_str()),
+    ]);
+    let context = angular_roots_context(&root, "ts,html");
+
+    let output = angular_roots_up(&context, "HomeComponent", json!({}));
+    assert!(angular_root_lines(&output).is_empty(), "{output}");
+    assert_eq!(angular_root_reasons(&output), vec!["angular_host_markup_unavailable".to_string()], "{output}");
+    assert_eq!(output["resultStatus"]["status"], "partial", "{output}");
+
+    let scoped = angular_roots_up(&context, "HomeComponent", json!({ "excludeDir": ["pages"] }));
+    assert!(angular_root_reasons(&scoped).is_empty(), "{scoped}");
+    assert_ne!(scoped["resultStatus"]["status"], "partial", "{scoped}");
+}
+
+#[test]
+fn test_angular_downward_unresolved_children_keep_template_hint() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_write(&root, &[
+        ("parent.component.ts", angular_component("ParentComponent", "app-parent", "<app-missing></app-missing>")),
+    ]);
+    let context = angular_roots_context(&root, "ts");
+    let down = dispatch_tool(&context, "xray_callers", &json!({
+        "method": ["ParentComponent"], "direction": "down", "depth": 1
+    }));
+    let down: Value = serde_json::from_str(&down.content[0].text).unwrap();
+    assert!(!down["callTree"].as_array().unwrap().is_empty(), "{down}");
+    let hint = down["summary"]["nextStepHint"].as_str().unwrap();
+    assert!(!hint.contains("route, bootstrap, or host-markup roots"), "{down}");
+}
+
+#[test]
+fn test_angular_roots_follow_incremental_updates_and_reload_like_a_cold_build() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    angular_roots_app(&root);
+    let context = angular_roots_context(&root, "ts,html");
+    let routes = root.join("src/app/app.routes.ts");
+    let index_html = root.join("src/index.html");
+    let shell = root.join("src/shell.html");
+
+    std::fs::write(
+        &routes,
+        "import { Routes } from '@angular/router';\nimport { ChildComponent } from './child.component';\nexport const routes: Routes = [{ path: '', component: ChildComponent }];\n",
+    )
+    .unwrap();
+    std::fs::remove_file(&index_html).unwrap();
+    std::fs::write(&shell, "<main>\n<app-home></app-home>\n</main>\n").unwrap();
+    {
+        let mut index = context.def_index.as_ref().unwrap().write().unwrap();
+        crate::definitions::update_file_definitions(&mut index, &routes);
+        crate::definitions::remove_file_from_def_index(&mut index, &index_html);
+        crate::definitions::update_file_definitions(&mut index, &shell);
+    }
+    let cold = angular_roots_context(&root, "ts,html");
+    let reload_dir = tempfile::tempdir().unwrap();
+    {
+        let index = context.def_index.as_ref().unwrap().read().unwrap();
+        crate::definitions::save_definition_index(&index, reload_dir.path()).unwrap();
+    }
+    let reloaded = crate::definitions::load_definition_index(
+        &root.to_string_lossy(), "ts,html", reload_dir.path(),
+    )
+    .unwrap();
+    let reloaded = HandlerContext {
+        def_index: Some(Arc::new(RwLock::new(reloaded))),
+        index: cold.index.clone(),
+        workspace: cold.workspace.clone(),
+        server_ext: "ts,html".to_string(),
+        ..Default::default()
+    };
+
+    for method in ["HomeComponent", "ChildComponent", "RootComponent"] {
+        let incremental = angular_roots_up(&context, method, json!({}));
+        assert_eq!(incremental["callTree"], angular_roots_up(&cold, method, json!({}))["callTree"], "{method}");
+        assert_eq!(incremental["callTree"], angular_roots_up(&reloaded, method, json!({}))["callTree"], "{method}");
+    }
+    assert_eq!(
+        angular_root_lines(&angular_roots_up(&context, "HomeComponent", json!({}))),
+        vec!["angular_host_element host_markup src/shell.html:2 -> src/app/home.component.ts#HomeComponent".to_string()]
+    );
+    assert_eq!(
+        angular_root_lines(&angular_roots_up(&context, "ChildComponent", json!({}))),
+        vec!["angular_route_root route_component src/app/app.routes.ts:3 -> src/app/child.component.ts#ChildComponent".to_string()]
+    );
+    assert_eq!(
+        angular_root_lines(&angular_roots_up(&context, "RootComponent", json!({}))),
+        vec!["angular_bootstrap_root bootstrap_application src/main.ts:3 -> src/app/root.component.ts#RootComponent".to_string()]
+    );
+}
+
 #[test]
 fn test_ts_local_arrow_call_does_not_resolve_to_other_module_function() {
     static COUNTER: std::sync::atomic::AtomicU64 =

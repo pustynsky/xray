@@ -341,7 +341,7 @@ fn test_find_def_index_meta_rejects_extension_mismatch() {
 
 #[test]
 fn test_definition_index_version_is_pinned() {
-    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 26);
+    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 27);
 }
 
 #[test]
@@ -568,6 +568,61 @@ fn test_typescript_lexical_call_kinds_survive_storage_roundtrip() {
     save_definition_index(&index, tmp.path()).unwrap();
     assert!(matches!(load_definition_index(&root, "ts", tmp.path()),
         Err(crate::SearchError::IndexLoad { message, .. }) if message.contains("invalid import binding")));
+}
+
+#[test]
+fn test_angular_root_and_host_facts_survive_storage_and_invalid_facts_are_rejected() {
+    use crate::definitions::typescript_modules::{
+        AngularRootEvidence, AngularRootFact, AngularRootTarget, HostElementFact, ImportFact,
+        ImportKind, ModuleFacts, ModuleInput,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_string_lossy().to_string();
+    let mut index = cache_467_definition_fixture(&root, 'a', 2);
+    index.extensions = vec!["ts".to_string(), "html".to_string()];
+    let routes = tmp.path().join("app.routes.ts");
+    let host = tmp.path().join("index.html");
+    index.files[0] = routes.to_string_lossy().to_string();
+    index.files[1] = host.to_string_lossy().to_string();
+    index.path_to_id = [(crate::path_identity_key(&routes), 0), (crate::path_identity_key(&host), 1)].into();
+    let roots = vec![
+        AngularRootFact { evidence: AngularRootEvidence::RouteComponent, line: 3, target: AngularRootTarget::Import { binding: 0 } },
+        AngularRootFact { evidence: AngularRootEvidence::RouteLoadComponent, line: 4, target: AngularRootTarget::Lazy { module: "./lazy".into(), name: "default".into() } },
+        AngularRootFact { evidence: AngularRootEvidence::BootstrapApplication, line: 5, target: AngularRootTarget::Local { name: "AppComponent".into() } },
+        AngularRootFact { evidence: AngularRootEvidence::NgModuleBootstrap, line: 6, target: AngularRootTarget::Dynamic },
+    ];
+    index.typescript_inputs.insert(0, ModuleInput::Source(ModuleFacts {
+        imports: vec![ImportFact {
+            module: "./home".into(),
+            local: "HomeComponent".into(),
+            name: "HomeComponent".into(),
+            kind: ImportKind::Named,
+            type_only: false,
+        }],
+        angular_roots: roots.clone(),
+        ..Default::default()
+    }));
+    let hosts = vec![HostElementFact { selector: "app-root".into(), line: 4 }];
+    index.typescript_inputs.insert(1, ModuleInput::Host(hosts.clone()));
+
+    save_definition_index(&index, tmp.path()).unwrap();
+    let loaded = load_definition_index(&root, "ts,html", tmp.path()).unwrap();
+    assert!(matches!(&loaded.typescript_inputs[&0], ModuleInput::Source(facts) if facts.angular_roots == roots));
+    assert!(matches!(&loaded.typescript_inputs[&1], ModuleInput::Host(loaded_hosts) if *loaded_hosts == hosts));
+
+    let invalid = |index: &DefinitionIndex| {
+        save_definition_index(index, tmp.path()).unwrap();
+        load_definition_index(&root, "ts,html", tmp.path()).is_err()
+    };
+    let mut bad_binding = index.clone();
+    if let Some(ModuleInput::Source(facts)) = bad_binding.typescript_inputs.get_mut(&0) {
+        facts.angular_roots[0].target = AngularRootTarget::Import { binding: 1 };
+    }
+    assert!(invalid(&bad_binding));
+    let mut bad_host = index.clone();
+    bad_host.typescript_inputs.insert(1, ModuleInput::Host(vec![HostElementFact { selector: "app-root".into(), line: 0 }]));
+    assert!(invalid(&bad_host));
 }
 
 #[test]

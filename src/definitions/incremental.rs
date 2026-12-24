@@ -93,6 +93,11 @@ pub(crate) fn try_parse_file_standalone(
             typescript_input = Some(super::typescript_modules::config_input(&content));
             (Vec::new(), Vec::new(), Vec::new())
         }
+        #[cfg(feature = "lang-typescript")]
+        "html" | "htm" => {
+            typescript_input = Some(super::typescript_modules::host_input(&content));
+            (Vec::new(), Vec::new(), Vec::new())
+        }
         "sql" => {
             parse_sql_definitions(&content, temp_file_id)
         }
@@ -196,6 +201,11 @@ fn parse_file_with_parsers(
             typescript_input = Some(super::typescript_modules::config_input(&content));
             (Vec::new(), Vec::new(), Vec::new())
         }
+        #[cfg(feature = "lang-typescript")]
+        "html" | "htm" => {
+            typescript_input = Some(super::typescript_modules::host_input(&content));
+            (Vec::new(), Vec::new(), Vec::new())
+        }
         "sql" => {
             parse_sql_definitions(&content, temp_file_id)
         }
@@ -268,6 +278,12 @@ pub fn apply_parsed_result(
     result: ParsedFileResult,
 ) {
     let path = &result.path;
+    if result.typescript_input.as_ref().is_some_and(super::typescript_modules::ModuleInput::is_host)
+        && !super::is_definition_source(path, &index.extensions)
+    {
+        // Owned templates also reach this sink; only indexed HTML extensions become host inputs.
+        return;
+    }
     let input_key = definition_input_key(path);
     let path_key = crate::path_identity_key(path);
 
@@ -427,7 +443,7 @@ pub fn remove_file_definitions(index: &mut DefinitionIndex, file_id: u32) {
         !v.is_empty()
     });
     for path in affected_template_paths {
-        if !index.template_owners.contains_key(&path) {
+        if !index.template_owners.contains_key(&path) && !super::is_indexed_definition_input(index, &path) {
             index.input_fingerprints.remove(&path);
             index
                 .pending_definition_inputs

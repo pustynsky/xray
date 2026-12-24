@@ -397,6 +397,29 @@ pub fn definition_extensions() -> &'static [&'static str] {
     EXTS
 }
 
+/// Extensions a definition index is built over for the requested `--ext` list: compiled
+/// parser extensions in their canonical order, then Angular host markup (`html`, `htm`)
+/// when it was requested alongside a TypeScript parser extension. Empty when no parser
+/// extension was requested, so callers keep their existing fallback.
+pub fn definition_index_extensions<S: AsRef<str>>(requested: &[S]) -> Vec<String> {
+    let requested_has = |extension: &str| {
+        requested.iter().any(|entry| entry.as_ref().trim().eq_ignore_ascii_case(extension))
+    };
+    let mut extensions: Vec<String> = definition_extensions()
+        .iter()
+        .filter(|extension| requested_has(extension))
+        .map(|extension| extension.to_string())
+        .collect();
+    if cfg!(feature = "lang-typescript")
+        && extensions.iter().any(|extension| extension == "ts" || extension == "tsx")
+    {
+        extensions.extend(
+            ["html", "htm"].into_iter().filter(|extension| requested_has(extension)).map(String::from),
+        );
+    }
+    extensions
+}
+
 // ─── Extracted helpers ───────────────────────────────────────────────
 
 /// Walk directory tree and collect all source files matching the given extensions.
@@ -928,6 +951,9 @@ pub(crate) fn angular_template_snapshot_matches(
     expected_fingerprint: Option<&DefinitionInputFingerprint>,
     expected_unavailable_reason: Option<&str>,
 ) -> bool {
+    // An opt-in host page keeps its definition-input fingerprint while its
+    // template is unavailable; that fingerprint must not hide a recoverable failure.
+    let expected_fingerprint = expected_fingerprint.filter(|_| expected_unavailable_reason.is_none());
     let metadata = std::fs::metadata(path);
     if let (Some(expected), Ok(metadata)) = (expected_fingerprint, &metadata)
         && definition_metadata_revision(metadata)
@@ -994,6 +1020,21 @@ fn remove_angular_template_edges(index: &mut DefinitionIndex, definition_index: 
     }
 }
 
+/// True when an owned-template key is also an indexed definition input (an
+/// opt-in HTML host page), whose fingerprint and pending state belong to that
+/// input rather than to template ownership.
+pub(crate) fn is_indexed_definition_input(index: &DefinitionIndex, key: &str) -> bool {
+    let path = Path::new(key);
+    is_definition_source(path, &index.extensions)
+        && index.path_to_id.contains_key(&crate::path_identity_key(path))
+}
+
+pub(crate) fn remove_template_fingerprint(index: &mut DefinitionIndex, owner_key: &str) {
+    if !is_indexed_definition_input(index, owner_key) {
+        index.input_fingerprints.remove(owner_key);
+    }
+}
+
 pub(crate) fn apply_prepared_angular_template_updates(
     index: &mut DefinitionIndex,
     updates: Vec<PreparedAngularTemplateUpdate>,
@@ -1005,7 +1046,7 @@ pub(crate) fn apply_prepared_angular_template_updates(
             .cloned()
             .unwrap_or_default();
         if owners.is_empty() {
-            index.input_fingerprints.remove(&update.owner_key);
+            remove_template_fingerprint(index, &update.owner_key);
             continue;
         }
         match &update.fingerprint {
@@ -1014,9 +1055,7 @@ pub(crate) fn apply_prepared_angular_template_updates(
                     .input_fingerprints
                     .insert(update.owner_key.clone(), fingerprint.clone());
             }
-            None => {
-                index.input_fingerprints.remove(&update.owner_key);
-            }
+            None => remove_template_fingerprint(index, &update.owner_key),
         }
         for definition_index in owners {
             let relative_path = match index.angular_components.get(&definition_index) {
@@ -1123,7 +1162,7 @@ pub(crate) fn index_parsed_angular_components(
                 relative_path,
             )
         {
-            index.input_fingerprints.remove(&owner_key);
+            remove_template_fingerprint(index, &owner_key);
             let owners = index.template_owners.entry(owner_key).or_default();
             if !owners.contains(&definition_index) {
                 owners.push(definition_index);
@@ -1214,7 +1253,7 @@ pub(crate) fn enrich_angular_templates(index: &mut DefinitionIndex) {
                     .entry(owner_key.clone())
                     .or_default()
                     .push(definition_index);
-                index.input_fingerprints.remove(&owner_key);
+                remove_template_fingerprint(index, &owner_key);
                 match read_angular_template(&template_path) {
                     Ok(AngularTemplateRead::Content {
                         content,
@@ -1556,6 +1595,11 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
                                 typescript_input = Some(typescript_modules::config_input(&content));
                                 (Vec::new(), Vec::new(), Vec::new())
                             }
+                            #[cfg(feature = "lang-typescript")]
+                            "html" | "htm" => {
+                                typescript_input = Some(typescript_modules::host_input(&content));
+                                (Vec::new(), Vec::new(), Vec::new())
+                            }
                             "sql" => {
                                 let (defs, calls, stats) = parser_sql::parse_sql_definitions(&content, *file_id);
                                 (defs, calls, stats)
@@ -1707,6 +1751,18 @@ pub fn build_definition_index(args: &DefIndexArgs) -> DefinitionIndex {
 /// source-size limit are ignored rather than producing a partial graph.
 /// Returns deduplicated lowercase names in lexicographic order, excluding Angular `ng-*` tags.
 pub(crate) fn extract_custom_elements(html_content: &str) -> Vec<String> {
+    let mut elements: Vec<String> = extract_custom_element_starts(html_content)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    elements.sort();
+    elements
+}
+
+/// Same scanner as [`extract_custom_elements`], returning each lowercase name once
+/// with the 1-based line of its first complete start tag, in source order.
+#[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
+pub(crate) fn extract_custom_element_starts(html_content: &str) -> Vec<(String, u32)> {
     if html_content.len() > MAX_PARSE_SOURCE_BYTES {
         tracing::warn!(
             target: "xray::parse",
@@ -1763,12 +1819,13 @@ pub(crate) fn extract_custom_elements(html_content: &str) -> Vec<String> {
         }
     }
 
-    let mut elements: Vec<String> = Vec::new();
+    let mut elements: Vec<(String, u32)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let bytes = html_content.as_bytes();
     let len = bytes.len();
     let mut state = HtmlState::Data;
     let mut i = 0;
+    let (mut counted_to, mut line) = (0usize, 1u32);
 
     while i < len {
         match state {
@@ -1852,7 +1909,9 @@ pub(crate) fn extract_custom_elements(html_content: &str) -> Vec<String> {
                     if let Some((start, end)) = custom_tag {
                         let tag_lower = html_content[start..end].to_ascii_lowercase();
                         if seen.insert(tag_lower.clone()) {
-                            elements.push(tag_lower);
+                            line += bytes[counted_to..start].iter().filter(|&&byte| byte == b'\n').count() as u32;
+                            counted_to = start;
+                            elements.push((tag_lower, line));
                         }
                     }
                     state = match raw_text {
@@ -1965,7 +2024,6 @@ pub(crate) fn extract_custom_elements(html_content: &str) -> Vec<String> {
         }
     }
 
-    elements.sort();
     elements
 }
 
