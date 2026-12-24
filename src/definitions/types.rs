@@ -271,7 +271,8 @@ pub struct CallSite {
 /// Version 19 uses parsed C# receiver modifiers to build the extension method map.
 /// Version 20 records C# partial class field declarations and direct receiver sites.
 /// Version 21 records TypeScript module bindings, exports, and project configuration.
-pub const DEFINITION_INDEX_VERSION: u32 = 21;
+/// Version 22 records TypeScript optional members and parameter positions.
+pub const DEFINITION_INDEX_VERSION: u32 = 22;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
