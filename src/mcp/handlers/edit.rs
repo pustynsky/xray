@@ -779,12 +779,17 @@ fn normalize_source_hash(value: &str) -> Result<String, String> {
     Ok(format!("sha256:{}", hex.to_ascii_lowercase()))
 }
 
-fn content_bytes(content: &str, line_ending: &str) -> Vec<u8> {
-    if line_ending == "\r\n" {
-        content.replace('\n', "\r\n").into_bytes()
-    } else {
-        content.as_bytes().to_vec()
+fn content_bytes(content: &str, line_ending: &str, utf8_bom: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if utf8_bom {
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
+    if line_ending == "\r\n" {
+        bytes.extend_from_slice(content.replace('\n', "\r\n").as_bytes());
+    } else {
+        bytes.extend_from_slice(content.as_bytes());
+    }
+    bytes
 }
 
 /// Public name of an on-disk line ending.
@@ -1149,6 +1154,7 @@ struct PreparedEditTarget {
     write_path: PathBuf,
     normalized_content: String,
     source_bytes: Vec<u8>,
+    utf8_bom: bool,
     line_ending: &'static str,
     /// Format detected on disk before any caller override. `None` for a new file
     /// and for an existing file with no line terminators.
@@ -1398,6 +1404,7 @@ fn read_and_validate_file(
             logical_path,
             normalized_content: String::new(),
             source_bytes: Vec::new(),
+            utf8_bom: false,
             line_ending: "\n",
             original_line_ending: None,
             line_ending_source: "fallback-lf",
@@ -1443,10 +1450,13 @@ fn read_and_validate_file(
     if raw_bytes[..check_len].contains(&0) {
         return Err(format!("Binary file detected, not editable: {}", path_str));
     }
-    let content = std::str::from_utf8(&raw_bytes)
+    let utf8_bom = raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let bom_len = usize::from(utf8_bom) * 3;
+    let text_bytes = if utf8_bom { &raw_bytes[3..] } else { &raw_bytes };
+    let content = std::str::from_utf8(text_bytes)
         .map_err(|error| format!(
             "File '{}' is not valid UTF-8 (invalid byte at offset {}): refuse to edit to avoid silent corruption.",
-            path_str, error.valid_up_to()
+            path_str, error.valid_up_to() + bom_len
         ))?
         .to_string();
     if has_mixed_line_endings(&content) {
@@ -1470,6 +1480,7 @@ fn read_and_validate_file(
         logical_path,
         write_path,
         normalized_content,
+        utf8_bom,
         line_ending,
         original_line_ending,
         line_ending_source: "default-preserve",
@@ -1665,6 +1676,7 @@ fn apply_edits_to_content(
     is_regex: bool,
     expected_line_count: Option<usize>,
     file_existed: bool,
+    utf8_bom: bool,
 ) -> Result<EditResult, String> {
     // expectedLineCount safety check — applies to BOTH modes.
     // Previously this lived inside the Mode A (Operations) arm only, so
@@ -1682,7 +1694,17 @@ fn apply_edits_to_content(
     let (modified_content, applied, total_replacements, per_edit_match_counts, skipped_details, warnings) = match mode {
         EditMode::Operations(ops_array) => {
             // Mode A: Line-range operations
-            let ops = parse_line_operations(ops_array)?;
+            let mut ops = parse_line_operations(ops_array)?;
+            if utf8_bom && !normalized.starts_with('\u{feff}') {
+                for op in &mut ops {
+                    if op.start_line == 1
+                        && let Some(content) = op.content.strip_prefix('\u{feff}')
+                    {
+                        op.content = content.to_string();
+                        op.content_is_empty_line = op.content.is_empty();
+                    }
+                }
+            }
 
             let lines: Vec<&str> = normalized.split('\n').collect();
             let op_count = ops.len();
@@ -1699,7 +1721,12 @@ fn apply_edits_to_content(
             // Mode B: Text-match edits
             let text_edits = parse_text_edits(edits_array)?;
 
-            let (new_content, replacements, per_edit_counts, skipped, edit_warnings) = apply_text_edits(normalized, &text_edits, is_regex)?;
+            let (new_content, replacements, per_edit_counts, skipped, edit_warnings) = apply_text_edits(
+                normalized,
+                &text_edits,
+                is_regex,
+                utf8_bom && !normalized.starts_with('\u{feff}'),
+            )?;
             // `applied` must exclude edits that were skipped via `skipIfNotFound`
             // or deduplicated via idempotency check. Previously this counted every
             // entry in the edits array, which made the response claim success for
@@ -1765,11 +1792,12 @@ fn stage_file_with_endings(
     path: &Path,
     content: &str,
     line_ending: &str,
+    utf8_bom: bool,
     metadata: Option<&FileMetadataSnapshot>,
 ) -> Result<(), String> {
     use std::io::Write;
 
-    let output = content_bytes(content, line_ending);
+    let output = content_bytes(content, line_ending, utf8_bom);
     let staged = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(&output)?;
@@ -2125,6 +2153,7 @@ fn write_file_with_endings(
         &tmp,
         content,
         target.line_ending,
+        target.utf8_bom,
         target.metadata.as_ref(),
     )?;
 
@@ -2170,8 +2199,13 @@ fn write_file_with_endings(
 /// returned in the response must correspond to bytes actually on disk. Any divergence
 /// (rare: concurrent writer, antivirus truncation, filesystem quirk) is surfaced rather
 /// than silently hidden under a misleading "applied: N" response.
-fn verify_written_file(resolved: &Path, expected_lf_content: &str, line_ending: &str) -> Result<(), String> {
-    let expected_bytes = content_bytes(expected_lf_content, line_ending);
+fn verify_written_file(
+    resolved: &Path,
+    expected_lf_content: &str,
+    line_ending: &str,
+    utf8_bom: bool,
+) -> Result<(), String> {
+    let expected_bytes = content_bytes(expected_lf_content, line_ending, utf8_bom);
     let actual = std::fs::read(resolved)
         .map_err(|e| format!("Post-write verification: cannot re-read file: {}", e))?;
     if actual == expected_bytes {
@@ -2541,11 +2575,12 @@ fn handle_single_file_edit(
         is_regex,
         expected_line_count,
         target.file_existed,
+        target.utf8_bom,
     ) {
         Ok(result) => result,
         Err(error) => return ToolCallResult::error(error),
     };
-    let output_bytes = content_bytes(&edit_result.modified_content, target.line_ending);
+    let output_bytes = content_bytes(&edit_result.modified_content, target.line_ending, target.utf8_bom);
     // Missing files still require creation, even when their final bytes are empty.
     let content_unchanged =
         target.file_existed && output_bytes.as_slice() == target.source_bytes.as_slice();
@@ -2584,6 +2619,7 @@ fn handle_single_file_edit(
             &target.write_path,
             &edit_result.modified_content,
             target.line_ending,
+            target.utf8_bom,
         )
     {
         return ToolCallResult::error(error);
@@ -2893,9 +2929,10 @@ fn handle_multi_file_edit(
             is_regex,
             expected_line_count,
             target.file_existed,
+            target.utf8_bom,
         ) {
             Ok(result) => {
-                let output_bytes = content_bytes(&result.modified_content, target.line_ending);
+                let output_bytes = content_bytes(&result.modified_content, target.line_ending, target.utf8_bom);
                 let content_unchanged = target.file_existed
                     && output_bytes.as_slice() == target.source_bytes.as_slice();
                 edit_results.push((path_str, target, result, content_unchanged));
@@ -2942,6 +2979,7 @@ fn handle_multi_file_edit(
                 &temp,
                 &result.modified_content,
                 target.line_ending,
+                target.utf8_bom,
                 target.metadata.as_ref(),
             ) {
                 // Clean up temp files already written
@@ -3007,6 +3045,7 @@ fn handle_multi_file_edit(
                 &target.write_path,
                 &result.modified_content,
                 target.line_ending,
+                target.utf8_bom,
             ) {
                 return ToolCallResult::error(format!("File '{}': {}", path_str, e));
             }
@@ -3114,6 +3153,7 @@ fn handle_multi_file_edit(
         let result_hash = hash_bytes(&content_bytes(
             &result.modified_content,
             target.line_ending,
+            target.utf8_bom,
         ));
         let mut file_result = json!({
             "path": path_str,
@@ -3325,6 +3365,7 @@ struct LineOperation {
     start_line: usize, // 1-based
     end_line: usize,   // 1-based, inclusive
     content: String,
+    content_is_empty_line: bool,
 }
 
 fn parse_line_operations(ops_array: &[Value]) -> Result<Vec<LineOperation>, String> {
@@ -3347,7 +3388,12 @@ fn parse_line_operations(ops_array: &[Value]) -> Result<Vec<LineOperation>, Stri
             return Err(format!("operations[{}]: startLine must be >= 1", i));
         }
 
-        ops.push(LineOperation { start_line, end_line, content });
+        ops.push(LineOperation {
+            start_line,
+            end_line,
+            content,
+            content_is_empty_line: false,
+        });
     }
     Ok(ops)
 }
@@ -3384,11 +3430,12 @@ fn apply_line_operations(lines: &[&str], ops: Vec<LineOperation>) -> Result<(Vec
         if op.end_line >= op.start_line {
             // Replace/delete mode
             if line_count == 0 {
+                let is_delete = op.content.is_empty() && !op.content_is_empty_line;
                 return Err(format!(
                     "Cannot {} lines in empty file (0 lines). \
                      To write content into an empty (or auto-created) file, use INSERT mode: \
                      startLine: 1, endLine: 0, content: '...'",
-                    if op.content.is_empty() { "delete" } else { "replace" }
+                    if is_delete { "delete" } else { "replace" }
                 ));
             }
             if op.start_line > line_count {
@@ -3463,14 +3510,14 @@ fn apply_line_operations(lines: &[&str], ops: Vec<LineOperation>) -> Result<(Vec
 
         if op.end_line < op.start_line {
             // INSERT mode: insert content before startLine
-            if op.content.is_empty() {
+            if op.content.is_empty() && !op.content_is_empty_line {
                 continue; // empty insert = no-op
             }
             let new_lines: Vec<String> = op.content.split('\n').map(String::from).collect();
             for (i, line) in new_lines.iter().enumerate() {
                 result.insert(start + i, line.clone());
             }
-        } else if op.content.is_empty() {
+        } else if op.content.is_empty() && !op.content_is_empty_line {
             // DELETE mode: remove lines startLine..=endLine
             let end = op.end_line; // exclusive end for drain = endLine (1-based = 0-based + 1)
             result.drain(start..end);
@@ -3936,6 +3983,7 @@ fn apply_insert(
     result: &mut String,
     edit: &TextEdit,
     edit_index: usize,
+    strip_duplicate_bom: bool,
 ) -> Result<(usize, Option<SkippedEditDetail>, Vec<String>), String> {
     let anchor = edit.insert_after.as_deref()
         .or(edit.insert_before.as_deref())
@@ -4018,7 +4066,10 @@ fn apply_insert(
             .map(|p| p + 1)
             .unwrap_or(0);
         let insert_text = format!("{}\n", insert_content);
-        if result[..line_start].ends_with(&insert_text) {
+        let already_applied_without_signature = strip_duplicate_bom
+            && insert_content.strip_prefix('\u{feff}')
+                .is_some_and(|content| result[..line_start] == format!("{content}\n"));
+        if result[..line_start].ends_with(&insert_text) || already_applied_without_signature {
             return Ok((0, Some(SkippedEditDetail {
                 edit_index,
                 search_text: truncate_for_display(anchor),
@@ -4241,7 +4292,12 @@ fn apply_literal_replace(
 type ApplyTextEditsResult = (String, usize, Vec<usize>, Vec<SkippedEditDetail>, Vec<String>);
 
 /// Apply text edits sequentially. Returns (new_content, total_replacements, per_edit_counts, skipped_details, warnings).
-fn apply_text_edits(content: &str, edits: &[TextEdit], is_regex: bool) -> Result<ApplyTextEditsResult, String> {
+fn apply_text_edits(
+    content: &str,
+    edits: &[TextEdit],
+    is_regex: bool,
+    strip_duplicate_bom: bool,
+) -> Result<ApplyTextEditsResult, String> {
     let mut result = content.to_string();
     let mut total_replacements = 0;
     let mut per_edit_counts: Vec<usize> = Vec::with_capacity(edits.len());
@@ -4249,13 +4305,34 @@ fn apply_text_edits(content: &str, edits: &[TextEdit], is_regex: bool) -> Result
     let mut warnings: Vec<String> = Vec::new();
 
     for (edit_index, edit) in edits.iter().enumerate() {
-        let (reps, skipped, mut edit_warnings) = if edit.insert_after.is_some() || edit.insert_before.is_some() {
-            apply_insert(&mut result, edit, edit_index)?
+        let strip_bom_after_edit = strip_duplicate_bom
+            && edit_writes_bom_at_start(&result, edit, edit_index, is_regex);
+        let edit_result = if edit.insert_after.is_some() || edit.insert_before.is_some() {
+            apply_insert(&mut result, edit, edit_index, strip_duplicate_bom)
         } else if is_regex {
-            apply_regex_replace(&mut result, edit, edit_index)?
+            apply_regex_replace(&mut result, edit, edit_index)
         } else {
-            apply_literal_replace(&mut result, edit, edit_index)?
+            apply_literal_replace(&mut result, edit, edit_index)
         };
+        let (reps, skipped, mut edit_warnings) = match edit_result {
+            Ok(result) => result,
+            Err(error)
+                if strip_duplicate_bom
+                    && edit_query_starts_with_bom(edit)
+                    && is_not_found_error(&error) =>
+            {
+                return Err(format!(
+                    "{error} If the leading U+FEFF is the file BOM, omit it; xray_edit searches BOM-free text."
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if strip_bom_after_edit {
+            result = result
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&result)
+                .to_string();
+        }
 
         if let Some(expected) = edit.expected_match_count
             && reps != expected
@@ -4274,6 +4351,80 @@ fn apply_text_edits(content: &str, edits: &[TextEdit], is_regex: bool) -> Result
     }
 
     Ok((result, total_replacements, per_edit_counts, skipped_details, warnings))
+}
+
+fn edit_writes_bom_at_start(
+    result: &str,
+    edit: &TextEdit,
+    edit_index: usize,
+    is_regex: bool,
+) -> bool {
+    if result.starts_with('\u{feff}') {
+        return false;
+    }
+
+    let writes_bom = if edit.insert_before.is_some() {
+        edit.content.as_deref().is_some_and(|content| content.starts_with('\u{feff}'))
+    } else if edit.insert_after.is_some() {
+        false
+    } else {
+        edit.replace.as_deref().is_some_and(|replace| replace.starts_with('\u{feff}'))
+    };
+    if !writes_bom {
+        return false;
+    }
+
+    let occurrence_index = edit.occurrence.saturating_sub(1);
+    if let Some(anchor) = edit.insert_before.as_deref() {
+        let search_result = find_with_retry(
+            result,
+            anchor,
+            edit_index,
+            "anchor",
+            edit.expected_context.is_some(),
+        );
+        return search_result
+            .positions
+            .get(occurrence_index)
+            .is_some_and(|&target_pos| !result[..target_pos].contains('\n'));
+    }
+
+    if edit.insert_after.is_some() {
+        return false;
+    }
+
+    let Some(search) = edit.search.as_deref() else {
+        return false;
+    };
+    let target_pos = if is_regex {
+        Regex::new(search)
+            .ok()
+            .and_then(|re| re.find_iter(result).nth(occurrence_index).map(|m| m.start()))
+    } else {
+        find_with_retry(
+            result,
+            search,
+            edit_index,
+            "text",
+            edit.expected_context.is_some(),
+        )
+        .positions
+        .get(occurrence_index)
+        .copied()
+    };
+    target_pos == Some(0)
+}
+
+fn edit_query_starts_with_bom(edit: &TextEdit) -> bool {
+    edit.search.as_deref().is_some_and(|search| search.starts_with('\u{feff}'))
+        || edit.insert_after.as_deref().is_some_and(|anchor| anchor.starts_with('\u{feff}'))
+        || edit.insert_before.as_deref().is_some_and(|anchor| anchor.starts_with('\u{feff}'))
+}
+
+fn is_not_found_error(error: &str) -> bool {
+    error.starts_with("Text not found:")
+        || error.starts_with("Pattern not found:")
+        || error.starts_with("Anchor text not found:")
 }
 
 /// Find all occurrences of a literal string, returning their start positions.
