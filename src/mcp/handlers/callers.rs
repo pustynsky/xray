@@ -3145,6 +3145,9 @@ pub(crate) fn find_containing_method(
     let mut best: Option<(u32, &DefinitionEntry)> = None;
     for &di in def_indices {
         if let Some(def) = def_idx.definitions.get(di as usize) {
+            if def_idx.ts_method_declaration(file_id, di).is_some() {
+                continue;
+            }
             match def.kind {
                 DefinitionKind::Method | DefinitionKind::Constructor | DefinitionKind::Property | DefinitionKind::Function
                 | DefinitionKind::StoredProcedure | DefinitionKind::SqlFunction => {}
@@ -3991,6 +3994,9 @@ fn find_typescript_root_definitions(
             non_typescript.push((definition.file_id, definition.line_start, definition_index));
             continue;
         }
+        if def_idx.ts_is_secondary_signature(definition.file_id, definition_index) {
+            continue;
+        }
         let is_local = definition
             .modifiers
             .iter()
@@ -4653,8 +4659,13 @@ impl CallerTreeBuilder<'_> {
             return Vec::new();
         }
 
+        let constructor_name = root_definition.filter(|&id| self.ctx.def_idx.ts_overload_group(id).is_some())
+            .and_then(|id| self.ctx.def_idx.definitions.get(id as usize))
+            .filter(|def| def.kind == DefinitionKind::Constructor)
+            .and_then(|def| def.parent.as_ref()).map(|owner| owner.to_lowercase());
+        let call_name = constructor_name.as_deref().unwrap_or(method_lower);
         let fallback_postings;
-        let postings = match self.ctx.content_index.index.get(method_lower) {
+        let postings = match self.ctx.content_index.index.get(call_name) {
             Some(postings) => postings.as_slice(),
             None if is_sql_routine_query(self.ctx.def_idx, method_lower, parent_class) => {
                 fallback_postings = collect_sql_call_site_postings(self.ctx, method_lower);
@@ -4891,9 +4902,9 @@ impl CallerTreeBuilder<'_> {
             for &line in &posting.lines {
                 if caller_map.len() >= collection_limit { break; }
 
-                // A C# overload can forward on its declaration line: Run() => Run(1).
+                // Calls can share the declaration line with a callable body.
                 let on_declaration = definition_locations.contains(&(def_fid, line));
-                if on_declaration && !is_csharp { continue; }
+                if on_declaration && !is_csharp && !is_typescript { continue; }
 
                 let find_caller = || find_containing_method(self.ctx.def_idx, def_fid, line)
                     .map(|(_, _, _, di)| di);
@@ -4993,7 +5004,7 @@ impl CallerTreeBuilder<'_> {
                             self.ctx.def_idx,
                             caller_di,
                             line,
-                            method_lower,
+                            call_name,
                             target_definition,
                             self.ctx.resolution_policy,
                             self.ctx.production_only,
@@ -6212,7 +6223,7 @@ fn resolve_call_site_for_graph_with_evidence(
         policy,
     );
     let with_evidence = |resolution| (resolution, outcome.unverified_member_targets);
-    let legacy: Vec<_> = outcome.targets
+    let mut legacy: Vec<_> = outcome.targets
         .into_iter()
         .filter(|&candidate| {
             if !production_only {
@@ -6228,6 +6239,59 @@ fn resolve_call_site_for_graph_with_evidence(
         })
         .collect();
     let Some(shape) = def_idx.csharp_semantics.call_shape(caller_def_idx, call_ordinal) else {
+        if let Some(shape) = def_idx.ts_invocation_shape(caller_def_idx, call_ordinal) {
+            let caller_file = def_idx.definitions[caller_def_idx as usize].file_id;
+            if let Some(owner_line) = shape.constructor_owner_line {
+                let mut constructors: Vec<_> = def_idx.name_index.get("constructor")
+                    .into_iter().flatten().copied().filter(|&candidate| {
+                        let def = &def_idx.definitions[candidate as usize];
+                        def.kind == DefinitionKind::Constructor
+                            && def.file_id == caller_file
+                            && def.parent.as_deref() == Some(call.method_name.as_str())
+                            && def_idx.ts_overload_owner(caller_file, candidate)
+                                .is_some_and(|owner| owner.line_start == owner_line)
+                            && (!production_only
+                                || !excluded_from_production(def, &def_idx.files[def.file_id as usize]))
+                    }).collect();
+                if !constructors.is_empty() {
+                    constructors.retain(|&id| def_idx.ts_overload_applies(id, shape));
+                    return with_evidence(if constructors.len() > 1 {
+                        CSharpCallResolution::Ambiguous(constructors)
+                    } else {
+                        CSharpCallResolution::Resolved(constructors)
+                    });
+                }
+            } else {
+                if let Some(static_receiver) = shape.static_receiver
+                    && legacy.iter().any(|&id| def_idx.ts_overload_group(id).is_some())
+                {
+                    legacy.retain(|&id| {
+                        !is_typescript_definition(def_idx, id)
+                            || def_idx.definitions[id as usize].modifiers.iter().any(|m| m == "static") == static_receiver
+                    });
+                }
+                if let Some(receiver) = call.receiver_type.as_deref() {
+                    let namesake = |id: u32| {
+                        let def = &def_idx.definitions[id as usize];
+                        def.parent.as_deref() == Some(receiver) && is_typescript_definition(def_idx, id)
+                    };
+                    let mut files = legacy.iter().copied().filter(|&id| namesake(id))
+                        .map(|id| def_idx.definitions[id as usize].file_id);
+                    if let Some(first) = files.next()
+                        && files.any(|file| file != first)
+                        && legacy.iter().any(|&id| namesake(id) && def_idx.ts_overload_group(id).is_some())
+                    {
+                        if legacy.iter().any(|&id| namesake(id) && def_idx.definitions[id as usize].file_id == caller_file) {
+                            legacy.retain(|&id| !namesake(id) || def_idx.definitions[id as usize].file_id == caller_file);
+                        } else {
+                            // Argument types cannot establish which same-named owner a receiver denotes.
+                            return with_evidence(CSharpCallResolution::Ambiguous(legacy));
+                        }
+                    }
+                }
+                legacy.retain(|&candidate| def_idx.ts_overload_applies(candidate, shape));
+            }
+        }
         return with_evidence(CSharpCallResolution::Resolved(legacy));
     };
     let mut typed_shape;
@@ -7758,6 +7822,11 @@ fn resolve_call_site_with_evidence(
         };
 
         if !call_site_kind_matches(call.call_kind, def) {
+            continue;
+        }
+        if matches!(call.call_kind, CallSiteKind::TypeScriptMember)
+            && def_idx.ts_is_secondary_signature(def.file_id, di)
+        {
             continue;
         }
         let resolved_before = resolved.len();

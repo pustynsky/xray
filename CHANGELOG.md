@@ -160,6 +160,11 @@
   preserving current staging files from live or unknown writers
   ([#524](https://github.com/pustynsky/xray/issues/524)).
 
+- **Preserve TypeScript overload declarations.** Method and constructor signatures
+  remain individually navigable and link to their implementation when present.
+  Caller trees use the implementation body and filter known incompatible calls
+  against the declared signatures. Definition index v23 rebuilds older caches. (#406)
+
 - **Keep callers behind a C# overload.** With a `symbolId` and `direction=up`,
   `xray_callers` could stop at an overload of the requested method, or at a method
   of another class with the same name, leave out its callers and still report a

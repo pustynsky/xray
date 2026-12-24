@@ -65,9 +65,10 @@ fn test_parse_ts_interface() {
     assert_eq!(iface_defs[0].name, "IOrderProcessor");
     assert!(iface_defs[0].modifiers.contains(&"export".to_string()));
 
-    // Interface should have a property child for the method signature
-    let prop_defs: Vec<_> = defs.iter().filter(|d| d.kind == DefinitionKind::Property).collect();
-    assert!(!prop_defs.is_empty());
+    let methods: Vec<_> = defs.iter().filter(|d| d.kind == DefinitionKind::Method).collect();
+    assert_eq!(methods.len(), 1);
+    assert_eq!(methods[0].name, "process");
+    assert_eq!(methods[0].parent.as_deref(), Some("IOrderProcessor"));
 }
 
 #[test]

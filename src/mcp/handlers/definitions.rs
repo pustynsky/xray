@@ -853,7 +853,7 @@ fn handle_contains_line_mode(
                 if !def.modifiers.is_empty() {
                     obj["modifiers"] = json!(def.modifiers);
                 }
-                inject_ts_optional_parameters(index, def.file_id, *def_idx, &mut obj);
+                inject_ts_callable_metadata(index, def.file_id, *def_idx, &mut obj);
                 inject_csharp_symbol_identity(index, *def_idx, &mut obj);
                 if args.include_body {
                     if i == 0 {
@@ -2134,9 +2134,18 @@ fn format_search_output(
     ToolCallResult::success(json_to_string(&output))
 }
 
-fn inject_ts_optional_parameters(index: &DefinitionIndex, file_id: u32, def_idx: u32, obj: &mut Value) {
+fn inject_ts_callable_metadata(index: &DefinitionIndex, file_id: u32, def_idx: u32, obj: &mut Value) {
     if let Some(positions) = index.ts_optional_parameters(file_id, def_idx) {
         obj["optionalParameters"] = json!(positions);
+    }
+    if let Some(implementation) = index.ts_method_declaration(file_id, def_idx) {
+        obj["declarationOnly"] = json!(true);
+        if let Some(implementation) = implementation.and_then(|id| index.definitions.get(id as usize)) {
+            obj["implementation"] = json!({
+                "line": implementation.line_start,
+                "lines": format!("{}-{}", implementation.line_start, implementation.line_end),
+            });
+        }
     }
 }
 
@@ -2193,7 +2202,7 @@ fn format_definition_entry(
     if let Some(ref parent) = def.parent {
         obj["parent"] = json!(parent);
     }
-    inject_ts_optional_parameters(index, def.file_id, def_idx, &mut obj);
+    inject_ts_callable_metadata(index, def.file_id, def_idx, &mut obj);
     inject_csharp_symbol_identity(index, def_idx, &mut obj);
     // Angular template metadata
     if let Some(component) = index.angular_components.get(&def_idx) {

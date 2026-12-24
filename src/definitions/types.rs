@@ -272,7 +272,8 @@ pub struct CallSite {
 /// Version 20 records C# partial class field declarations and direct receiver sites.
 /// Version 21 records TypeScript module bindings, exports, and project configuration.
 /// Version 22 records TypeScript optional members and parameter positions.
-pub const DEFINITION_INDEX_VERSION: u32 = 22;
+/// Version 23 records TypeScript method declarations, overloads, and invocation evidence.
+pub const DEFINITION_INDEX_VERSION: u32 = 23;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
@@ -563,6 +564,45 @@ impl DefinitionIndex {
         for (id, input, fingerprint) in head.typescript_inputs {
             let file = head.files.get(id as usize).filter(|file| !file.is_empty())
                 .ok_or("TypeScript input has an invalid file ID")?;
+            if let ModuleInput::Source(facts) = &input {
+                let entries = head.file_index.get(&id).map_or(&[][..], Vec::as_slice);
+                let entry = |local: usize| {
+                    let ordinal = *entries.get(local)?;
+                    definitions.get(ordinal as usize).filter(|def| def.file_id == id)?;
+                    Some(ordinal)
+                };
+                for (&local, &implementation) in &facts.method_declarations {
+                    if entry(local).is_none() || implementation.is_some_and(|implementation| {
+                        entry(implementation).is_none()
+                            || facts.method_declarations.contains_key(&implementation)
+                            || !facts.overloads.contains_key(&implementation)
+                    }) {
+                        return Err("TypeScript signature has an invalid definition or implementation");
+                    }
+                }
+                for (&local, &representative) in &facts.declaration_group_members {
+                    if representative >= local
+                        || !matches!(facts.method_declarations.get(&local), Some(None))
+                        || !matches!(facts.method_declarations.get(&representative), Some(None))
+                        || facts.declaration_group_members.contains_key(&representative)
+                        || !facts.overloads.contains_key(&representative)
+                    {
+                        return Err("TypeScript bodyless overload group has an invalid signature or representative");
+                    }
+                }
+                for (&local, group) in &facts.overloads {
+                    if entry(local).is_none() || entry(group.owner).is_none() || group.signatures.is_empty() {
+                        return Err("TypeScript overload group has an invalid target or owner");
+                    }
+                }
+                for (&local, shapes) in &facts.invocation_shapes {
+                    if entry(local).and_then(|owner| head.method_calls.get(&owner))
+                        .is_none_or(|calls| calls.len() != shapes.len())
+                    {
+                        return Err("TypeScript invocation evidence does not match its indexed calls");
+                    }
+                }
+            }
             if typescript_inputs.insert(id, input).is_some() {
                 return Err("duplicate TypeScript input file ID");
             }

@@ -43,6 +43,49 @@ pub(crate) struct ModuleFacts {
     pub exports: Vec<ExportFact>,
     /// File-local definition ordinal to zero-based positions of parameters marked `?`.
     pub optional_parameters: BTreeMap<usize, Vec<usize>>,
+    /// File-local signature ordinals, with an implementation ordinal when linked.
+    pub method_declarations: BTreeMap<usize, Option<usize>>,
+    /// Non-leading bodyless signatures map to the first signature for graph queries only.
+    pub declaration_group_members: BTreeMap<usize, usize>,
+    pub overloads: BTreeMap<usize, TsOverloadGroup>,
+    /// The argument evidence for each indexed call site, in call-site order.
+    pub invocation_shapes: BTreeMap<usize, Vec<Option<TsInvocationShape>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TsOverloadGroup {
+    pub owner: usize,
+    pub signatures: Vec<TsOverloadSignature>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TsOverloadSignature {
+    pub required: usize,
+    pub required_without_type_arguments: usize,
+    pub parameters: Vec<u8>,
+    pub rest: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TsInvocationShape {
+    pub constructor_owner_line: Option<u32>,
+    pub static_receiver: Option<bool>,
+    pub has_type_arguments: bool,
+    /// Unknown arguments have a zero type mask; a spread leaves arity unknown.
+    pub arguments: Option<Vec<u8>>,
+}
+
+impl TsOverloadSignature {
+    fn applies(&self, call: &TsInvocationShape) -> bool {
+        let Some(args) = &call.arguments else { return true };
+        let required = if call.has_type_arguments { self.required } else { self.required_without_type_arguments };
+        args.len() >= required
+            && (self.rest.is_some() || args.len() <= self.parameters.len())
+            && args.iter().enumerate().all(|(position, &arg)| {
+                let parameter = self.parameters.get(position).copied().or(self.rest).unwrap_or(0);
+                arg == 0 || parameter == 0 || arg & parameter != 0
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,14 +303,52 @@ pub(crate) struct ImportGraph {
 }
 
 impl DefinitionIndex {
-    pub(crate) fn ts_optional_parameters(&self, file: u32, definition: u32) -> Option<&[usize]> {
+    fn ts_definition_facts(&self, file: u32, definition: u32) -> Option<(&ModuleFacts, usize)> {
         let ModuleInput::Source(facts) = self.typescript_inputs.get(&file)? else { return None };
-        if facts.optional_parameters.is_empty() {
-            return None;
-        }
         // File publication appends definitions in parser order; compaction preserves that order.
         let local = self.file_index.get(&file)?.binary_search(&definition).ok()?;
+        Some((facts, local))
+    }
+
+    pub(crate) fn ts_optional_parameters(&self, file: u32, definition: u32) -> Option<&[usize]> {
+        let (facts, local) = self.ts_definition_facts(file, definition)?;
         facts.optional_parameters.get(&local).map(Vec::as_slice)
+    }
+
+    pub(crate) fn ts_method_declaration(&self, file: u32, definition: u32) -> Option<Option<u32>> {
+        let (facts, local) = self.ts_definition_facts(file, definition)?;
+        Some(facts.method_declarations.get(&local)?.and_then(|implementation| {
+            self.file_index.get(&file)?.get(implementation).copied()
+        }))
+    }
+
+    pub(crate) fn ts_is_secondary_signature(&self, file: u32, definition: u32) -> bool {
+        self.ts_definition_facts(file, definition).is_some_and(|(facts, local)| {
+            matches!(facts.method_declarations.get(&local), Some(Some(_)))
+                || facts.declaration_group_members.contains_key(&local)
+        })
+    }
+
+    pub(crate) fn ts_invocation_shape(&self, caller: u32, ordinal: usize) -> Option<&TsInvocationShape> {
+        let file = self.definitions.get(caller as usize)?.file_id;
+        let (facts, local) = self.ts_definition_facts(file, caller)?;
+        facts.invocation_shapes.get(&local)?.get(ordinal)?.as_ref()
+    }
+
+    pub(crate) fn ts_overload_group(&self, definition: u32) -> Option<&TsOverloadGroup> {
+        let file = self.definitions.get(definition as usize)?.file_id;
+        let (facts, local) = self.ts_definition_facts(file, definition)?;
+        facts.overloads.get(&local)
+    }
+
+    pub(crate) fn ts_overload_owner(&self, file: u32, definition: u32) -> Option<&super::DefinitionEntry> {
+        let owner = self.ts_overload_group(definition)?.owner;
+        self.definitions.get(*self.file_index.get(&file)?.get(owner)? as usize)
+    }
+
+    pub(crate) fn ts_overload_applies(&self, definition: u32, shape: &TsInvocationShape) -> bool {
+        self.ts_overload_group(definition)
+            .is_none_or(|group| group.signatures.iter().any(|signature| signature.applies(shape)))
     }
 
     pub(crate) fn typescript_import_graph(&self) -> &ImportGraph {

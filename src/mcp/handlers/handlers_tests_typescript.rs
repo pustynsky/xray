@@ -923,8 +923,8 @@ interface TypeC { methodA(): void; }
         ("TypeA", "fieldA", "fieldA?: string | null", "property", true, true, &[][..]),
         ("TypeA", "fieldB", "fieldB: string | null | undefined", "property", false, false, &[][..]),
         ("TypeA", "fieldC", "fieldC?: string | undefined", "property", true, false, &[][..]),
-        ("TypeA", "methodA", "methodA(paramA: string | undefined, paramB?: string | null): void", "property", false, false, &[1][..]),
-        ("TypeA", "methodB", "methodB?(paramA?: string): void", "property", true, false, &[0][..]),
+        ("TypeA", "methodA", "methodA(paramA: string | undefined, paramB?: string | null): void", "method", false, false, &[1][..]),
+        ("TypeA", "methodB", "methodB?(paramA?: string): void", "method", true, false, &[0][..]),
         ("TypeB", "fieldA", "fieldA?: string | undefined", "field", true, true, &[][..]),
         ("TypeB", "fieldB", "fieldB: string | undefined", "field", false, false, &[][..]),
         ("TypeB", "fieldC", "fieldC", "field", false, false, &[][..]),
@@ -967,6 +967,364 @@ interface TypeC { methodA(): void; }
     let method = list.as_array().unwrap().iter().find(|def| def["name"] == "methodC").unwrap();
     assert_eq!(method["signature"], "methodC(paramA: string, paramB?: number): void");
     assert_eq!(method["optionalParameters"], json!([1]));
+}
+
+#[test]
+fn test_ts_overloads_keep_declaration_rows_and_links_after_reload_and_update() {
+    let source = concat!(
+        "interface Api { run(value: string): void; label: string }\n",
+        "abstract class Base { abstract run(value: number): void; }\n",
+        "export class Target {\n",
+        "  run<T>(value: T, option?: string): T;\n",
+        "  run(value: number, ...values: number[]): number;\n",
+        "  run(value: unknown, ...values: unknown[]) { return value; }\n",
+        "  constructor(value: string);\n",
+        "  constructor(value: number);\n",
+        "  constructor(value: unknown) {}\n",
+        "}\n",
+        "export class Other { run(value: string) {} }\n",
+    );
+    let fixture = Callers394Fixture::new(&[
+        ("main.ts", source),
+        ("ambient.d.ts", "declare class Ambient {\n  run(value: number): void;\n  constructor(value: number);\n}\n"),
+        ("other.ts", "export class Target {\n  run(value: boolean): void;\n  run(value: unknown) {}\n}\n"),
+        ("duplicate.ts", "class Duplicate {\n  run(value: string): void;\n  run(value: unknown) {}\n  'run'(value: unknown) {}\n}\n"),
+    ]);
+    let definitions = |args| {
+        let result = dispatch_tool(&fixture.ctx, "xray_definitions", &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        serde_json::from_str::<Value>(&result.content[0].text).unwrap()
+    };
+    let query = |offset, max_results| definitions(json!({
+        "file": ["main.ts"], "parent": ["Target"], "kind": ["method"], "name": ["run"],
+        "exactNameOnly": true, "offset": offset, "maxResults": max_results
+    }));
+    let all = query(0, 100);
+    let rows = all["definitions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{all}");
+    assert_eq!(all["summary"]["totalResults"], 3);
+    for (offset, row) in rows.iter().enumerate() {
+        let page = query(offset, 1);
+        assert_eq!(page["summary"]["totalResults"], 3, "{page}");
+        assert_eq!(page["definitions"], json!([row]));
+    }
+    for line in [4, 5] {
+        let containing = definitions(json!({"file": ["main.ts"], "containsLine": line}));
+        let signature = &containing["containingDefinitions"][0];
+        assert_eq!(signature["lines"], format!("{line}-{line}"));
+        assert_eq!(signature["implementation"], json!({"line": 6, "lines": "6-6"}));
+    }
+    let generic = rows.iter().find(|row| row["lines"] == "4-4").unwrap();
+    assert_eq!(generic["signature"], "run<T>(value: T, option?: string): T");
+    assert_eq!(generic["optionalParameters"], json!([1]));
+    let ctors = definitions(json!({"file":["main.ts"], "kind":["constructor"]}));
+    let ctors = ctors["definitions"].as_array().unwrap();
+    assert_eq!(ctors.len(), 3);
+    assert_eq!(ctors.iter().filter(|row| row["implementation"]["line"] == 9).count(), 2);
+
+    for (file, parent) in [("main.ts", "Api"), ("main.ts", "Base"), ("ambient.d.ts", "Ambient")] {
+        let result = definitions(json!({"file":[file], "parent":[parent], "kind":["method"]}));
+        let row = &result["definitions"][0];
+        assert_eq!(row["name"], "run", "{result}");
+        assert_eq!(row["declarationOnly"], true);
+        assert!(row.get("implementation").is_none());
+    }
+    let different_module = definitions(json!({"file":["other.ts"], "containsLine": 2}));
+    assert_eq!(different_module["containingDefinitions"][0]["implementation"]["line"], 3);
+    let duplicate = definitions(json!({"file":["duplicate.ts"], "containsLine": 2}));
+    assert_eq!(duplicate["containingDefinitions"][0]["declarationOnly"], true);
+    assert!(duplicate["containingDefinitions"][0].get("implementation").is_none());
+
+    let cache = tempfile::tempdir().unwrap();
+    let handle = fixture.ctx.def_index.as_ref().unwrap();
+    let mut index = handle.write().unwrap();
+    index.format_version = crate::definitions::DEFINITION_INDEX_VERSION;
+    let root = index.root.clone();
+    let ext = index.extensions.join(",");
+    crate::definitions::save_definition_index(&index, cache.path()).unwrap();
+    *index = crate::definitions::load_definition_index(&root, &ext, cache.path()).unwrap();
+    drop(index);
+    assert_eq!(query(0, 100)["definitions"], all["definitions"]);
+
+    let path = PathBuf::from(&root).join("main.ts");
+    std::fs::write(&path, source.replace("  run(value: unknown, ...values: unknown[]) { return value; }\n", "")).unwrap();
+    let mut index = handle.write().unwrap();
+    crate::definitions::update_file_definitions(&mut index, &path);
+    crate::definitions::compact_definitions(&mut index);
+    drop(index);
+    let updated = query(0, 100);
+    let rows = updated["definitions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{updated}");
+    assert!(rows.iter().all(|row| row.get("implementation").is_none()));
+}
+
+#[test]
+fn test_ts_overloads_resolve_calls_against_declarations_in_both_directions() {
+    let fixture = Callers394Fixture::new(&[("graph.ts", concat!(
+        "export class Target {\n",
+        "  run(value: string, option?: string): void;\n",
+        "  run(value: number, ...values: number[]): void;\n",
+        "  run(value: unknown, ...values: unknown[]) { this.leaf(); }\n",
+        "  leaf() {}\n",
+        "  constructor(value: string);\n",
+        "  constructor(value: number);\n",
+        "  constructor(value: unknown) {}\n",
+        "}\n",
+        "export class Other { run(value: boolean) {} }\n",
+        "export function stringCall(target: Target) { target.run('ok'); }\n",
+        "export function restCall(target: Target) { target.run(1, 2, 3); }\n",
+        "export function incompatible(target: Target) { target.run(true); }\n",
+        "export function incompatibleRest(target: Target) { target.run(1, 'no'); }\n",
+        "export function noArgs(target: Target) { target.run(); }\n",
+        "export function construct() { return new Target('ok'); }\n",
+        "export function badConstruct() { return new Target(true); }\n",
+        "export function otherCall(target: Other) { target.run(true); }\n",
+        "export function shadowed(Target: new (value: string) => unknown) { return new Target('ok'); }\n",
+    ))]);
+    let query = |method, class: Option<&str>, direction| {
+        let mut args = json!({"method":[method], "ext":["ts"], "depth":1, "direction":direction});
+        if let Some(class) = class { args["class"] = json!(class); }
+        fixture.query(args)
+    };
+    for (caller, method, line) in [
+        ("stringCall", "run", 4), ("restCall", "run", 4),
+        ("construct", "constructor", 8), ("otherCall", "run", 10),
+    ] {
+        let result = query(caller, None, "down");
+        let tree = result["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{result}");
+        assert_eq!(tree[0]["method"], method, "{result}");
+        assert_eq!(tree[0]["line"], line, "{result}");
+    }
+    for caller in ["incompatible", "incompatibleRest", "noArgs", "badConstruct", "shadowed"] {
+        let result = query(caller, None, "down");
+        assert_eq!(result["callTree"], json!([]), "{result}");
+    }
+    for (method, expected) in [
+        ("run", &["restCall", "stringCall"][..]),
+        ("constructor", &["construct"][..]),
+        ("leaf", &["run"][..]),
+    ] {
+        let result = query(method, Some("Target"), "up");
+        let mut names: Vec<_> = result["callTree"].as_array().unwrap().iter()
+            .map(|row| row["method"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{result}");
+    }
+}
+
+#[test]
+fn test_ts_overloads_apply_only_after_distinguishing_same_named_module_owners() {
+    let fixture = Callers394Fixture::new(&[
+        ("main.ts", concat!(
+            "export class Target {\n",
+            "  run(value: string): void;\n",
+            "  run(value: unknown) {}\n",
+            "}\n",
+            "export function valid(target: Target) { target.run('ok'); }\n",
+            "export function invalid(target: Target) { target.run(true); }\n",
+        )),
+        ("other.ts", concat!(
+            "export class Target {\n",
+            "  run(value: boolean): void;\n",
+            "  run(value: unknown) {}\n",
+            "}\n",
+        )),
+    ]);
+    let down = |method| fixture.query(json!({"method":[method], "direction":"down", "depth":1, "ext":["ts"]}));
+    let valid = down("valid");
+    assert_eq!(valid["callTree"].as_array().unwrap().len(), 1, "{valid}");
+    assert_eq!(valid["callTree"][0]["file"], "main.ts", "{valid}");
+    let invalid = down("invalid");
+    assert_eq!(invalid["callTree"], json!([]), "{invalid}");
+    let roots = fixture.query(json!({"method":["run"], "class":"Target", "ext":["ts"]}));
+    assert_eq!(roots["resultStatus"]["reasons"], json!(["ambiguous_typescript_root"]), "{roots}");
+}
+
+#[test]
+fn test_ts_overloads_do_not_cross_static_and_instance_members() {
+    let fixture = Callers394Fixture::new(&[("graph.ts", concat!(
+        "export class Target {\n",
+        "  static run(value: string): void;\n",
+        "  static run(value: unknown) {}\n",
+        "  run(value: string): void;\n",
+        "  run(value: unknown) {}\n",
+        "  fromThis() { this.run('ok'); }\n",
+        "}\n",
+        "export function fromClass() { Target.run('ok'); }\n",
+        "export function fromValue(target: Target) { target.run('ok'); }\n",
+    ))]);
+    for (caller, line) in [("fromClass", 3), ("fromValue", 5), ("fromThis", 5)] {
+        let result = fixture.query(json!({"method":[caller], "direction":"down", "depth":1, "ext":["ts"]}));
+        let tree = result["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{result}");
+        assert_eq!(tree[0]["line"], line, "{result}");
+    }
+}
+
+#[test]
+fn test_ts_overloads_share_identity_across_quoted_member_spellings() {
+    for body_name in ["run", "'run'", "\"run\""] {
+        let source = format!(concat!(
+            "export class Target {{\n",
+            "  run(value: string): void;\n",
+            "  'run'(value: number): void;\n",
+            "  \"run\"(value: number, other: number): void;\n",
+            "  {0}(value: unknown, other?: unknown) {{}}\n",
+            "}}\n",
+            "export function valid(target: Target) {{ target.run(42); }}\n",
+            "export function invalid(target: Target) {{ target.run(true); }}\n",
+        ), body_name);
+        let fixture = Callers394Fixture::new(&[("graph.ts", &source)]);
+        for (line, spelling) in [(2, "run"), (3, "'run'"), (4, "\"run\""), (5, body_name)] {
+            let result = dispatch_tool(&fixture.ctx, "xray_definitions", &json!({"file":["graph.ts"], "containsLine":line}));
+            assert!(!result.is_error, "{}", result.content[0].text);
+            let result: Value = serde_json::from_str(&result.content[0].text).unwrap();
+            let row = &result["containingDefinitions"][0];
+            assert_eq!(row["name"], "run", "{result}");
+            assert!(row["signature"].as_str().unwrap().starts_with(spelling), "{result}");
+            if line < 5 {
+                assert_eq!(row["implementation"]["line"], 5, "{result}");
+            }
+        }
+        let valid = fixture.query(json!({"method":["valid"], "direction":"down", "depth":1, "ext":["ts"]}));
+        let tree = valid["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{valid}");
+        assert_eq!(tree[0]["line"], 5, "{valid}");
+        let invalid = fixture.query(json!({"method":["invalid"], "direction":"down", "depth":1, "ext":["ts"]}));
+        assert!(invalid["callTree"].as_array().unwrap().is_empty(), "{invalid}");
+        let up = fixture.query(json!({"method":["run"], "class":"Target", "depth":1, "ext":["ts"]}));
+        let tree = up["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{up}");
+        assert_eq!(tree[0]["method"], "valid", "{up}");
+    }
+}
+
+#[test]
+fn test_ts_overloads_link_decorated_methods_without_grouping_accessors() {
+    let fixture = Callers394Fixture::new(&[("graph.ts", concat!(
+        "export class Target {\n",
+        "  run(value: string): void;\n",
+        "  run(value: number): void;\n",
+        "  @log\n",
+        "  run(value: unknown): void {}\n",
+        "}\n",
+        "export function valid(t: Target) { t.run('ok'); }\n",
+        "export function invalid(t: Target) { t.run(true); }\n",
+        "export interface Api {\n",
+        "  get handler(): (a: number, b: number) => void;\n",
+        "  set handler(value: (a: number, b: number) => void);\n",
+        "}\n",
+    ))]);
+    for (line, kind) in [(2, "method"), (3, "method"), (10, "property"), (11, "property")] {
+        let result = dispatch_tool(&fixture.ctx, "xray_definitions", &json!({"file":["graph.ts"], "containsLine":line}));
+        assert!(!result.is_error, "{}", result.content[0].text);
+        let result: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        let row = &result["containingDefinitions"][0];
+        assert_eq!(row["kind"], kind, "{result}");
+        if kind == "method" {
+            assert_eq!(row["implementation"]["line"], 5, "{result}");
+        } else {
+            assert!(row.get("implementation").is_none(), "{result}");
+        }
+    }
+    for (caller, expected) in [("valid", vec![5]), ("invalid", vec![])] {
+        let result = fixture.query(json!({"method":[caller], "direction":"down", "depth":1, "ext":["ts"]}));
+        let lines: Vec<_> = result["callTree"].as_array().unwrap().iter()
+            .map(|edge| edge["line"].as_u64().unwrap()).collect();
+        assert_eq!(lines, expected, "{result}");
+    }
+    let up = fixture.query(json!({"method":["run"], "class":"Target", "depth":1, "ext":["ts"]}));
+    let tree = up["callTree"].as_array().unwrap();
+    assert_eq!(tree.len(), 1, "{up}");
+    assert_eq!(tree[0]["method"], "valid", "{up}");
+}
+
+#[test]
+fn test_ts_overload_applicability_handles_tagged_templates_and_void_omission() {
+    let fixture = Callers394Fixture::new(&[("graph.ts", concat!(
+        "export class Target<T> {\n",
+        "  tag(strings: readonly string[]): void;\n",
+        "  tag(strings: readonly string[], id: number): void;\n",
+        "  tag(strings: readonly string[], id?: number): void {}\n",
+        "  emit(value: T): void;\n",
+        "  emit(name: string, value: T): void;\n",
+        "  emit(value: unknown, other?: unknown): void {}\n",
+        "  notify(value: string | void): void;\n",
+        "  notify(value: string | void, id: number): void;\n",
+        "  notify(value: string | void, id?: number): void {}\n",
+        "  infer<U>(value: U): void;\n",
+        "  infer(value: number, id: number): void;\n",
+        "  infer(value: unknown, id?: number): void {}\n",
+        "}\n",
+        "export function empty(x: Target<void>) { x.tag``; }\n",
+        "export function tagged(x: Target<void>) { x.tag`a${1}b`; }\n",
+        "export function wrongType(x: Target<void>) { x.tag`${true}`; }\n",
+        "export function extra(x: Target<void>) { x.tag`${1}${2}`; }\n",
+        "export function noTemplate(x: Target<void>) { x.tag(); }\n",
+        "export function omitted(x: Target<void>) { x.emit(); }\n",
+        "export function explicitVoid(x: Target<number>) { x.notify(); }\n",
+        "export function overArity(x: Target<number>) { x.emit(1, 2, 3); }\n",
+        "export function missingInferred(x: Target<void>) { x.infer(); }\n",
+    ))]);
+    for (caller, expected) in [
+        ("empty", Some(4)), ("tagged", Some(4)), ("omitted", Some(7)), ("explicitVoid", Some(10)),
+        ("wrongType", None), ("extra", None), ("noTemplate", None), ("overArity", None),
+        ("missingInferred", None),
+    ] {
+        let result = fixture.query(json!({"method":[caller], "direction":"down", "depth":1, "ext":["ts"]}));
+        let lines: Vec<_> = result["callTree"].as_array().unwrap().iter()
+            .map(|edge| edge["line"].as_u64().unwrap()).collect();
+        assert_eq!(lines, expected.into_iter().collect::<Vec<_>>(), "{caller}: {result}");
+    }
+    for (method, mut expected) in [
+        ("tag", vec!["empty", "tagged"]), ("emit", vec!["omitted"]), ("notify", vec!["explicitVoid"]),
+    ] {
+        let result = fixture.query(json!({"method":[method], "class":"Target", "depth":1, "ext":["ts"]}));
+        let mut callers: Vec<_> = result["callTree"].as_array().unwrap().iter()
+            .map(|edge| edge["method"].as_str().unwrap()).collect();
+        callers.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(callers, expected, "{result}");
+    }
+}
+
+#[test]
+fn test_ts_bodyless_overloads_have_one_graph_target_and_keep_all_definition_rows() {
+    let fixture = Callers394Fixture::new(&[
+        ("graph.ts", concat!(
+            "export interface Api {\n",
+            "  run(value: string): void;\n",
+            "  run(value: number): void;\n",
+            "}\n",
+            "export function interfaceCall(api: Api) { api.run('ok'); }\n",
+            "export function wrongType(api: Api) { api.run(true); }\n",
+            "export function ambientCall(ambient: Ambient) { ambient.run(42); }\n",
+        )),
+        ("ambient.d.ts", "declare class Ambient {\n  run(value: string): void;\n  run(value: number): void;\n}\n"),
+    ]);
+    for (owner, file, caller) in [("Api", "graph.ts", "interfaceCall"), ("Ambient", "ambient.d.ts", "ambientCall")] {
+        for line in 2..=3 {
+            let result = dispatch_tool(&fixture.ctx, "xray_definitions", &json!({"file":[file], "containsLine":line}));
+            assert!(!result.is_error, "{}", result.content[0].text);
+            let result: Value = serde_json::from_str(&result.content[0].text).unwrap();
+            let row = &result["containingDefinitions"][0];
+            assert_eq!(row["declarationOnly"], true, "{result}");
+            assert!(row.get("implementation").is_none(), "{result}");
+        }
+        let down = fixture.query(json!({"method":[caller], "direction":"down", "depth":1, "ext":["ts"], "resolveInterfaces":false}));
+        let tree = down["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{down}");
+        assert_eq!(tree[0]["line"], 2, "{down}");
+        let up = fixture.query(json!({"method":["run"], "class":owner, "depth":1, "ext":["ts"], "resolveInterfaces":false}));
+        let tree = up["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{up}");
+        assert_eq!(tree[0]["method"], caller, "{up}");
+        let body = fixture.query(json!({"method":["run"], "class":owner, "direction":"down", "depth":1, "ext":["ts"]}));
+        assert!(body["callTree"].as_array().unwrap().is_empty(), "{body}");
+    }
+    let ambiguous = fixture.query(json!({"method":["run"], "depth":1, "ext":["ts"]}));
+    assert_eq!(ambiguous["resultStatus"]["reasons"], json!(["ambiguous_typescript_root"]), "{ambiguous}");
 }
 
 #[test]
