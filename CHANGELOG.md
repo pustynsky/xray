@@ -43,6 +43,11 @@
   inflates activity counts or changes author rankings. Both tools reject
   impossible dates rather than letting Git roll them into the next month (#617).
 
+- **Separate Git handler time from MCP dispatch time.** All Git tools report
+  their own `searchTimeMs`, including on empty results and handler errors.
+  `--metrics` still adds `totalTimeMs`, and existing Git timing fields are
+  retained (#396).
+
 - **Show patches under historical filenames.** `xray_git_diff` now returns
   earlier edits across renames and copies recognized by Git, even when filters
   hide the transition ([#548](https://github.com/pustynsky/xray/issues/548)).
