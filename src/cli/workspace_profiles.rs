@@ -98,8 +98,8 @@ fn bootstrap(
         )))?)
     };
     let mut result = crate::mcp::protocol::InitializeResult::new_with_extensions_and_xml_on_demand(&[], &[], false);
-    // Workspace-specific language guidance is not known until roots/list completes.
-    result.instructions = None;
+    // Workspace and languages are unknown until roots/list completes, and the client gets no later instructions.
+    result.instructions = Some(crate::tips::WORKSPACE_STARTUP_INSTRUCTIONS.to_string());
     result.capabilities.tools.list_changed = true;
     send_message(writer, json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))?;
     let updates = crate::mcp::updates::Session::from_env(crate::index_dir());
@@ -525,7 +525,7 @@ mod tests {
         let messages: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0]["id"], 1);
-        assert!(messages[0]["result"].get("instructions").is_none());
+        assert_eq!(messages[0]["result"]["instructions"], crate::tips::WORKSPACE_STARTUP_INSTRUCTIONS);
         assert_eq!(messages[1]["id"], 2);
         assert_eq!(messages[2]["method"], "roots/list");
         assert_eq!(serde_json::from_str::<Value>(&session.initialize).unwrap()["method"], "initialize");

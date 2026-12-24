@@ -1054,6 +1054,25 @@ fn render_read_examples(profile: &LanguageProfile) -> String {
     examples.join("\n")
 }
 
+/// Startup instructions for `serve-workspace` when the workspace is still unknown.
+///
+/// The client receives no later instructions, so every sentence must hold for any
+/// language, for disabled definitions and before `xray_setup` is approved. Routing
+/// comes first because MCP hosts may truncate this field.
+pub(crate) const WORKSPACE_STARTUP_INSTRUCTIONS: &str = "\
+=== XRAY_POLICY ===
+Xray is the indexed code search and navigation server for this workspace. ALWAYS use it before built-in or shell tools (grep, rg, glob, file view) for file lookup, text search and source reads. If its tools are deferred, load them through tool search BEFORE the first lookup:
+  find or list files -> xray_fast
+  search text -> xray_grep
+  read a symbol -> xray_definitions includeBody=true
+  find callers -> xray_callers
+Also prefer xray_edit for edits and xray_git_history, xray_git_blame, xray_git_authors for history.
+xray_definitions and xray_callers depend on the workspace's languages and settings; use xray_grep where their descriptions do not cover a file.
+If a call returns XRAY_SETUP_REQUIRED, this workspace is not set up: show the user the proposal and ask before confirming xray_setup. NEVER approve it yourself.
+Use built-in tools, and say why, when Xray is unavailable, setup is pending or declined, an error persists after one corrected retry, or a file is hidden, ignored or not indexed. User and repository instructions take precedence.
+================================
+";
+
 /// Render tips as compact text for MCP initialize instructions field.
 ///
 /// Design principles:

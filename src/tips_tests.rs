@@ -230,6 +230,29 @@ fn test_tool_definitions_token_budget() {
     );
 }
 
+/// Sent before the workspace is known, so routing must survive truncation and
+/// nothing may assume a language, a ready index or an approved setup.
+#[test]
+fn test_workspace_startup_instructions_hold_before_workspace_is_known() {
+    let text = WORKSPACE_STARTUP_INSTRUCTIONS;
+    assert!(text.chars().count() <= 1300, "startup text must stay short: {}", text.chars().count());
+    let head: String = text.chars().take(512).collect();
+    for needle in ["ALWAYS use it before built-in", "load them through tool search BEFORE the first lookup",
+        "xray_fast", "xray_grep", "xray_definitions", "xray_callers"] {
+        assert!(head.contains(needle), "first 512 characters must contain {needle}");
+    }
+    for needle in ["XRAY_SETUP_REQUIRED", "NEVER approve it yourself", "Use built-in tools, and say why",
+        "User and repository instructions take precedence"] {
+        assert!(text.contains(needle), "missing {needle}");
+    }
+    for claim in ["NEVER READ", "NEVER fall back", "OVERRIDES", "is not available", "xray_reindex"] {
+        assert!(!text.contains(claim), "unknown or wrong before setup: {claim}");
+    }
+    for name in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|word| word.starts_with("xray_")) {
+        assert!(name == "xray_setup" || KNOWN_TOOL_NAMES.contains(&name), "unknown tool {name}");
+    }
+}
+
 /// Empty def_extensions: NEVER READ block should be skipped,
 /// fallback note about xray_definitions unavailability should appear.
 /// TASK ROUTING should contain only universal tools.

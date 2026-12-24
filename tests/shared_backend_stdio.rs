@@ -637,6 +637,11 @@ fn empty_workspace_info_scan_error_does_not_terminate_the_setup_session() {
     assert_eq!(fs::read_dir(profiles.path()).unwrap().count(), 0);
 }
 
+fn assert_startup_instructions(initialized: &Value) {
+    let text = initialized["instructions"].as_str().expect("startup instructions before the workspace is known");
+    assert!(text.contains("xray_grep") && text.contains("XRAY_SETUP_REQUIRED"), "{text}");
+}
+
 fn workspace_profile_command(profiles: &Path, cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_xray"));
     command.args(["serve-workspace", "--profiles"]).arg(profiles)
@@ -748,6 +753,11 @@ fn workspace_profiles_reuse_explicit_serve_backend_and_reject_unknown_cwd() {
     assert_eq!(direct.backend_pid, selected.backend_pid);
     direct.close();
     selected.wait_for_marker("profile_shared_marker");
+    let mut registered = Client::attach_uninitialized(workspace_profile_command(profiles.path(), &nested).spawn().unwrap());
+    let initialized = registered.request(1, "initialize", json!({"capabilities": {"roots": {}}}));
+    let instructions = initialized["instructions"].as_str().unwrap();
+    assert!(instructions.contains("NEVER READ .rs FILES DIRECTLY"), "a registered cwd keeps language-specific guidance");
+    registered.close();
     selected.close();
     workspace.wait_for_shutdown();
     let unknown = tempfile::tempdir().unwrap();
@@ -775,7 +785,7 @@ fn workspace_profiles_onboarding_requires_confirmation_and_reuses_backend() {
     assert_eq!(discovery["id"], "discover");
     assert_eq!(discovery["error"]["code"], -32601);
     client.request(0, "ping", json!({}));
-    client.request(1, "initialize", json!({"capabilities": {"roots": {}}}));
+    assert_startup_instructions(&client.request(1, "initialize", json!({"capabilities": {"roots": {}}})));
     client.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let roots = client.replies.recv_timeout(WAIT).unwrap();
     assert_eq!(roots["method"], "roots/list");
@@ -849,7 +859,7 @@ fn workspace_profiles_onboarding_from_git_cwd_can_be_declined_without_writes() {
     fs::create_dir(&nested).unwrap();
     let mut command = workspace_profile_command(profiles.path(), &nested);
     let mut client = Client::attach_uninitialized(command.spawn().unwrap());
-    client.request(1, "initialize", json!({"capabilities": {}}));
+    assert_startup_instructions(&client.request(1, "initialize", json!({"capabilities": {}})));
     client.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let proposed = Client::payload(&client.call("xray_setup", json!({"confirm": false})));
     assert_eq!(proposed["status"], "confirmation_required");
@@ -907,6 +917,7 @@ fn workspace_profiles_client_roots_from_unrelated_host_share_the_correct_backend
         let initialized = selected.request(1, "initialize", json!({"protocolVersion": "2025-03-26",
             "capabilities": {"roots": {}}, "clientInfo": {"name": "vscode-user-mcp", "version": "1"}}));
         assert_eq!(initialized["serverInfo"]["name"], "xray");
+        assert_startup_instructions(&initialized);
         selected.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         let roots = selected.replies.recv_timeout(WAIT).unwrap();
         assert_eq!(roots["method"], "roots/list");

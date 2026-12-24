@@ -167,6 +167,8 @@ The manual workspace registration below does not configure SDK Agent Host.
    - **Strategy Recipes:** an on-demand `xray_help` reference rather than inlined recipes. Steps are conditional; minimize unnecessary rounds without a fixed call quota or loss of evidence.
    - **Named policy anchor:** the instructions are wrapped in `=== XRAY_POLICY ===` / `================================` so the agent sees a stable, reusable policy name during MCP initialization.
 
+   `serve-workspace` started outside a registered workspace does not know the workspace or its languages yet, so it sends a [short version](cli-reference.md#xray-serve-workspace---select-or-set-up-a-workspace-profile) instead.
+
 5. **Verify** — ask the AI: _"Use xray_grep to find all files containing HttpClient"_
 
 ### Tool availability versus preference
