@@ -325,19 +325,30 @@ fn canonicalize_json(value: Value) -> Value {
     }
 }
 
-fn pagination_query_fingerprint(tool_name: &str, args: &Value) -> String {
+fn pagination_query_fingerprint(
+    tool_name: &str,
+    args: &Value,
+    workspace: Option<(&str, u64)>,
+) -> String {
     let mut normalized_args = args.clone();
     if let Some(object) = normalized_args.as_object_mut() {
         object.remove("offset");
         object.remove("continuationToken");
         #[cfg(test)]
         object.remove("__testTokenRegexStrategy");
+        // Workspace-bound summary cursors replay only schema-known arguments.
+        if workspace.is_some() {
+            super::arg_validation::retain_known_args(tool_name, object);
+        }
     }
-    let payload = canonicalize_json(json!({
+    let mut payload = json!({
         "tool": tool_name,
         "arguments": normalized_args,
-    }));
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    });
+    if let Some((root, generation)) = workspace {
+        payload["workspace"] = json!({"root": root, "generation": generation});
+    }
+    let bytes = serde_json::to_vec(&canonicalize_json(payload)).unwrap_or_default();
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -380,6 +391,15 @@ pub(crate) fn parse_page_request(
     tool_name: &str,
     args: &Value,
 ) -> Result<PageRequest, String> {
+    parse_page_request_with_workspace(ctx, tool_name, args, false)
+}
+
+pub(super) fn parse_page_request_with_workspace(
+    ctx: &HandlerContext,
+    tool_name: &str,
+    args: &Value,
+    bind_workspace: bool,
+) -> Result<PageRequest, String> {
     let explicit_offset = match args.get("offset") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -398,13 +418,13 @@ pub(crate) fn parse_page_request(
         return Err("offset cannot be combined with continuationToken".to_string());
     }
 
-    let workspace_generation = ctx
-        .workspace
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .generation;
+    let (workspace_generation, workspace_root) = {
+        let workspace = ctx.workspace.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (workspace.generation, bind_workspace.then(|| workspace.canonical_dir.clone()))
+    };
     let index_epoch = ctx.index_epoch.load(std::sync::atomic::Ordering::Acquire);
-    let query_fingerprint = pagination_query_fingerprint(tool_name, args);
+    let binding = workspace_root.as_deref().map(|root| (root, workspace_generation));
+    let query_fingerprint = pagination_query_fingerprint(tool_name, args, binding);
     let (offset, node_offset) = if let Some(token) = token {
         let parts: Vec<&str> = token.splitn(6, '.').collect();
         if parts.first() == Some(&"xrt1") && tool_name != "xray_callers" {
@@ -457,18 +477,13 @@ pub(crate) fn parse_page_request(
     })
 }
 
-pub(crate) fn attach_page_status(
-    result_status: &mut Value,
+pub(super) fn build_page_status(
     unit: &str,
     page_request: &PageRequest,
     returned: usize,
     total: usize,
-) {
-    let next_offset = page_request.offset.saturating_add(returned);
-    let total_known = result_status
-        .get("totalKnown")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    total_known: bool,
+) -> Value {
     let mut page = json!({
         "unit": unit,
         "offset": page_request.offset,
@@ -482,6 +497,22 @@ pub(crate) fn attach_page_status(
     if let Some(node_offset) = page_request.node_offset {
         page["nodeOffset"] = json!(node_offset);
     }
+    page
+}
+
+pub(crate) fn attach_page_status(
+    result_status: &mut Value,
+    unit: &str,
+    page_request: &PageRequest,
+    returned: usize,
+    total: usize,
+) {
+    let next_offset = page_request.offset.saturating_add(returned);
+    let total_known = result_status
+        .get("totalKnown")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut page = build_page_status(unit, page_request, returned, total, total_known);
     if returned > 0 && next_offset < total {
         page["nextOffset"] = json!(next_offset);
         page["continuationToken"] = json!(continuation_token(

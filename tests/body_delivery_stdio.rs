@@ -17,12 +17,17 @@ struct Server {
 
 impl Server {
     fn start(root: &std::path::Path, limit: &str) -> Self {
+        Self::start_with_strict_args(root, limit, false)
+    }
+
+    fn start_with_strict_args(root: &std::path::Path, limit: &str, strict_args: bool) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_xray"))
             .args(["serve", "--standalone", "--dir"]).arg(root).args(["--ext", "rs", "--definitions"])
             .current_dir(root)
             .env("XRAY_TRANSPORT_MAX_BYTES", limit)
             .env("XRAY_CHECK_UPDATES", "0")
             .env("XRAY_GUIDANCE_PREFIX", "1")
+            .env("XRAY_STRICT_ARGS", if strict_args { "1" } else { "0" })
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().unwrap();
         let input = child.stdin.take().unwrap();
@@ -415,6 +420,76 @@ fn body_delivery_stdio_counts_caller_and_list_bodies() {
     assert_body_accounting(&page, 4, 4, false);
     assert_eq!(page["resultStatus"]["complete"], false, "{page}");
     assert_eq!(page["resultStatus"]["safeForExhaustiveClaims"], false, "{page}");
+}
+
+#[test]
+fn definitions_auto_summary_opens_the_byte_fitted_record_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("src");
+    std::fs::create_dir(&dir).unwrap();
+    let expected: Vec<_> = (0..64).map(|i| format!("cursor_record_{i:02}")).collect();
+    let source: String = expected.iter().map(|name| format!("fn {name}() {{}}\n")).collect();
+    std::fs::write(dir.join("records.rs"), source).unwrap();
+
+    let limit = 6000;
+    let mut server = Server::start(temp.path(), &limit.to_string());
+    server.wait_for_all_indexes(limit);
+    let tools = server.request("tools/list", json!({}));
+    assert!(tools["tools"].as_array().unwrap().iter()
+        .any(|tool| tool["name"] == "xray_definitions"));
+
+    let query = json!({"file": ["src/"], "maxResults": 32});
+    let summary = server.call("xray_definitions", query.clone(), limit, false);
+    assert_eq!(summary["resultStatus"]["status"], "summary_only");
+    assert_eq!(summary["autoSummary"]["totalDefinitions"], expected.len());
+    assert!(summary.get("definitions").is_none());
+    let args = &summary["resultStatus"]["page"]["nextArgs"];
+    assert_eq!(args["file"], query["file"]);
+    assert_eq!(args["maxResults"], query["maxResults"]);
+    let mut explicit = query.clone();
+    explicit["offset"] = json!(0);
+    let explicit = server.call("xray_definitions", explicit, limit, false);
+    let mut page = server.call("xray_definitions", args.clone(), limit, false);
+    assert_eq!(page["definitions"], explicit["definitions"]);
+    assert!(page["definitions"].as_array().unwrap().len() < 32, "{page}");
+
+    let mut seen = Vec::new();
+    loop {
+        let status = &page["resultStatus"]["page"];
+        assert_eq!(status["offset"], seen.len());
+        let records = page["definitions"].as_array().unwrap();
+        assert!(!records.is_empty());
+        seen.extend(records.iter().map(|entry| entry["name"].as_str().unwrap().to_owned()));
+        assert!(seen.len() <= expected.len());
+        let Some(args) = status.get("nextArgs") else {
+            assert!(status.get("continuationToken").is_none());
+            break;
+        };
+        page = server.call("xray_definitions", args.clone(), limit, false);
+    }
+    assert_eq!(seen, expected);
+
+    let mut unknown_query = query;
+    unknown_query["unexpectedFilter"] = json!("ignored");
+    let summary = server.call("xray_definitions", unknown_query.clone(), limit, false);
+    assert_eq!(summary["resultStatus"]["status"], "summary_only");
+    assert_eq!(summary["summary"]["unknownArgs"][0]["key"], "unexpectedFilter");
+    let args = summary["resultStatus"]["page"].get("nextArgs")
+        .expect("a permissive summary must offer a first record page");
+    assert_eq!(args["file"], unknown_query["file"]);
+    assert_eq!(args["maxResults"], unknown_query["maxResults"]);
+    assert!(args.get("unexpectedFilter").is_none());
+    assert!(summary.get("continuationUnavailable").is_none());
+    let page = server.call("xray_definitions", args.clone(), limit, false);
+    assert_eq!(page["definitions"], explicit["definitions"]);
+    assert!(page["summary"].get("unknownArgsWarning").is_none());
+    drop(server);
+
+    let mut strict = Server::start_with_strict_args(temp.path(), &limit.to_string(), true);
+    strict.wait_for_all_indexes(limit);
+    let rejected = strict.call("xray_definitions", unknown_query, limit, true);
+    assert_eq!(rejected["error"], "UNKNOWN_ARGS");
+    assert!(rejected.pointer("/resultStatus/page/nextArgs").is_none());
 }
 
 #[test]

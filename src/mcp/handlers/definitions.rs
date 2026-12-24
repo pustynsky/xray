@@ -23,7 +23,7 @@ use crate::definitions::{
 use crate::ContentIndex;
 use crate::mcp::lock_order;
 
-use super::utils::{add_collection_accounting, attach_definition_index_result_status, attach_page_status, best_match_tier, build_result_status, inject_body_into_obj, inject_branch_warning, inject_index_degraded, json_to_string, name_similarity, parse_page_request, read_enum_string_opt, read_string, PageRequest};
+use super::utils::{add_collection_accounting, attach_definition_index_result_status, attach_page_status, best_match_tier, build_page_status, build_result_status, continuation_token, inject_body_into_obj, inject_branch_warning, inject_index_degraded, json_to_string, name_similarity, parse_page_request_with_workspace, read_enum_string_opt, read_string, PageRequest};
 use super::HandlerContext;
 use super::advisory_hints::value_source_hint;
 use super::file_scope::{intersect_sorted_candidate_ids, ResolvedFileScope};
@@ -432,7 +432,9 @@ pub(crate) fn handle_xray_definitions(ctx: &HandlerContext, args: &Value) -> Too
         Ok(a) => a,
         Err(msg) => return ToolCallResult::error(msg),
     };
-    let page_request = match parse_page_request(ctx, "xray_definitions", args) {
+    let page_request = match parse_page_request_with_workspace(
+        ctx, "xray_definitions", args, can_auto_summary(&parsed),
+    ) {
         Ok(request) => request,
         Err(message) => return ToolCallResult::error(message),
     };
@@ -566,10 +568,10 @@ pub(crate) fn handle_xray_definitions(ctx: &HandlerContext, args: &Value) -> Too
             &index,
             &results,
             &parsed,
-            total_results,
             search_start,
             ctx,
             scope_telemetry.as_ref(),
+            &page_request,
         );
     }
 
@@ -3251,8 +3253,11 @@ const CONTAINER_KINDS: &[DefinitionKind] = &[
 /// Check whether auto-summary should activate instead of returning truncated entries.
 /// Conditions: broad query (no name filter, no body) with more results than maxResults.
 fn should_auto_summary(args: &DefinitionSearchArgs, total_results: usize) -> bool {
+    total_results > args.max_results && can_auto_summary(args)
+}
+
+fn can_auto_summary(args: &DefinitionSearchArgs) -> bool {
     args.max_results > 0
-        && total_results > args.max_results
         && args.name_filter.is_none()
         && !args.include_body
         && args.sort_by.is_none() // sortBy means user wants ranked individual results, not summary
@@ -3317,18 +3322,19 @@ fn build_auto_summary(
     index: &DefinitionIndex,
     results: &[(u32, &DefinitionEntry)],
     args: &DefinitionSearchArgs,
-    total_results: usize,
     search_start: Instant,
     ctx: &HandlerContext,
 ) -> ToolCallResult {
+    let page_request = parse_page_request_with_workspace(ctx, "xray_definitions", &json!({}), true)
+        .expect("unpaginated test query");
     build_auto_summary_with_scope(
         index,
         results,
         args,
-        total_results,
         search_start,
         ctx,
         None,
+        &page_request,
     )
 }
 
@@ -3336,11 +3342,12 @@ fn build_auto_summary_with_scope(
     index: &DefinitionIndex,
     results: &[(u32, &DefinitionEntry)],
     args: &DefinitionSearchArgs,
-    total_results: usize,
     search_start: Instant,
     ctx: &HandlerContext,
     scope_telemetry: Option<&DefinitionScopeTelemetry>,
+    page_request: &PageRequest,
 ) -> ToolCallResult {
+    let total_results = results.len();
     let file_filter_base = args.file_filter.as_deref().unwrap_or("");
     // When the caller did not narrow with `file=`, group relative to the
     // workspace root so absolute paths don't collapse into a single "C:"
@@ -3404,6 +3411,12 @@ fn build_auto_summary_with_scope(
         json!({ "definitions": 0, "groups": sorted_groups.len() }),
         json!({ "definitions": total_results, "groups": sorted_groups.len() }),
     );
+    let mut page = build_page_status("definitions", page_request, 0, total_results, true);
+    page["nextOffset"] = json!(0);
+    page["continuationToken"] = json!(continuation_token(
+        page_request.index_epoch, 0, &page_request.query_fingerprint,
+    ));
+    result_status["page"] = page;
     let output = json!({
         "autoSummary": {
             "groups": groups_json,

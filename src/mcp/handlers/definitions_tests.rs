@@ -3741,7 +3741,7 @@ fn test_exact_name_only_does_not_substring_match() {
 
 #[test]
 fn test_exact_semantics_false_for_fuzzy_file_and_parent_filters() {
-    let page_request = parse_page_request(
+    let page_request = super::super::utils::parse_page_request(
         &HandlerContext::default(),
         "xray_definitions",
         &json!({}),
@@ -4327,6 +4327,96 @@ fn test_should_auto_summary_triggers_on_overflow() {
 }
 
 #[test]
+fn test_auto_summary_record_cursor_preserves_order_and_rejects_stale_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let other_root = tempfile::tempdir().unwrap();
+    let ctx = HandlerContext {
+        workspace: Arc::new(RwLock::new(WorkspaceBinding::pinned(
+            root.path().to_string_lossy().into_owned(),
+        ))),
+        def_index: Some(Arc::new(RwLock::new(make_auto_summary_test_index()))),
+        ..Default::default()
+    };
+    let call = |args: &Value| super::super::dispatch_tool(&ctx, "xray_definitions", args);
+    let output = |args: &Value| -> Value {
+        let result = call(args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        serde_json::from_str(&result.content[0].text).unwrap()
+    };
+    let args = json!({"file": ["Services/"], "maxResults": 3});
+    let summary = output(&args);
+    let status = &summary["resultStatus"];
+    assert_eq!(status["status"], "summary_only");
+    assert_eq!(summary["summary"]["returned"], 0);
+    assert_eq!(summary["autoSummary"]["totalDefinitions"], 7);
+    assert!(summary.get("definitions").is_none());
+    let page = &status["page"];
+    let first_args = page.get("nextArgs").expect("summary must offer a first record page");
+    assert_eq!(page["returned"], 0);
+    assert_eq!(page["total"], 7);
+    assert_eq!(page["nextOffset"], 0);
+    assert_eq!(first_args["continuationToken"], page["continuationToken"]);
+    assert_eq!(first_args["file"], args["file"]);
+    assert_eq!(first_args["maxResults"], args["maxResults"]);
+    assert!(first_args.get("offset").is_none());
+
+    let mut explicit_args = args.clone();
+    explicit_args["offset"] = json!(0);
+    let explicit = output(&explicit_args);
+    let first = output(first_args);
+    assert_eq!(first["definitions"], explicit["definitions"]);
+    let mut all_args = args.clone();
+    all_args["maxResults"] = json!(0);
+    let all = output(&all_args);
+    let mut delivered = Vec::new();
+    let mut current = first;
+    for (offset, count) in [(0, 3), (3, 3), (6, 1)] {
+        let page = &current["resultStatus"]["page"];
+        assert_eq!(page["offset"], offset);
+        let records = current["definitions"].as_array().unwrap();
+        assert_eq!(records.len(), count);
+        delivered.extend(records.iter().cloned());
+        if offset + count == 7 {
+            assert!(page.get("nextArgs").is_none());
+            assert!(page.get("continuationToken").is_none());
+            break;
+        }
+        current = output(&page["nextArgs"]);
+    }
+    assert_eq!(delivered, *all["definitions"].as_array().unwrap());
+
+    let assert_error = |args: &Value, expected: &str| {
+        let result = call(args);
+        assert!(result.is_error, "{}", result.content[0].text);
+        assert!(result.content[0].text.contains(expected), "{}", result.content[0].text);
+    };
+    let mut changed = first_args.clone();
+    changed["maxResults"] = json!(2);
+    assert_error(&changed, "does not match");
+
+    ctx.index_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert_error(first_args, "stale continuationToken");
+    let refreshed = output(&args);
+    let refreshed_args = &refreshed["resultStatus"]["page"]["nextArgs"];
+    assert_eq!(output(refreshed_args)["definitions"], explicit["definitions"]);
+
+    ctx.workspace.write().unwrap().generation += 1;
+    assert_error(refreshed_args, "does not match");
+    let rebound = output(&args);
+    let rebound_args = &rebound["resultStatus"]["page"]["nextArgs"];
+    let generation = ctx.workspace.read().unwrap().generation;
+    let mut other = WorkspaceBinding::pinned(other_root.path().to_string_lossy().into_owned());
+    other.generation = generation;
+    *ctx.workspace.write().unwrap() = other;
+    assert_error(rebound_args, "does not match");
+
+    let narrow = output(&json!({"file": ["Services/"], "name": ["BigService"], "maxResults": 1}));
+    assert_eq!(narrow["definitions"][0]["name"], "BigService");
+    let sorted = output(&json!({"file": ["Services/"], "sortBy": "lines", "maxResults": 1}));
+    assert_eq!(sorted["definitions"][0]["name"], "BigService");
+}
+
+#[test]
 fn test_should_auto_summary_not_triggered_when_results_fit() {
     let args = parse_definition_args(&json!({"file": ["Services/"], "maxResults": 100})).unwrap();
     assert!(!should_auto_summary(&args, 7), "should NOT trigger: 7 results <= maxResults 100");
@@ -4363,7 +4453,7 @@ fn test_auto_summary_groups_by_directory() {
     assert!(total_results > args.max_results, "precondition: results should exceed maxResults");
 
     let result = build_auto_summary(
-        &index, &results, &args, total_results,
+        &index, &results, &args,
         std::time::Instant::now(), &super::super::HandlerContext::default(),
     );
 
@@ -4399,10 +4489,9 @@ fn test_auto_summary_top_definitions_by_size() {
 
     let (candidates, _) = collect_candidates(&index, &args).unwrap();
     let results = apply_entry_filters(&index, &candidates, &args);
-    let total_results = results.len();
 
     let result = build_auto_summary(
-        &index, &results, &args, total_results,
+        &index, &results, &args,
         std::time::Instant::now(), &super::super::HandlerContext::default(),
     );
 
@@ -4431,10 +4520,9 @@ fn test_auto_summary_counts_by_kind() {
 
     let (candidates, _) = collect_candidates(&index, &args).unwrap();
     let results = apply_entry_filters(&index, &candidates, &args);
-    let total_results = results.len();
 
     let result = build_auto_summary(
-        &index, &results, &args, total_results,
+        &index, &results, &args,
         std::time::Instant::now(), &super::super::HandlerContext::default(),
     );
 
@@ -4460,10 +4548,9 @@ fn test_auto_summary_requires_selection_without_broadening_scope() {
 
     let (candidates, _) = collect_candidates(&index, &args).unwrap();
     let results = apply_entry_filters(&index, &candidates, &args);
-    let total_results = results.len();
 
     let result = build_auto_summary(
-        &index, &results, &args, total_results,
+        &index, &results, &args,
         std::time::Instant::now(), &super::super::HandlerContext::default(),
     );
 

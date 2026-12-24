@@ -944,7 +944,7 @@ If one single-method caller root is too large even after body stripping, the res
 
 For callers, `page.total` describes the root universe admitted by `maxCallersPerLevel` and `maxTotalNodes`, not an uncapped workspace total. When protective limits omit candidates, or handler-level paging skips traversal of roots or methods, `resultStatus.totalKnown=false` and `page.totalKnown=false`; node totals are lower bounds. A byte-fitted prefix can retain exact node totals because fitting runs after full traversal. With `impactAnalysis=true`, `testsCovering` is page-scoped when traversal was skipped and reason `impact_analysis_page_scoped` is reported.
 
-Definitions reject `offset` and `continuationToken` with `audit=true` or `containsLine`. Supplying `offset=0` explicitly opts into individual definition pages and bypasses broad-query `autoSummary`; omit both pagination fields to preserve automatic summaries.
+Definitions reject `offset` and `continuationToken` with `audit=true` or `containsLine`. Broad-query `autoSummary` responses provide `resultStatus.page.nextArgs` for the first record page. Supplying `offset=0` explicitly also opts into individual definition pages; omit both pagination fields to preserve automatic summaries.
 
 When `maxTotalNodes` or `maxCallersPerLevel` omits an otherwise eligible node, `resultStatus` reports `status="partial"`, `complete=false`, `totalKnown=false`, and `safeForExhaustiveClaims=false`. `shown.nodes` is exact; `total.nodes` and `omitted.nodes` are lower bounds because traversal stops at the protective cap. Filling a cap exactly without finding another eligible node remains complete.
 
@@ -1341,6 +1341,21 @@ When `xray_definitions` finds more results than `maxResults` and **no `name` fil
     "groupCount": 12,
     "hint": "Use file='Orders' to explore the largest group, or name='OrderService' for a specific class"
   },
+  "resultStatus": {
+    "status": "summary_only",
+    "page": {
+      "unit": "definitions",
+      "offset": 0,
+      "returned": 0,
+      "total": 3222,
+      "nextOffset": 0,
+      "continuationToken": "<opaque cursor>",
+      "nextArgs": {
+        "file": ["Services/"],
+        "continuationToken": "<opaque cursor>"
+      }
+    }
+  },
   "summary": {
     "totalResults": 3222,
     "returned": 0,
@@ -1357,9 +1372,18 @@ When `xray_definitions` finds more results than `maxResults` and **no `name` fil
 - `sortBy` is not set — when sorting is requested, individual ranked results are returned instead
 - No explicit list page was requested (`offset`, including 0, or `continuationToken`)
 
-**To get individual definitions instead**, use `offset=0`, add a `name` filter,
-or narrow the `file` scope. `maxResults=0` also disables auto-summary, but may
-produce a much larger result.
+**To get individual definitions**, replay `resultStatus.page.nextArgs` as the
+arguments to `xray_definitions`. This requests the same sorted first page as
+`offset=0` without changing the accepted filters or `maxResults`. In the default
+warning mode, unknown arguments are still reported and are omitted from the
+generated replay. Follow `nextArgs` on record pages until it is absent. These
+cursors page through definitions, not summary groups. If a cursor is stale or
+belongs to a different query or workspace, rerun the original query to obtain a
+fresh cursor.
+
+For a new search, you can still use `offset=0`, add a `name` filter, or narrow
+the `file` scope. `maxResults=0` also disables auto-summary, but may produce a
+much larger result.
 
 | Response field | Description |
 |---|---|
