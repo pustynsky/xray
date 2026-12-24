@@ -55,7 +55,10 @@ pub(crate) fn parse_csharp_definitions_with_semantics(
     let mut defs = Vec::new();
     let source_bytes = source.as_bytes();
     let mut method_nodes: Vec<(usize, tree_sitter::Node)> = Vec::new();
-    let mut csharp_semantics = CSharpFileContribution::default();
+    let mut csharp_semantics = CSharpFileContribution {
+        imports: csharp_file_imports(tree.root_node(), source_bytes),
+        ..Default::default()
+    };
     walk_csharp_node_collecting(tree.root_node(), source_bytes, file_id, None, &mut defs,
         &mut method_nodes, &mut csharp_semantics, 0);
     for &(def_local_idx, method_node) in &method_nodes {
@@ -540,6 +543,110 @@ fn collect_constructor_assignments(
 }
 
 // ─── Call site extraction ───────────────────────────────────────────
+
+fn csharp_file_imports(root: tree_sitter::Node, source: &[u8]) -> Option<CSharpFileImports> {
+    fn walk(
+        node: tree_sitter::Node,
+        source: &[u8],
+        mut scope: usize,
+        imports: &mut CSharpFileImports,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > MAX_AST_RECURSION_DEPTH {
+            return None;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "using_directive" => {
+                    if let Some((using, global)) = csharp_using(child, source) {
+                        if global && scope == 0 {
+                            imports.globals.push(using);
+                        } else if !global {
+                            imports.scopes[scope].usings.push(using);
+                        }
+                    }
+                }
+                "namespace_declaration" | "file_scoped_namespace_declaration" => {
+                    let name = node_text(child.child_by_field_name("name")?, source);
+                    let parent = &imports.scopes[scope].namespace;
+                    let namespace = if parent.is_empty() {
+                        csharp_import_name(name)
+                    } else {
+                        format!("{parent}.{}", csharp_import_name(name))
+                    };
+                    let body = child.child_by_field_name("body");
+                    let next = imports.scopes.len();
+                    imports.scopes.push(CSharpImportScope {
+                        start: child.start_byte() as u32,
+                        end: body.map_or(node.end_byte(), |body| body.end_byte()) as u32,
+                        namespace,
+                        usings: Vec::new(),
+                    });
+                    if let Some(body) = body {
+                        walk(body, source, next, imports, depth + 1)?;
+                    } else {
+                        // The file-scoped declaration and its contents are siblings.
+                        scope = next;
+                    }
+                }
+                "preproc_if" => return None,
+                _ => {}
+            }
+        }
+        Some(())
+    }
+
+    if root.has_error() {
+        return None;
+    }
+    let mut imports = CSharpFileImports {
+        scopes: vec![CSharpImportScope {
+            start: 0,
+            end: root.end_byte() as u32,
+            namespace: String::new(),
+            usings: Vec::new(),
+        }],
+        globals: Vec::new(),
+    };
+    walk(root, source, 0, &mut imports, 0)?;
+    Some(imports)
+}
+
+fn csharp_import_name(name: &str) -> String {
+    name.split('.').map(|part| part.trim().trim_start_matches('@'))
+        .collect::<Vec<_>>().join(".")
+}
+
+fn csharp_using(node: tree_sitter::Node, source: &[u8]) -> Option<(CSharpUsing, bool)> {
+    let mut cursor = node.walk();
+    let mut global = false;
+    let mut is_static = false;
+    let mut name = None;
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "=" | "unsafe" => return None,
+            "global" => global = true,
+            "static" => is_static = true,
+            "identifier" | "qualified_name" | "alias_qualified_name" => name = Some(child),
+            _ => {}
+        }
+    }
+    let name = node_text(name?, source).trim();
+    let (name, absolute) = if let Some((alias, name)) = name.split_once("::") {
+        (alias.trim() == "global").then_some((name, true))?
+    } else {
+        (name, false)
+    };
+    let target = csharp_import_name(name);
+    // Namespace imports and non-generic static classes have a dotted identifier target.
+    if !target.split('.').all(|part| {
+        !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    }) {
+        return None;
+    }
+    Some((CSharpUsing { target, absolute, is_static }, global))
+}
 
 fn qualified_parent_for_node(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     let mut namespaces = Vec::new();

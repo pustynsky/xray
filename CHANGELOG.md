@@ -12,6 +12,9 @@
   needs a word of at least 3 characters. Patterns that need more than 256
   different words read every file in scope. Very common words are ignored in
   small scopes, where looking them up would take longer than reading the files.
+- **Resolve C# extension calls using source imports.** Downward call trees use
+  enclosing namespaces and `using` / `global using` directives to select applicable
+  extension methods. If source evidence is missing, the previous fallback remains.
 - **Find C# calls through fields declared in another partial class file.**
   `xray_callers` now follows direct field calls across indexed parts of the same
   top-level, non-generic class without a primary constructor. Conflicts and

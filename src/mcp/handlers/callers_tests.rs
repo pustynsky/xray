@@ -679,6 +679,7 @@ fn test_callee_tree_depth2_no_cross_class_pollution() {
     };
     let mut callee_builder = CalleeTreeBuilder {
         ctx: &caller_ctx,
+        csharp_imports: CSharpDownImports::default(),
         max_depth: 3,
         visited,
         file_cache: HashMap::new(),
@@ -2931,6 +2932,7 @@ fn test_sql_callee_tree_exec_dependencies() {
 
     let mut callee_builder = CalleeTreeBuilder {
         ctx: &caller_ctx,
+        csharp_imports: CSharpDownImports::default(),
         max_depth: 3,
         visited,
         file_cache: HashMap::new(),
@@ -3568,6 +3570,7 @@ END
     ] {
         let mut quoted_callee_builder = CalleeTreeBuilder {
             ctx: &caller_ctx,
+            csharp_imports: CSharpDownImports::default(),
             max_depth: 3,
             visited: VisitedMethods::default(),
             file_cache: HashMap::new(),
@@ -3666,6 +3669,7 @@ END
 
     let mut callee_builder = CalleeTreeBuilder {
         ctx: &caller_ctx,
+        csharp_imports: CSharpDownImports::default(),
         max_depth: 3,
         visited: VisitedMethods::default(),
         file_cache: HashMap::new(),
@@ -7625,7 +7629,7 @@ class Binder {
 
     let (resolution, _) = resolve_call_site_for_graph_with_evidence(
         &calls[ordinal], &index, caller, ordinal, Some("Binder"),
-        ResolutionPolicy::DirectOnly, false,
+        ResolutionPolicy::DirectOnly, false, None,
     );
 
     let CSharpCallResolution::Ambiguous(candidates) = resolution else {

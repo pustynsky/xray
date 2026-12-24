@@ -2497,6 +2497,177 @@ fn csharp_extension_source(methods: &[&str], types: &str, parameters: &str, call
     )
 }
 
+fn csharp_extension_import_targets(context: &HandlerContext) -> Vec<String> {
+    let response = dispatch_tool(context, "xray_callers",
+        &json!({"method": ["Caller"], "class": "Binder", "direction": "down", "depth": 1}));
+    assert!(!response.is_error, "{}", response.content[0].text);
+    let output: Value = serde_json::from_str(&response.content[0].text).unwrap();
+    let nodes = output["callTree"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{output}");
+    let node = &nodes[0];
+    match node["nodeKind"].as_str() {
+        Some("callee") => vec![node["class"].as_str().unwrap().to_string()],
+        Some("ambiguousCall") => {
+            assert_eq!(output["resultStatus"]["safeForExhaustiveClaims"], false, "{output}");
+            let mut candidates: Vec<_> = node["resolution"]["candidates"].as_array().unwrap()
+                .iter().map(|candidate| candidate["qualifiedType"].as_str().unwrap().to_string())
+                .collect();
+            candidates.sort_unstable();
+            candidates
+        }
+        _ => panic!("{output}"),
+    }
+}
+
+#[test]
+fn test_csharp_extension_imports_select_nearest_applicable_scope() {
+    let red = "namespace Red { static class RedExt { public static void Target(this string x, long n) {} } }";
+    let blue = "namespace Blue { static class BlueExt { public static void Target(this string x, int n) {} } }";
+    let caller = "class Binder { public void Caller(string x) => x.Target(1); }";
+    for (before, after, expected) in [
+        ("using Red; namespace App;", "", "RedExt"),
+        ("using Red; namespace App; using Blue;", "", "BlueExt"),
+        ("using Blue; namespace App { using Red;", "}", "RedExt"),
+        ("using Red; namespace Blue.Inner {", "}", "BlueExt"),
+        ("using Blue; namespace App { using Red; } namespace Other {", "}", "BlueExt"),
+        ("using Blue; namespace App; using Renamed = Red;", "", "BlueExt"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(temp.path());
+        let source = format!("{before}\n{caller}\n{after}");
+        let context = d20_callers_context_files(&root, &[
+            ("Red.cs", red), ("Blue.cs", blue), ("Binder.cs", &source),
+        ]);
+        assert_eq!(csharp_extension_import_targets(&context), [expected], "{source}");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let red = red.replace("long n", "bool n");
+    let source = format!("using Blue; namespace App {{ using Red; {caller} }}");
+    let context = d20_callers_context_files(&root, &[
+        ("Red.cs", &red), ("Blue.cs", blue), ("Binder.cs", &source),
+    ]);
+    assert_eq!(csharp_extension_import_targets(&context), ["BlueExt"]);
+}
+
+#[test]
+fn test_csharp_extension_imports_leave_relative_static_binding_uncertain() {
+    let nested = "namespace App.Helpers { static class Ext { public static void Target(this string x) {} } }";
+    let root_type = "namespace Helpers { static class Ext { public static void Target(this string x) {} } }";
+    for (qualifier, expected) in [
+        ("", vec!["App.Helpers.Ext", "Helpers.Ext"]),
+        ("global::", vec!["Ext"]),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(temp.path());
+        let binder = format!("namespace App {{ using static {qualifier}Helpers.Ext; \
+            class Binder {{ public void Caller(string x) => x.Target(); }} }}");
+        let context = d20_callers_context_files(&root, &[
+            ("Nested.cs", nested), ("Root.cs", root_type), ("Binder.cs", &binder),
+        ]);
+        assert_eq!(csharp_extension_import_targets(&context), expected);
+    }
+}
+
+#[test]
+fn test_csharp_extension_imports_skip_private_methods_in_another_class() {
+    let public = "namespace Outer { static class Visible { public static void Target(this string x) {} } }";
+    let binder = "using Outer; namespace App { class Binder { public void Caller(string x) => x.Target(); } }";
+    for access in ["private ", ""] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(temp.path());
+        let hidden = format!("namespace App {{ static class Hidden {{ {access}static void Target(this string x) {{}} }} }}");
+        let context = d20_callers_context_files(&root, &[
+            ("Public.cs", public), ("Hidden.cs", &hidden), ("Binder.cs", binder),
+        ]);
+        assert_eq!(csharp_extension_import_targets(&context), ["Visible"]);
+    }
+}
+
+#[test]
+fn test_csharp_extension_imports_respect_project_and_file_access() {
+    let common = "namespace Common; public static class Ext { public static void Target(this string x) {} }";
+    let binder = "using Common; namespace Company.App; class Binder { public void Caller(string x) => x.Target(); }";
+    for (access, expected) in [
+        ("internal ", vec!["Common.Ext", "Company.App.ToolExt"]),
+        ("", vec!["Common.Ext", "Company.App.ToolExt"]),
+        ("file ", vec!["Ext"]),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(temp.path());
+        let tools = format!("namespace Company.App; {access}static class ToolExt {{ public static void Target(this string x) {{}} }}");
+        let context = d20_callers_context_files(&root, &[
+            ("App/App.csproj", "<Project />"), ("Tools/Tools.csproj", "<Project />"),
+            ("Common/Common.csproj", "<Project />"), ("App/Binder.cs", binder),
+            ("Tools/Tools.cs", &tools), ("Common/Common.cs", common),
+        ]);
+        assert_eq!(csharp_extension_import_targets(&context), expected, "{access}");
+    }
+}
+
+#[test]
+fn test_csharp_extension_imports_keep_nested_private_and_escaped_namespace_targets() {
+    let common = "namespace Common; static class Ext { public static void Target(this string x) {} }";
+    let nested = "using Common;\nnamespace Local;\nstatic class Owner {\n\
+        private static void Target(this string x) {}\n\
+        class Binder { public void Caller(string x) => x.Target(); }\n}";
+    let escaped = "using Common;\nnamespace @event;\n\
+        class Binder { public void Caller(string x) => x.Target(); }";
+    let local = "namespace @event; static class LocalExt { public static void Target(this string x) {} }";
+    for (binder, expected) in [(nested, "Owner"), (escaped, "LocalExt")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::canonicalize_test_root(temp.path());
+        let context = d20_callers_context_files(&root, &[
+            ("Binder.cs", binder), ("Local.cs", local), ("Common.cs", common),
+        ]);
+        assert_eq!(csharp_extension_import_targets(&context), [expected]);
+    }
+}
+
+#[test]
+fn test_csharp_extension_global_imports_survive_reload_and_follow_directive_only_files() {
+    use crate::definitions::{build_definition_index, load_definition_index, remove_file_definitions,
+        save_definition_index, update_file_definitions, DefIndexArgs};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path());
+    let red = "namespace Red { static class RedExt { public static void Target(this string x) {} } }";
+    let blue = "namespace Blue { static class BlueExt { public static void Target(this string x) {} } }";
+    let binder = "namespace App; class Binder { public void Caller(string x) => x.Target(); }";
+    let context = d20_callers_context_files(&root, &[
+        ("App/App.csproj", "<Project />"), ("Other/Other.csproj", "<Project />"),
+        ("App/Binder.cs", binder), ("App/Red.cs", red), ("App/Blue.cs", blue),
+        ("App/Global.cs", "global using Red;"), ("Other/Global.cs", "global using Blue;"),
+    ]);
+    let index = context.def_index.as_ref().unwrap();
+    let dir = crate::clean_path(&root.to_string_lossy());
+    *index.write().unwrap() = build_definition_index(&DefIndexArgs {
+        dir: dir.clone(), ext: "cs".to_string(), threads: 1, respect_git_exclude: false,
+    });
+    assert_eq!(csharp_extension_import_targets(&context), ["RedExt"]);
+    let cache = root.join("cache");
+    save_definition_index(&index.read().unwrap(), &cache).unwrap();
+    *index.write().unwrap() = load_definition_index(&dir, "cs", &cache).unwrap();
+    assert_eq!(csharp_extension_import_targets(&context), ["RedExt"]);
+
+    let original = root.join("App/Global.cs");
+    std::fs::write(&original, "global using Blue;").unwrap();
+    update_file_definitions(&mut index.write().unwrap(), &original);
+    assert_eq!(csharp_extension_import_targets(&context), ["BlueExt"]);
+    let moved = root.join("Other/Moved.cs");
+    std::fs::rename(&original, &moved).unwrap();
+    {
+        let mut index = index.write().unwrap();
+        let old_id = index.path_to_id[&crate::path_identity_key(&original)];
+        remove_file_definitions(&mut index, old_id);
+        update_file_definitions(&mut index, &moved);
+    }
+    assert_eq!(csharp_extension_import_targets(&context), ["Blue.BlueExt", "Red.RedExt"]);
+    std::fs::write(&original, "global using Red;\nglobal using Blue;").unwrap();
+    update_file_definitions(&mut index.write().unwrap(), &original);
+    assert_eq!(csharp_extension_import_targets(&context), ["Blue.BlueExt", "Red.RedExt"]);
+}
+
 #[test]
 fn test_csharp_extension_parameter_trivia_in_class_filtered_callers() {
     let temp = tempfile::tempdir().unwrap();
