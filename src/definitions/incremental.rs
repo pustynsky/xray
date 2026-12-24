@@ -58,6 +58,7 @@ pub(crate) fn try_parse_file_standalone(
     let mut csharp_semantics = CSharpFileContribution::default();
     #[cfg_attr(not(feature = "lang-typescript"), allow(unused_mut))]
     let mut angular_components = Vec::new();
+    let mut typescript_input = None;
 
     let (defs, calls, stats) = match ext_lower.as_str() {
         #[cfg(feature = "lang-csharp")]
@@ -79,13 +80,18 @@ pub(crate) fn try_parse_file_standalone(
                 tree_sitter_typescript::LANGUAGE_TYPESCRIPT
             };
             ts_parser.set_language(&ts_lang.into()).ok();
-            let (parsed, components) = parse_typescript_definitions_with_components(
+            let (parsed, components, facts) = parse_typescript_definitions_with_components(
                 &mut ts_parser,
                 &content,
                 temp_file_id,
             );
             angular_components = components;
+            typescript_input = Some(super::typescript_modules::ModuleInput::Source(facts));
             parsed
+        }
+        "json" if super::typescript_modules::is_typescript_config(path) => {
+            typescript_input = Some(super::typescript_modules::config_input(&content));
+            (Vec::new(), Vec::new(), Vec::new())
         }
         "sql" => {
             parse_sql_definitions(&content, temp_file_id)
@@ -107,6 +113,7 @@ pub(crate) fn try_parse_file_standalone(
         extension_methods,
         csharp_semantics,
         angular_components,
+        typescript_input,
         fingerprint,
     }))
 }
@@ -148,6 +155,7 @@ fn parse_file_with_parsers(
     let mut csharp_semantics = CSharpFileContribution::default();
     #[cfg_attr(not(feature = "lang-typescript"), allow(unused_mut))]
     let mut angular_components = Vec::new();
+    let mut typescript_input = None;
 
     let (defs, calls, stats) = match ext_lower.as_str() {
         #[cfg(feature = "lang-csharp")]
@@ -165,9 +173,10 @@ fn parse_file_with_parsers(
                 p.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()).ok();
                 p
             });
-            let (parsed, components) =
+            let (parsed, components, facts) =
                 parse_typescript_definitions_with_components(parser, &content, temp_file_id);
             angular_components = components;
+            typescript_input = Some(super::typescript_modules::ModuleInput::Source(facts));
             parsed
         }
         #[cfg(feature = "lang-typescript")]
@@ -177,10 +186,15 @@ fn parse_file_with_parsers(
                 p.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into()).ok();
                 p
             });
-            let (parsed, components) =
+            let (parsed, components, facts) =
                 parse_typescript_definitions_with_components(parser, &content, temp_file_id);
             angular_components = components;
+            typescript_input = Some(super::typescript_modules::ModuleInput::Source(facts));
             parsed
+        }
+        "json" if super::typescript_modules::is_typescript_config(path) => {
+            typescript_input = Some(super::typescript_modules::config_input(&content));
+            (Vec::new(), Vec::new(), Vec::new())
         }
         "sql" => {
             parse_sql_definitions(&content, temp_file_id)
@@ -205,6 +219,7 @@ fn parse_file_with_parsers(
         extension_methods,
         csharp_semantics,
         angular_components,
+        typescript_input,
         fingerprint,
     }))
 }
@@ -242,6 +257,10 @@ pub fn apply_parsed_result(
     let base_def_idx = index.definitions.len() as u32;
     let definition_count = defs.len();
     let angular_components = result.angular_components;
+    if let Some(input) = result.typescript_input {
+        index.typescript_graph.take();
+        index.typescript_inputs.insert(file_id, input);
+    }
 
     let mut csharp_semantics = result.csharp_semantics;
     if csharp_semantics.extension_methods.is_empty() {
@@ -294,6 +313,9 @@ pub fn update_file_definitions(index: &mut DefinitionIndex, path: &Path) {
 /// Remove all definitions for a file from the index.
 /// Call `compact_definitions_if_needed` after the surrounding update batch completes.
 pub fn remove_file_definitions(index: &mut DefinitionIndex, file_id: u32) {
+    if index.typescript_inputs.remove(&file_id).is_some() {
+        index.typescript_graph.take();
+    }
     // DEF-S-002: clear stale `empty_file_ids` entry FIRST, before the early
     // return below. A file that was previously empty has no `file_index` entry,
     // so the early `None => return` would skip this cleanup otherwise — leaving
@@ -520,6 +542,7 @@ pub fn compact_definitions_if_needed(index: &mut DefinitionIndex) -> bool {
 /// ⚠️ When adding new indexes with def_idx references to DefinitionIndex,
 /// update this function to remap the new index as well.
 pub fn compact_definitions(index: &mut DefinitionIndex) {
+    index.typescript_graph.take();
     let started = std::time::Instant::now();
     let active_set: HashSet<u32> = index.file_index.values()
         .flat_map(|v| v.iter().copied()).collect();
@@ -653,10 +676,7 @@ pub fn reconcile_definition_index(
         if is_inside_git_dir(path) {
             continue;
         }
-        let ext_match = path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)));
-        if !ext_match {
+        if !super::is_definition_source(path, extensions) {
             continue;
         }
         let mtime = entry.metadata()
@@ -926,10 +946,7 @@ pub(crate) fn reconcile_definition_index_with_scope(
         if is_inside_git_dir(path) {
             continue;
         }
-        let ext_match = path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| extensions.iter().any(|x| x.eq_ignore_ascii_case(e)));
-        if !ext_match {
+        if !super::is_definition_source(path, extensions) {
             continue;
         }
         let metadata = entry.metadata().ok();

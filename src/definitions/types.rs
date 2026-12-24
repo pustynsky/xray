@@ -1,7 +1,7 @@
 //! Core data types for the definition index.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -202,7 +202,7 @@ pub enum CallSiteKind {
     TypeScriptAnalysisIncomplete,
     TypeScriptDynamicCallableParameter,
     TypeScriptUnresolvedLocal,
-    TypeScriptImported,
+    TypeScriptModuleCall { binding: u32, member: bool },
     TypeScriptUnknownGlobal,
     RustUnexpandedMacro,
     RustAnalysisIncomplete,
@@ -214,7 +214,6 @@ impl CallSiteKind {
         match self {
             Self::TypeScriptDynamicCallableParameter => Some("dynamic_callable_parameter"),
             Self::TypeScriptUnresolvedLocal => Some("unresolved_local_binding"),
-            Self::TypeScriptImported => Some("module_resolution_failed"),
             Self::TypeScriptUnknownGlobal => Some("unknown_global"),
             Self::TypeScriptAnalysisIncomplete => Some("ast_depth_limit"),
             Self::RustUnexpandedMacro => Some("unexpanded_rust_macro"),
@@ -271,7 +270,8 @@ pub struct CallSite {
 /// Version 18 ignores comments in C# method type parameter and type argument lists.
 /// Version 19 uses parsed C# receiver modifiers to build the extension method map.
 /// Version 20 records C# partial class field declarations and direct receiver sites.
-pub const DEFINITION_INDEX_VERSION: u32 = 20;
+/// Version 21 records TypeScript module bindings, exports, and project configuration.
+pub const DEFINITION_INDEX_VERSION: u32 = 21;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefinitionInputFingerprint {
@@ -322,7 +322,11 @@ pub(crate) struct ParsedAngularComponentRecord {
 }
 
 #[cfg(feature = "lang-typescript")]
-pub(crate) type TypeScriptParseResult = (ParseResult, Vec<ParsedAngularComponentRecord>);
+pub(crate) type TypeScriptParseResult = (
+    ParseResult,
+    Vec<ParsedAngularComponentRecord>,
+    super::typescript_modules::ModuleFacts,
+);
 
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -421,6 +425,9 @@ pub struct DefinitionIndex {
     /// Normalized input path → snapshot used by the current definition graph.
     #[serde(default)]
     pub input_fingerprints: HashMap<String, DefinitionInputFingerprint>,
+    pub(crate) typescript_inputs: HashMap<u32, super::typescript_modules::ModuleInput>,
+    #[serde(skip)]
+    pub(crate) typescript_graph: std::sync::OnceLock<Arc<super::typescript_modules::ImportGraph>>,
     /// Runtime-only transient input attempts, keyed by normalized path.
     #[serde(skip)]
     pub pending_definition_inputs: HashMap<PathBuf, PendingDefinitionInput>,
@@ -489,6 +496,8 @@ pub struct DefinitionIndexHead {
     pub definition_generation: u64,
     #[serde(default)]
     pub input_fingerprints: HashMap<String, DefinitionInputFingerprint>,
+    #[serde(with = "super::typescript_modules::cache")]
+    typescript_inputs: Vec<super::typescript_modules::cache::Input>,
 }
 
 impl DefinitionIndex {
@@ -499,6 +508,12 @@ impl DefinitionIndex {
     /// entries to keep the save path's transient memory peak proportional to
     /// metadata size, not total-index size.
     pub fn build_head(&self) -> DefinitionIndexHead {
+        let mut input_fingerprints = self.input_fingerprints.clone();
+        let mut typescript_inputs: Vec<_> = self.typescript_inputs.iter().map(|(&id, input)| {
+            let key = super::definition_input_key(Path::new(&self.files[id as usize]));
+            (id, input.clone(), input_fingerprints.remove(&key))
+        }).collect();
+        typescript_inputs.sort_unstable_by_key(|row| row.0);
         DefinitionIndexHead {
             root: self.root.clone(),
             format_version: self.format_version,
@@ -526,7 +541,8 @@ impl DefinitionIndex {
             worker_panics: self.worker_panics,
             respect_git_exclude: self.respect_git_exclude,
             definition_generation: self.definition_generation,
-            input_fingerprints: self.input_fingerprints.clone(),
+            input_fingerprints,
+            typescript_inputs,
         }
     }
 
@@ -537,10 +553,36 @@ impl DefinitionIndex {
     /// def_idx values stored in the secondary `*_index` HashMaps no
     /// longer point at the right entries.
     pub fn from_head_and_entries(
-        head: DefinitionIndexHead,
+        mut head: DefinitionIndexHead,
         definitions: Vec<DefinitionEntry>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, &'static str> {
+        use super::typescript_modules::ModuleInput;
+
+        let mut typescript_inputs = HashMap::with_capacity(head.typescript_inputs.len());
+        for (id, input, fingerprint) in head.typescript_inputs {
+            let file = head.files.get(id as usize).filter(|file| !file.is_empty())
+                .ok_or("TypeScript input has an invalid file ID")?;
+            if typescript_inputs.insert(id, input).is_some() {
+                return Err("duplicate TypeScript input file ID");
+            }
+            if let Some(fingerprint) = fingerprint
+                && head.input_fingerprints.insert(super::definition_input_key(Path::new(file)), fingerprint).is_some()
+            {
+                return Err("duplicate TypeScript input fingerprint");
+            }
+        }
+        for (&owner, calls) in &head.method_calls {
+            for call in calls {
+                if let CallSiteKind::TypeScriptModuleCall { binding, .. } = call.call_kind {
+                    let input = definitions.get(owner as usize)
+                        .and_then(|def| typescript_inputs.get(&def.file_id));
+                    if !matches!(input, Some(ModuleInput::Source(facts)) if (binding as usize) < facts.imports.len()) {
+                        return Err("TypeScript call has an invalid import binding");
+                    }
+                }
+            }
+        }
+        Ok(Self {
             root: head.root,
             format_version: head.format_version,
             created_at: head.created_at,
@@ -569,9 +611,11 @@ impl DefinitionIndex {
             respect_git_exclude: head.respect_git_exclude,
             definition_generation: head.definition_generation,
             input_fingerprints: head.input_fingerprints,
+            typescript_inputs,
+            typescript_graph: Default::default(),
             pending_definition_inputs: HashMap::new(),
             freshness: Default::default(),
-        }
+        })
     }
 }
 
@@ -643,6 +687,7 @@ pub(crate) type DefChunk = (
     Vec<(usize, CodeStats)>,
     CSharpFileContribution,
     Vec<ParsedAngularComponentRecord>,
+    Option<super::typescript_modules::ModuleInput>,
     DefinitionInputFingerprint,
 );
 
@@ -659,6 +704,7 @@ pub struct ParsedFileResult {
     pub extension_methods: HashMap<String, Vec<String>>,
     pub csharp_semantics: CSharpFileContribution,
     pub(crate) angular_components: Vec<ParsedAngularComponentRecord>,
+    pub(crate) typescript_input: Option<super::typescript_modules::ModuleInput>,
     pub(crate) fingerprint: DefinitionInputFingerprint,
 }
 

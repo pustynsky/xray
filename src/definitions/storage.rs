@@ -124,10 +124,12 @@ pub fn load_definition_index_at_path(path: &std::path::Path) -> Result<Definitio
             super::types::DefinitionIndexHead,
             super::types::DefinitionEntry,
         >(file, path, "definition-index")?;
-        validate_loaded_definition_index(
-            DefinitionIndex::from_head_and_entries(head, definitions),
-            path,
-        )
+        let index = DefinitionIndex::from_head_and_entries(head, definitions)
+            .map_err(|message| crate::SearchError::IndexLoad {
+                path: path.display().to_string(),
+                message: message.to_string(),
+            })?;
+        validate_loaded_definition_index(index, path)
     } else {
         // Legacy LZ4_MAGIC or pre-LZ4 plain bincode — keep working for tests.
         let index = crate::index::load_compressed_from_file(file, path, "definition-index", open_elapsed)?;

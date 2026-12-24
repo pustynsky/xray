@@ -1469,7 +1469,7 @@ fn test_ts_local_arrow_call_does_not_resolve_to_other_module_function() {
     let other_file = tmp_dir.join("other.ts");
     std::fs::write(
         &caller_file,
-        r#"import { importedFn } from './other';
+        r#"import { importedFn } from './missing';
 function work(): void {}
 export function sameFile(): void { work(); }
 export function shadowed(): void {}
@@ -1618,7 +1618,7 @@ class ArrowOwner {
         "{output}"
     );
     assert_eq!(
-        output["summary"]["unresolvedCallReasons"]["module_resolution_failed"],
+        output["summary"]["unresolvedCallReasons"]["typescript_module_not_found"],
         1,
         "{output}"
     );
@@ -1987,7 +1987,7 @@ class ArrowOwner {
         "{batch_output}"
     );
     for (unresolved_name, reason) in [
-        ("importedFn", "module_resolution_failed"),
+        ("importedFn", "typescript_module_not_found"),
         ("setTimeout", "unknown_global"),
     ] {
         assert_eq!(
@@ -2003,7 +2003,7 @@ class ArrowOwner {
     }
 
     for (unresolved_name, reason) in [
-        ("importedFn", "module_resolution_failed"),
+        ("importedFn", "typescript_module_not_found"),
         ("setTimeout", "unknown_global"),
     ] {
         let unresolved_up = dispatch_tool(
@@ -2033,7 +2033,8 @@ class ArrowOwner {
         );
         assert_eq!(
             unresolved_output["summary"]["unresolvedCallSitesScope"],
-            "traversedGraph",
+            if unresolved_name == "importedFn" { "matchingTypeScriptImportsAndTraversedGraph" }
+            else { "traversedGraph" },
             "{unresolved_output}"
         );
         assert_eq!(unresolved_output["resultStatus"]["status"], "partial");

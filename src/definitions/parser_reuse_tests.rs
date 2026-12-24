@@ -87,6 +87,7 @@ impl Grammar {
             definitions: Vec::new(), call_sites: Vec::new(), code_stats: Vec::new(),
             extension_methods: HashMap::new(), csharp_semantics: CSharpFileContribution::default(),
             angular_components: Vec::new(), fingerprint: DefinitionInputFingerprint::default(),
+            typescript_input: None,
         };
         match self {
             #[cfg(feature = "lang-csharp")]
@@ -97,8 +98,11 @@ impl Grammar {
             }
             #[cfg(feature = "lang-typescript")]
             Self::TypeScript | Self::Tsx => {
-                ((result.definitions, result.call_sites, result.code_stats), result.angular_components) =
+                let ((definitions, calls, stats), components, facts) =
                     parse_typescript_definitions_with_components(parser, source, 0);
+                (result.definitions, result.call_sites, result.code_stats) = (definitions, calls, stats);
+                result.angular_components = components;
+                result.typescript_input = Some(crate::definitions::typescript_modules::ModuleInput::Source(facts));
             }
             #[cfg(feature = "lang-rust")]
             Self::Rust => {
@@ -161,6 +165,7 @@ fn projection(result: &ParsedFileResult) -> serde_json::Value {
         extension_methods: result.extension_methods.clone(),
         csharp_semantics: result.csharp_semantics.clone(),
         angular_components: result.angular_components.clone(), fingerprint: result.fingerprint.clone(),
+        typescript_input: result.typescript_input.clone(),
     });
     let semantics = &index.csharp_semantics;
     let symbols: BTreeMap<_, _> = semantics.symbol_to_definitions.iter()

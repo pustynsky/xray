@@ -360,7 +360,7 @@ impl WatcherBatch {
             |path| !is_folder_event && !is_inside_git_dir(path) && !(may_name_folder && path.is_dir())
                 && (matches_extensions(path, content_extensions)
                     || def_index.is_some()
-                        && (matches_extensions(path, definition_extensions)
+                        && (definitions::is_definition_source(path, definition_extensions)
                             || is_angular_template_path(path))),
             &mut dirty, &mut removed,
         );
@@ -1075,7 +1075,8 @@ pub(crate) fn reindex_paths_sync_scoped(
     let mut clean_paths = |paths: &[PathBuf], allow_angular_templates: bool| -> Vec<PathBuf> {
         paths.iter().filter_map(|path| {
             let extension_matches = matches_extensions(path, extensions)
-                || allow_angular_templates && is_angular_template_path(path);
+                || allow_angular_templates && (is_angular_template_path(path)
+                    || definitions::typescript_modules::is_typescript_config(path));
             if is_inside_git_dir(path) || !extension_matches {
                 skipped_paths.insert(crate::path_identity_key(path));
                 None
@@ -2755,7 +2756,7 @@ fn is_definition_update_candidate(
     definition_extensions: &[String],
     def_index: &Option<Arc<RwLock<DefinitionIndex>>>,
 ) -> bool {
-    if matches_extensions(path, definition_extensions) {
+    if definitions::is_definition_source(path, definition_extensions) {
         return true;
     }
     if !is_angular_template_path(path) {
