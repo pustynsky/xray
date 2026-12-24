@@ -1009,20 +1009,63 @@ fn workspace_profiles_three_workspaces_five_sessions_each() {
 #[test]
 fn shared_backend_edit_and_reindex_are_visible_to_every_client() {
     let workspace = Workspace::new("before_shared_edit");
+    fs::write(workspace.path().join("sample.rs"),
+        "pub fn shared_edit_target() {}\npub fn before_shared_edit() { shared_edit_target(); }\n").unwrap();
     // Isolate synchronous publication from a queued watcher batch for the edit.
     let mut a = Client::start_command(command_with_watch(workspace.path(), "rs", false));
     let mut b = Client::start_command(command_with_watch(workspace.path(), "rs", false));
+    assert_eq!(a.backend_pid, b.backend_pid);
     a.wait_for_marker("before_shared_edit");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let info = Client::payload(&a.call("xray_info", json!({})));
+        let definitions = info["indexes"].as_array().unwrap().iter()
+            .find(|index| index["type"] == "definition").unwrap();
+        if definitions.get("status").is_none() || definitions["status"] == "ready" { break; }
+        assert_eq!(definitions["status"], "building", "{info}");
+        assert!(Instant::now() < deadline, "definitions not ready: {info}");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let assert_state = |client: &mut Client, current: &str, obsolete: &str| {
+        for (marker, count) in [(current, 1), (obsolete, 0)] {
+            let grep = Client::payload(&client.call("xray_grep", json!({
+                "terms": [marker], "substring": false,
+            })));
+            let files = grep["files"].as_array().unwrap();
+            assert_eq!(files.len(), count, "{grep}");
+            let defs = Client::payload(&client.call("xray_definitions", json!({
+                "name": [marker], "exactNameOnly": true,
+            })));
+            let entries = defs["definitions"].as_array().unwrap();
+            assert_eq!(entries.len(), count, "{defs}");
+            if count == 1 {
+                assert!(files[0]["path"].as_str().unwrap().ends_with("sample.rs"), "{grep}");
+                assert_eq!(entries[0]["name"], marker, "{defs}");
+                assert!(entries[0]["file"].as_str().unwrap().ends_with("sample.rs"), "{defs}");
+            }
+        }
+        let callers = Client::payload(&client.call("xray_callers", json!({
+            "method": ["shared_edit_target"], "depth": 1,
+        })));
+        let tree = callers["callTree"].as_array().unwrap();
+        assert_eq!(tree.len(), 1, "{callers}");
+        assert_eq!(tree[0]["method"], current, "{callers}");
+        assert_eq!(tree[0]["file"], "sample.rs", "{callers}");
+    };
+    assert_state(&mut a, "before_shared_edit", "after_shared_edit");
+    assert_state(&mut b, "before_shared_edit", "after_shared_edit");
     let edit = a.call("xray_edit", json!({"path": "sample.rs", "edits": [{"search": "before_shared_edit", "replace": "after_shared_edit"}]}));
     assert_ne!(edit["isError"], true, "{edit}");
-    b.wait_for_marker("after_shared_edit");
+    assert_state(&mut a, "after_shared_edit", "before_shared_edit");
+    assert_state(&mut b, "after_shared_edit", "before_shared_edit");
     let rebuild = b.call("xray_reindex", json!({}));
     assert_ne!(rebuild["isError"], true, "{rebuild}");
-    a.wait_for_marker("after_shared_edit");
     let other_root = tempfile::tempdir().unwrap();
     let switch = a.call("xray_reindex", json!({"dir": other_root.path()}));
     assert_eq!(switch["isError"], true);
-    b.wait_for_marker("after_shared_edit");
+    assert_state(&mut a, "after_shared_edit", "before_shared_edit");
+    assert_state(&mut b, "after_shared_edit", "before_shared_edit");
     a.close();
     b.close();
     workspace.wait_for_shutdown();

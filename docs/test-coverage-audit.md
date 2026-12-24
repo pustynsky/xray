@@ -212,6 +212,20 @@ job uploads the executable again.
 These setup scenarios do not replace the broader public-tool E2E suite.
 No workflow invokes [e2e-test.ps1](../e2e-test.ps1).
 
+### Portable MCP lifecycle gate
+
+The existing Windows and Ubuntu workspace test jobs require eight named process
+scenarios to pass exactly once. Each job reports the count and workspace test
+command elapsed time; docs-only routing and the strict Windows symlink checks
+are unchanged. The gate does not run the legacy harness or ignored stress tests.
+
+| Lifecycle coverage | Existing Rust target and regression |
+|---|---|
+| Cold MCP, sharded cache reuse, version rejection/recovery and graceful EOF persistence | [`cache_snapshot_stdio`](../tests/cache_snapshot_stdio.rs) starts without prebuilt caches, checks valid-cache reuse, and ports the two #558 cache oracles. Restart must load the fixture cache and return current results without stale ones. |
+| Startup reconciliation, watched directory rename/move/delete and restart | `cache_snapshot_stdio` keeps the public-boundary #550 startup and #551 directory tests; the latter disables periodic rescans and checks fast, grep, definitions and callers. The deterministic #549 watermark and #550 publication-race controls remain in the binary suite. |
+| Shared watcher updates, two-client synchronous edit and reindex | [`shared_backend_stdio`](../tests/shared_backend_stdio.rs) checks shared ownership, continued service after client exit, and fresh results without stale tokens, definitions or caller edges in either client. |
+| TypeScript watch/restart and old definition-cache recovery | #657 already runs its non-ignored TypeScript process cases in `cache_snapshot_stdio`; no additional TypeScript contract is gated here. |
+
 ## E2E Documentation to Execution Map
 
 `docs/e2e-test-plan.md` is only a redirect to [docs/e2e/README.md](e2e/README.md). The executable product harness is [e2e-test.ps1](../e2e-test.ps1). `scripts/mcp-filter/test-*.ps1` test installer/filter behavior and are a separate suite.

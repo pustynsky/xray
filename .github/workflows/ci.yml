@@ -151,15 +151,37 @@ jobs:
         shell: pwsh
         env:
           XRAY_TEST_REQUIRE_SYMLINKS: '1'
-        run: |
+        run: &workspace_test_gate |
+          $timer = [Diagnostics.Stopwatch]::StartNew()
           cargo test --workspace --locked -- --format pretty --color never | Tee-Object -Variable output
           $exitCode = $LASTEXITCODE
+          $timer.Stop()
           if ($exitCode -ne 0) { exit $exitCode }
-          foreach ($name in 'grep_normalized_extensions_cli_modes', 'existing_cache_refusal_and_valid_empty_cli_output') {
+          $processCases = @(
+            'cold_mcp_builds_both_indexes_from_source'
+            'cache_467_public_cli_and_restarted_mcp_reuse_sharded_caches'
+            'stale_content_cache_is_rejected_rebuilt_and_reused'
+            'graceful_eof_persists_watched_edit_for_restart'
+            'cli_built_caches_reconcile_in_watched_serve_and_survive_restart'
+            'watched_directory_changes_update_all_search_paths_and_survive_restart'
+            'shared_backend_simultaneous_clients_and_first_client_exit'
+            'shared_backend_edit_and_reindex_are_visible_to_every_client'
+          )
+          foreach ($name in $processCases) {
             if (@(@($output) -ceq "test $name ... ok").Count -ne 1) {
-              throw "Required real CLI traversal test did not pass exactly once: $name"
+              throw "Required MCP process test did not pass exactly once: $name"
             }
           }
+          if ($IsWindows) {
+            foreach ($name in 'grep_normalized_extensions_cli_modes', 'existing_cache_refusal_and_valid_empty_cli_output') {
+              if (@(@($output) -ceq "test $name ... ok").Count -ne 1) {
+                throw "Required real CLI traversal test did not pass exactly once: $name"
+              }
+            }
+          }
+          $summary = "$env:RUNNER_OS`: $($processCases.Count) required MCP process scenarios passed. Workspace test command elapsed: $($timer.Elapsed)."
+          Write-Host $summary
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
       - name: Check that tests left no index files in the repository
         shell: pwsh
         run: |
@@ -180,8 +202,9 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test --workspace --locked
-        run: cargo test --workspace --locked
+      - name: cargo test --workspace --locked (require MCP process coverage)
+        shell: pwsh
+        run: *workspace_test_gate
       - name: Check that tests left no index files in the repository
         shell: pwsh
         run: |

@@ -81,6 +81,9 @@
   substring or regex no longer stand in for a missing condition. A single token
   can still match several conditions (#468).
 
+- **Portable MCP process CI:** Windows and Ubuntu require eight lifecycle
+  scenarios to pass, including cache recovery, graceful shutdown persistence,
+  watched directory changes, and two-client edit consistency.
 - **Windows symlink regression tests:** Local runs report missing symlink
   capability without hiding other fixture errors. Windows CI requires both
   real CLI traversal scenarios to pass.

@@ -3,8 +3,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
+
+const WAIT: Duration = Duration::from_secs(60);
 
 fn command() -> Command {
     command_for(Path::new(env!("CARGO_BIN_EXE_xray")))
@@ -92,7 +94,7 @@ impl Drop for Fixture {
 
 struct Server {
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     replies: Receiver<Result<Value, String>>,
     next_id: u64,
 }
@@ -122,10 +124,10 @@ impl Server {
                 if sender.send(reply).is_err() { break; }
             }
         });
-        let mut server = Self { child, input, replies, next_id: 1 };
+        let mut server = Self { child, input: Some(input), replies, next_id: 1 };
         server.request("initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {},
             "clientInfo": {"name": "cache-snapshot-smoke", "version": "1"}}));
-        writeln!(server.input, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+        writeln!(server.input.as_mut().unwrap(), "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
         server
     }
 }
@@ -748,13 +750,21 @@ mod typescript {
 
 impl Server {
     fn request(&mut self, method: &str, params: Value) -> Value {
+        self.request_until(method, params, Instant::now() + WAIT)
+    }
+
+    fn request_until(&mut self, method: &str, params: Value, deadline: Instant) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(self.input, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
-        self.input.flush().unwrap();
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        input.flush().unwrap();
         loop {
-            let reply = self.replies.recv_timeout(Duration::from_secs(60))
-                .expect("cache smoke stdio response timeout").unwrap();
+            let remaining = deadline.checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("cache smoke stdio deadline exceeded: {method} (id {id})"));
+            let reply = self.replies.recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("cache smoke stdio {method} (id {id}): {error}"))
+                .unwrap();
             if reply.get("id") == Some(&json!(id)) {
                 assert!(reply.get("error").is_none(), "{reply}");
                 return reply["result"].clone();
@@ -763,15 +773,19 @@ impl Server {
     }
 
     fn call(&mut self, name: &str, arguments: Value) -> Value {
-        let result = self.request("tools/call", json!({"name": name, "arguments": arguments}));
+        self.call_until(name, arguments, Instant::now() + WAIT)
+    }
+
+    fn call_until(&mut self, name: &str, arguments: Value, deadline: Instant) -> Value {
+        let result = self.request_until("tools/call", json!({"name": name, "arguments": arguments}), deadline);
         assert_ne!(result["isError"], json!(true), "{result}");
         serde_json::from_str(result["content"][0]["text"].as_str().expect("missing tool text")).unwrap()
     }
 
     fn wait_ready(&mut self) {
-        let started = Instant::now();
+        let deadline = Instant::now() + WAIT;
         loop {
-            let info = self.call("xray_info", json!({}));
+            let info = self.call_until("xray_info", json!({}), deadline);
             let indexes = info["indexes"].as_array().expect("missing indexes");
             let mut ready = true;
             for kind in ["content", "definition"] {
@@ -786,7 +800,20 @@ impl Server {
                 }
             }
             if ready { return; }
-            assert!(started.elapsed() < Duration::from_secs(60), "cache readiness timeout: {info}");
+            assert!(Instant::now() < deadline, "cache readiness timeout: {info}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.input.take();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "graceful EOF exit failed: {status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "server did not exit after EOF");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -797,6 +824,133 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+const ORIGINAL: &str = "lifecycle_original";
+const EDITED: &str = "lifecycle_edited";
+const SOURCE: &str = "lifecycle.rs";
+
+fn write_lifecycle_source(fixture: &Fixture, name: &str) {
+    fs::write(fixture.root.join(SOURCE),
+        format!("pub fn lifecycle_target() {{}}\npub fn {name}() {{ lifecycle_target(); }}\n")).unwrap();
+}
+
+fn lifecycle_results(server: &mut Server, present: &str, absent: &str, deadline: Instant) -> [Value; 5] {
+    let mut call = |tool, args| server.call_until(tool, args, deadline);
+    let grep = |name| json!({"terms": [name], "substring": false});
+    let definitions = |name| json!({"name": [name], "exactNameOnly": true});
+    [call("xray_grep", grep(present)), call("xray_grep", grep(absent)),
+        call("xray_definitions", definitions(present)), call("xray_definitions", definitions(absent)),
+        call("xray_callers", json!({"method": ["lifecycle_target"], "depth": 1}))]
+}
+
+fn lifecycle_matches(results: &[Value; 5], present: &str) -> bool {
+    let [grep, old_grep, definitions, old_definitions, callers] = results;
+    let one_source = |output: &Value, array: &str, field: &str| {
+        let entries = output[array].as_array().unwrap_or_else(|| panic!("missing {array}: {output}"));
+        entries.len() == 1 && entries[0][field].as_str().unwrap().ends_with(SOURCE)
+    };
+    let no_entries = |output: &Value, array: &str| {
+        output[array].as_array().unwrap_or_else(|| panic!("missing {array}: {output}")).is_empty()
+    };
+    one_source(grep, "files", "path") && no_entries(old_grep, "files")
+        && one_source(definitions, "definitions", "file") && definitions["definitions"][0]["name"] == present
+        && no_entries(old_definitions, "definitions") && one_source(callers, "callTree", "file")
+        && callers["callTree"][0]["method"] == present
+}
+
+fn assert_lifecycle(server: &mut Server, present: &str, absent: &str) {
+    let results = lifecycle_results(server, present, absent, Instant::now() + WAIT);
+    assert!(lifecycle_matches(&results, present), "expected {present} without {absent}: {results:?}");
+}
+
+fn assert_lifecycle_cache_reused(fixture: &Fixture, saved: &[u8]) {
+    let mut restarted = Server::start(&fixture.root, false);
+    restarted.wait_ready();
+    assert_lifecycle(&mut restarted, EDITED, ORIGINAL);
+    assert_eq!(fs::read(&fixture.content).unwrap(), saved, "restart replaced the fixture cache");
+    let stderr = fs::read_to_string(fixture.root.join("stderr.log")).unwrap();
+    assert!(stderr.contains("Content index loaded from disk")
+        && !stderr.contains("Format version mismatch")
+        && !stderr.contains("Building content index"), "{stderr}");
+    restarted.shutdown();
+}
+
+#[test]
+fn cold_mcp_builds_both_indexes_from_source() {
+    let fixture = Fixture::empty("cold-mcp-", "rs");
+    write_lifecycle_source(&fixture, ORIGINAL);
+    let mut server = Server::start(&fixture.root, false);
+    server.wait_ready();
+    assert_lifecycle(&mut server, ORIGINAL, EDITED);
+    let fast = server.call("xray_fast", json!({"pattern": [SOURCE], "filesOnly": true}));
+    let files = fast["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{fast}");
+    assert!(files[0]["path"].as_str().unwrap().ends_with(SOURCE), "{fast}");
+    server.shutdown();
+}
+
+#[test]
+fn stale_content_cache_is_rejected_rebuilt_and_reused() {
+    let fixture = Fixture::empty("stale-content-mcp-", "rs");
+    write_lifecycle_source(&fixture, ORIGINAL);
+    let output = command().args(["test-create-stale-index", "--version", "0", "--dir"])
+        .arg(&fixture.root).args(["--ext", "rs"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stale = fs::read(&fixture.content).unwrap();
+    write_lifecycle_source(&fixture, EDITED);
+
+    let mut server = Server::start(&fixture.root, false);
+    server.wait_ready();
+    assert_lifecycle(&mut server, EDITED, ORIGINAL);
+    let rebuilt = fs::read(&fixture.content).unwrap();
+    assert_ne!(stale, rebuilt, "startup did not replace the version-0 fixture cache");
+    let stderr = fs::read_to_string(fixture.root.join("stderr.log")).unwrap();
+    assert!(stderr.contains("[content-index] Format version mismatch (found 0, expected "), "{stderr}");
+    server.shutdown();
+    assert_lifecycle_cache_reused(&fixture, &fs::read(&fixture.content).unwrap());
+}
+
+#[test]
+fn graceful_eof_persists_watched_edit_for_restart() {
+    let fixture = Fixture::empty("eof-persistence-mcp-", "rs");
+    write_lifecycle_source(&fixture, ORIGINAL);
+    // Keep the seed older than the startup reconciliation tolerance.
+    fs::OpenOptions::new().write(true).open(fixture.root.join(SOURCE)).unwrap()
+        .set_modified(SystemTime::now() - WAIT).unwrap();
+    let output = command().args(["content-index", "--dir"]).arg(&fixture.root)
+        .args(["--ext", "rs"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let original = fs::read(&fixture.content).unwrap();
+
+    let mut server = Server::start(&fixture.root, true);
+    server.wait_ready();
+    assert_lifecycle(&mut server, ORIGINAL, EDITED);
+    // An edit racing startup reconciliation would be checkpointed before EOF.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let stderr = fs::read_to_string(fixture.root.join("stderr.log")).unwrap();
+        if stderr.contains("Content index reconciliation: all files up to date")
+            && (stderr.contains("Definition index reconciliation: all files up to date")
+                || stderr.contains("Definition index reconciliation (non-blocking): all files up to date")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "startup reconciliation did not finish: {stderr}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    write_lifecycle_source(&fixture, EDITED);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let results = lifecycle_results(&mut server, EDITED, ORIGINAL, deadline);
+        if lifecycle_matches(&results, EDITED) { break; }
+        assert!(Instant::now() < deadline, "watched edit did not converge: {results:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fs::read(&fixture.content).unwrap(), original, "fixture cache changed before EOF");
+    server.shutdown();
+    let saved = fs::read(&fixture.content).unwrap();
+    assert_ne!(saved, original, "graceful EOF did not persist the fixture edit");
+    assert_lifecycle_cache_reused(&fixture, &saved);
 }
 
 #[test]
