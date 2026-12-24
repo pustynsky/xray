@@ -127,6 +127,15 @@ impl ResolvedFileScope {
         }
     }
 
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        match &self.selection {
+            ScopeSelection::All { .. } => 0,
+            ScopeSelection::Filtered { file_ids, membership_words } => {
+                file_ids.capacity() * size_of::<u32>() + membership_words.capacity() * size_of::<u64>()
+            }
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }

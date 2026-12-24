@@ -390,6 +390,8 @@ fn build_context_with_index_dir(args: ServeArgs, idx_base: PathBuf) -> mcp::hand
         current_branch,
         def_extensions: def_extensions_vec,
         file_index,
+        file_index_generation: Arc::new(AtomicU64::new(0)),
+        grep_extension_scope: Arc::default(),
         file_index_dirty: Arc::clone(&file_index_dirty),
         content_building,
         content_build_failure: Arc::new(RwLock::new(None)),

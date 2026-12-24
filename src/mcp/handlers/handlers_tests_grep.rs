@@ -6650,6 +6650,75 @@ fn make_grep_scope_coverage_context(
 }
 
 #[test]
+fn e2e_grep_extension_scope_cache_tracks_both_publications() {
+    let (mut ctx, temp_root) = make_grep_scope_coverage_context("extension_cache");
+    ctx.metrics = true;
+    let call = |tool, args: Value| {
+        let result = dispatch_tool(&ctx, tool, &args);
+        assert!(!result.is_error, "{}", result.content[0].text);
+        serde_json::from_str::<Value>(&result.content[0].text).unwrap()
+    };
+    let mut args = json!({"terms": ["sharedneedle"], "substring": false,
+                          "countOnly": true, "ext": ["CS"]});
+    let cold = call("xray_grep", args.clone());
+    let hot = call("xray_grep", args.clone());
+    assert_eq!(cold["summary"]["totalOccurrences"], 1);
+    assert_eq!(hot["summary"]["totalOccurrences"], 1);
+    assert_eq!(hot["coverage"], cold["coverage"]);
+    assert_eq!(hot["summary"]["scope"]["cacheHit"], true);
+
+    // This file is visible to the file list but has not reached the content index.
+    std::fs::write(temp_root.join("New.cs"), "replacement\nreplacement\n").unwrap();
+    ctx.file_index_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    let partial = call("xray_grep", args.clone());
+    assert_eq!(partial["resultStatus"]["status"], "partial");
+    assert_eq!(partial["coverage"]["unindexedFiles"], 1);
+    assert_eq!(partial["summary"]["totalOccurrences"], 1);
+    assert!(partial["summary"]["scope"]["cacheHit"].is_null());
+
+    // Replace the one-file content index with a different one of the same size.
+    std::fs::remove_file(temp_root.join("ScopeIndexed.cs")).unwrap();
+    call("xray_reindex", json!({}));
+    let replaced = call("xray_grep", args.clone());
+    assert_eq!(replaced["summary"]["scope"]["indexFiles"], 1);
+    assert_eq!(replaced["summary"]["totalFiles"], 0);
+    assert_eq!(replaced["coverage"]["unindexedFiles"], 0);
+    assert!(replaced["summary"]["scope"]["cacheHit"].is_null());
+
+    args["terms"] = json!(["replacement"]);
+    let reused = call("xray_grep", args.clone());
+    assert_eq!(reused["summary"]["totalOccurrences"], 2);
+    assert_eq!(reused["summary"]["scope"]["cacheHit"], true);
+
+    let order = std::sync::atomic::Ordering::Relaxed;
+    let file_list_generation = ctx.file_index_generation.load(order);
+    let edit = call("xray_edit", json!({
+        "path": temp_root.join("New.cs"),
+        "operations": [{"startLine": 2, "endLine": 2, "content": "other"}],
+    }));
+    assert_eq!(edit["contentIndexUpdated"], true);
+    let updated = call("xray_grep", args.clone());
+    assert_eq!(ctx.file_index_generation.load(order), file_list_generation);
+    assert_eq!(updated["summary"]["totalOccurrences"], 1);
+    assert!(updated["summary"]["scope"]["cacheHit"].is_null());
+
+    let unindexed = call("xray_grep", json!({
+        "terms": ["sharedneedle"], "substring": false, "countOnly": true, "ext": ["toml"],
+    }));
+    assert_eq!(unindexed["resultStatus"]["status"], "unindexed_scope");
+    let evicted = call("xray_grep", args.clone());
+    assert_eq!(evicted["summary"]["totalOccurrences"], 1);
+    assert!(evicted["summary"]["scope"]["cacheHit"].is_null());
+
+    args["exclude"] = json!(["new.cs"]);
+    let excluded = call("xray_grep", args);
+    assert_eq!(excluded["summary"]["totalFiles"], 0);
+    assert_eq!(excluded["resultStatus"]["status"], "scope_not_found");
+    assert!(excluded["summary"]["scope"]["cacheHit"].is_null());
+    cleanup_tmp(&temp_root);
+}
+
+#[test]
 fn e2e_grep_scope_coverage_missing_file_is_not_search_not_found() {
     let (ctx, temp_root) = make_grep_scope_coverage_context("missing");
     let result = dispatch_tool(&ctx, "xray_grep", &json!({

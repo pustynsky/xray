@@ -93,6 +93,8 @@ fn test_handler_context_field_count_guard() {
         current_branch: None,
         def_extensions: Vec::new(),
         file_index: Arc::new(RwLock::new(None)),
+        file_index_generation: Arc::new(AtomicU64::new(0)),
+        grep_extension_scope: Arc::default(),
         file_index_dirty: Arc::new(AtomicBool::new(true)),
         content_building: Arc::new(AtomicBool::new(false)),
         content_build_failure: Arc::new(RwLock::new(None)),

@@ -496,6 +496,61 @@ Scoring time scales linearly with posting list size (number of files containing 
 
 Regex scan time depends on number of unique tokens (500 in synthetic index), not file count.
 
+## Extension-scoped exact-token grep
+
+Build the release CLI and run the synthetic stdio benchmark with Python 3:
+
+```powershell
+cargo build --locked --offline --release --bin xray
+python benches\grep_scope_stdio.py target\release\xray.exe --gate
+```
+
+The script generates 1,000, 10,000, and 100,000 files next to the executable
+in disposable fixture directories. It submits real MCP `xray_grep` requests
+with `substring=false` and `countOnly=true`, checks the counts and scope
+coverage, and interleaves unscoped, extension-only, and directory-only
+samples. It reports server search time and scope resolution separately from
+client round-trip time. `--gate` requires the 100,000-file median extension
+search time to be below both 5 ms and 10 times the paired unscoped median.
+Omit `--gate` when collecting numbers for a historical build.
+
+The repeated extension-only path keeps just the most recent eligible scope
+and its coverage summary. The retained bitmap and file ID vector are capped
+at 1 MiB per server context, plus bounded extension strings and fixed
+bookkeeping. An index publication invalidates reuse; a cold scope still
+uses the original resolver. Directory and combined scopes are controls,
+not part of this optimization. With `--metrics`, `summary.scope.cacheHit`
+is present on reuse and `resolutionMs` measures the lookup rather than the
+original scan.
+
+On the Windows release baseline at `efecccd9a9592c385db93bfff0030fc036326062`,
+the extension-only query failed both gates. With reuse enabled, all 51 warm
+extension requests at each size hit the cache:
+
+| Indexed files | Baseline extension median | With reuse: extension median | With reuse: unscoped median |
+|---:|---:|---:|---:|
+| 1,000 | 0.9993 ms | 0.0155 ms | 0.0157 ms |
+| 10,000 | 10.7703 ms | 0.0158 ms | 0.0159 ms |
+| 100,000 | 98.5208 ms | 0.0208 ms | 0.0223 ms |
+
+At 100,000 files, the warm extension median was 0.93 times unscoped and the
+extension p95 was 0.0299 ms. Extension scope resolution fell from 8.0783 ms
+to 0.0006 ms, and the warm client round trip from 99.5466 ms to 0.7505 ms.
+The first candidate extension round trip was 369.8 ms, including initial
+file-list construction. Reuse is a warm-path improvement.
+
+An isolated release microprobe of two postings at 100,000 files measured
+about 22 ns for dictionary lookup and 3 ns for membership intersection.
+The same probe estimated 268 KiB for the retained half-selected scope
+(`Vec` capacity plus bitmap). Separate extension bitmaps needed about
+24 KiB for two extensions; a sorted directory permutation needed
+about 391 KiB before path keys. Neither alternative removes the separate
+file-list coverage scan, so reuse retains both the scope and coverage.
+In separate runs of the same benchmark script, the 100,000-file baseline and
+candidate servers reported 47.6 MB and 47.4 MB of process commit respectively.
+That process-level sample includes allocator and index noise; the retained
+scope allocation is bounded independently.
+
 ## PERF-AUDIT-2026-04-24 baselines
 
 The micro-benches below were added in PR `perf/00-extend-benches` as the
