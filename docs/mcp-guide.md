@@ -615,6 +615,16 @@ Upward diagnostics cover eligible imports matching an unscoped TypeScript query.
 
 To preserve those exact identities, `xray_definitions` intentionally exposes nested and module-private TypeScript callables as `kind="function"` with `modifiers: ["local"]`. Exported callable variables and class arrow properties retain `kind="variable"` / `kind="field"` and carry a `callable` modifier. These entries retain owning-class context when applicable, use AST-derived signatures, participate in normal definition counts, and are not hidden by default.
 
+TypeScript member signatures preserve a declared `?` after the member name and
+include `"optional"` in `modifiers`. Displayed parameter lists retain their `?`
+markers. `optionalParameters` lists the zero-based positions of parameters
+with that marker (omitted if none), including on callable fields whose
+signatures display only the field name or type. Both fields are available in
+regular and `containsLine` results. A type that includes `null` or `undefined`
+does not make the declaration optional; existing modifiers such as `readonly`
+are preserved. Definition cache v22 rejects older caches. Restart a server
+with definitions enabled to rebuild, or run `xray_reindex_definitions`.
+
 TypeScript member calls also report `unverified_typescript_member_target` when an otherwise eligible indexed target is rejected because receiver identity is missing or its owner cannot be associated with an indexed class/interface. This reports candidate uncertainty, not a proven missing edge: no name-only edges are invented. Recognized built-ins, proven indexed-owner mismatches, incompatible targets, and absent candidate names do not add this reason. Even zero-node results become partial with `complete=false`, `safeForExhaustiveClaims=false`, and `totalKnown=false` when relevant evidence remains. Upward evidence respects the requested target/class and explicit caller scope, including calls in files without a lexical class reference; downward evidence respects target file/extension/exclusion/production scope. Counts deduplicate by caller and indexed parser-call ordinal within each traversed graph, not by line or candidate, and propagate through recursion. Batch totals sum the individual method graphs. Existing parser call-site normalization and exact-edge choices are unchanged.
 
 Module-private roots are excluded from upward exact root election because the same private name may exist in many files; upward queries aggregate only parser-resolved same-file/private callers. Downward queries elect a unique private root, or return `ambiguous_typescript_root` when several private roots share the name.

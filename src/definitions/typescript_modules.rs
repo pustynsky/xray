@@ -41,6 +41,8 @@ pub(crate) struct ExportFact {
 pub(crate) struct ModuleFacts {
     pub imports: Vec<ImportFact>,
     pub exports: Vec<ExportFact>,
+    /// File-local definition ordinal to zero-based positions of parameters marked `?`.
+    pub optional_parameters: BTreeMap<usize, Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +260,16 @@ pub(crate) struct ImportGraph {
 }
 
 impl DefinitionIndex {
+    pub(crate) fn ts_optional_parameters(&self, file: u32, definition: u32) -> Option<&[usize]> {
+        let ModuleInput::Source(facts) = self.typescript_inputs.get(&file)? else { return None };
+        if facts.optional_parameters.is_empty() {
+            return None;
+        }
+        // File publication appends definitions in parser order; compaction preserves that order.
+        let local = self.file_index.get(&file)?.binary_search(&definition).ok()?;
+        facts.optional_parameters.get(&local).map(Vec::as_slice)
+    }
+
     pub(crate) fn typescript_import_graph(&self) -> &ImportGraph {
         self.typescript_graph.get_or_init(|| Arc::new(ImportGraph::build(self)))
     }

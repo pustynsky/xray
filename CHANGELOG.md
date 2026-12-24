@@ -61,6 +61,11 @@
   transcript analyzer, and the manual setup example. The installer's
   `-EnableRoo` compatibility switch remains a no-op; MCP behavior is unchanged.
 
+- **Preserve TypeScript optional member metadata (#412).** Definitions retain
+  `?` in signatures and report `optional` for marked members and zero-based
+  `optionalParameters` for marked parameters, independently of `null` or
+  `undefined` in the type. Definition index v22 rebuilds older caches.
+
 - **Preserve exact Unicode spelling in XML suffix lookup.** `xray_definitions`
   now resolves unique XML basenames and path suffixes from the definition index's
   file list with exact non-ASCII spelling, while still ignoring ASCII case (#477).

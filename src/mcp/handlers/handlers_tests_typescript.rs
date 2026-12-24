@@ -857,6 +857,117 @@ fn test_ts_xray_definitions_base_type_abstract() {
 // ─── Part 4: containsLine and includeBody tests ─────────────────────
 
 #[test]
+fn test_ts_optional_members_and_parameters_survive_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = crate::canonicalize_test_root(temp.path()).to_string_lossy().into_owned();
+    let path = temp.path().join("type-a.ts");
+    let source = r#"interface TypeA {
+  readonly fieldA?: string | null;
+  fieldB: string | null | undefined;
+  fieldC?: string | undefined;
+  methodA(paramA: string | undefined, paramB?: string | null): void;
+  methodB?(paramA?: string): void;
+}
+abstract class TypeB {
+  readonly fieldA?: string | undefined;
+  fieldB: string | undefined;
+  fieldC = true ? 1 : 2;
+  abstract methodA?(paramA?: string | null): void;
+  methodB(paramA: string | undefined): void {}
+  fieldD?: TypeC;
+  fieldE?;
+  methodC(paramA?: string, paramB = 0): void {
+    if (this.fieldD) this.fieldD.methodA();
+  }
+  fieldF = (paramA?: string) => {};
+}
+interface TypeC { methodA(): void; }
+"#;
+    std::fs::write(&path, source).unwrap();
+    let built = crate::definitions::build_definition_index(&DefIndexArgs {
+        dir: root.clone(),
+        ext: "ts".to_string(),
+        threads: 1,
+        respect_git_exclude: false,
+    });
+    let receiver = built.method_calls.values().flatten()
+        .find(|call| call.method_name == "methodA").unwrap();
+    assert_eq!(receiver.receiver_type.as_deref(), Some("TypeC"));
+    crate::definitions::save_definition_index(&built, cache.path()).unwrap();
+    let loaded = crate::definitions::load_definition_index(&root, "ts", cache.path()).unwrap();
+    let query = |index| {
+        let context = HandlerContext {
+            def_index: Some(Arc::new(RwLock::new(index))),
+            workspace: Arc::new(RwLock::new(WorkspaceBinding::pinned(root.clone()))),
+            server_ext: "ts".to_string(),
+            ..Default::default()
+        };
+        let definitions = |args| {
+            let result = dispatch_tool(&context, "xray_definitions", &args);
+            assert!(!result.is_error, "{}", result.content[0].text);
+            serde_json::from_str::<Value>(&result.content[0].text).unwrap()
+        };
+        let list = definitions(json!({ "file": ["type-a.ts"] }));
+        let containing = |line| definitions(json!({ "file": ["type-a.ts"], "containsLine": line }))
+            ["containingDefinitions"].clone();
+        (list["definitions"].clone(), containing(12), containing(19))
+    };
+    let (list, containing, containing_field) = query(built);
+    let definitions = list.as_array().unwrap();
+    let find = |parent, name| {
+        definitions.iter().find(|def| def["parent"] == parent && def["name"] == name).unwrap()
+    };
+    for (parent, name, signature, kind, optional, readonly, parameters) in [
+        ("TypeA", "fieldA", "fieldA?: string | null", "property", true, true, &[][..]),
+        ("TypeA", "fieldB", "fieldB: string | null | undefined", "property", false, false, &[][..]),
+        ("TypeA", "fieldC", "fieldC?: string | undefined", "property", true, false, &[][..]),
+        ("TypeA", "methodA", "methodA(paramA: string | undefined, paramB?: string | null): void", "property", false, false, &[1][..]),
+        ("TypeA", "methodB", "methodB?(paramA?: string): void", "property", true, false, &[0][..]),
+        ("TypeB", "fieldA", "fieldA?: string | undefined", "field", true, true, &[][..]),
+        ("TypeB", "fieldB", "fieldB: string | undefined", "field", false, false, &[][..]),
+        ("TypeB", "fieldC", "fieldC", "field", false, false, &[][..]),
+        ("TypeB", "methodA", "abstract methodA?(paramA?: string | null): void", "method", true, false, &[0][..]),
+        ("TypeB", "methodB", "methodB(paramA: string | undefined): void", "method", false, false, &[][..]),
+        ("TypeB", "fieldD", "fieldD?: TypeC", "field", true, false, &[][..]),
+        ("TypeB", "fieldE", "fieldE?", "field", true, false, &[][..]),
+        ("TypeB", "methodC", "methodC(paramA?: string, paramB = 0): void", "method", false, false, &[0][..]),
+        ("TypeB", "fieldF", "fieldF", "field", false, false, &[0][..]),
+    ] {
+        let definition = find(parent, name);
+        assert_eq!(definition["signature"], signature, "{parent}.{name}");
+        assert_eq!(definition["kind"], kind, "{parent}.{name}");
+        let has_modifier = |modifier: &str| {
+            definition["modifiers"].as_array().is_some_and(|values| values.iter().any(|value| value == modifier))
+        };
+        assert_eq!(has_modifier("optional"), optional, "{parent}.{name}");
+        assert_eq!(has_modifier("readonly"), readonly, "{parent}.{name}");
+        if parameters.is_empty() {
+            assert!(definition.get("optionalParameters").is_none(), "{parent}.{name}");
+        } else {
+            assert_eq!(definition["optionalParameters"], json!(parameters), "{parent}.{name}");
+        }
+    }
+    assert_eq!(find("TypeB", "methodA")["lines"], "12-12");
+    for key in ["name", "parent", "kind", "lines", "signature", "modifiers", "optionalParameters"] {
+        assert_eq!(containing[0][key], find("TypeB", "methodA")[key], "{key}");
+    }
+    assert_eq!(containing[1]["name"], "TypeB");
+    assert_eq!(containing_field[0]["name"], "fieldF");
+    assert_eq!(containing_field[0]["optionalParameters"], json!([0]));
+    assert_eq!(query(loaded), (list, containing, containing_field));
+
+    let mut updated = crate::definitions::load_definition_index(&root, "ts", cache.path()).unwrap();
+    std::fs::write(&path, source.replace("paramA?: string, paramB = 0", "paramA: string, paramB?: number")).unwrap();
+    crate::definitions::update_file_definitions(&mut updated, &path);
+    crate::definitions::compact_definitions(&mut updated);
+    let (list, _, _) = query(updated);
+    let method = list.as_array().unwrap().iter().find(|def| def["name"] == "methodC").unwrap();
+    assert_eq!(method["signature"], "methodC(paramA: string, paramB?: number): void");
+    assert_eq!(method["optionalParameters"], json!([1]));
+}
+
+#[test]
 fn test_ts_contains_line_finds_method() {
     let (ctx, tmp) = make_ts_ctx_with_real_files();
     let result = dispatch_tool(&ctx, "xray_definitions", &json!({

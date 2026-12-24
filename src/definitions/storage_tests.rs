@@ -341,7 +341,22 @@ fn test_find_def_index_meta_rejects_extension_mismatch() {
 
 #[test]
 fn test_definition_index_version_is_pinned() {
-    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 21);
+    assert_eq!(crate::definitions::DEFINITION_INDEX_VERSION, 22);
+}
+
+#[test]
+fn test_definition_index_rejects_v21_before_rebuild() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_str().unwrap();
+    let base = temp.path().join("indexes");
+    // With no TypeScript source facts, this is byte-compatible with the v21 layout.
+    let mut index = cache_467_definition_fixture(root, 'a', 1);
+    index.format_version = 21;
+    save_definition_index(&index, &base).unwrap();
+    assert!(matches!(load_definition_index(root, "cs", &base),
+        Err(crate::SearchError::IndexLoad { message, .. })
+            if message.contains("format version mismatch: found 21, expected 22")));
+    assert!(find_definition_index_for_dir(root, &base, &["cs".into()]).is_none());
 }
 
 fn parser_reuse_save_cache(index: &DefinitionIndex, base: &std::path::Path, sharded: bool, sidecar: bool) {
@@ -450,6 +465,7 @@ fn test_typescript_lexical_call_kinds_survive_storage_roundtrip() {
             type_only: false,
         }],
         exports: Vec::new(),
+        optional_parameters: Default::default(),
     }));
     index.input_fingerprints.insert(crate::definitions::definition_input_key(&source),
         DefinitionInputFingerprint { size: 144, modified_nanos: 999, content_hash: [45; 32] });

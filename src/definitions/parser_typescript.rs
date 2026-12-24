@@ -1,6 +1,6 @@
 //! TypeScript AST parser using tree-sitter: extracts definitions and call sites.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::types::*;
 use super::typescript_modules::{ExportFact, ExportTarget, ImportFact, ImportKind, ModuleFacts};
@@ -53,13 +53,14 @@ fn parse_typescript_definitions_impl(
 
     let mut defs = Vec::new();
     let mut method_nodes: Vec<(usize, tree_sitter::Node)> = Vec::new();
+    let mut optional_parameters = BTreeMap::new();
     let mut angular_components = Vec::new();
     walk_typescript_node_collecting(
         tree.root_node(),
         source,
         file_id,
         None,
-        (&mut defs, &mut method_nodes),
+        (&mut defs, &mut method_nodes, &mut optional_parameters),
         Some(&mut angular_components),
         0,
     );
@@ -106,11 +107,11 @@ fn parse_typescript_definitions_impl(
         if let Some(ref parent) = def.parent
             && def.kind == DefinitionKind::Field
                 && let Some(ref sig) = def.signature
-                    && let Some((name, type_name)) = parse_ts_field_type(sig) {
+                    && let Some(type_name) = parse_ts_field_type(sig, &def.name) {
                         class_field_types
                             .entry(parent.clone())
                             .or_default()
-                            .insert(name, type_name);
+                            .insert(def.name.clone(), type_name);
                     }
     }
 
@@ -158,13 +159,14 @@ fn parse_typescript_definitions_impl(
 
     let mut code_stats_entries: Vec<(usize, CodeStats)> = Vec::new();
     for &(def_local_idx, method_node) in &method_nodes {
+        record_ts_optional_parameters(&mut optional_parameters, def_local_idx, method_node);
         let mut stats = compute_code_stats_typescript(method_node, source);
         stats.call_count = call_count_map.get(&def_local_idx).copied().unwrap_or(0);
         code_stats_entries.push((def_local_idx, stats));
     }
 
     let exports = collect_ts_exports(tree.root_node(), source, &lexical_model);
-    let facts = ModuleFacts { imports: lexical_model.imports, exports };
+    let facts = ModuleFacts { imports: lexical_model.imports, exports, optional_parameters };
     ((defs, call_sites, code_stats_entries), angular_components, facts)
 }
 
@@ -427,19 +429,22 @@ pub(crate) fn decode_ts_string_literal(text: &str) -> Option<String> {
 
 // ─── AST walking ────────────────────────────────────────────────────
 
+type TsWalkOutputs<'out, 'tree> = (
+    &'out mut Vec<DefinitionEntry>,
+    &'out mut Vec<(usize, tree_sitter::Node<'tree>)>,
+    &'out mut BTreeMap<usize, Vec<usize>>,
+);
+
 fn walk_typescript_node_collecting<'a>(
     node: tree_sitter::Node<'a>,
     source: &str,
     file_id: u32,
     parent_name: Option<&str>,
-    outputs: (
-        &mut Vec<DefinitionEntry>,
-        &mut Vec<(usize, tree_sitter::Node<'a>)>,
-    ),
+    outputs: TsWalkOutputs<'_, 'a>,
     mut angular_components: Option<&mut Vec<ParsedAngularComponentRecord>>,
     depth: usize,
 ) {
-    let (defs, method_nodes) = outputs;
+    let (defs, method_nodes, optional_parameters) = outputs;
     // MINOR-27: hard cap recursion. Normal TS code is well under 50 levels.
     if depth > MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
         warn_ast_depth_exceeded_at(
@@ -481,7 +486,7 @@ fn walk_typescript_node_collecting<'a>(
                                 source,
                                 file_id,
                                 Some(&name),
-                                (&mut *defs, &mut *method_nodes),
+                                (defs, method_nodes, optional_parameters),
                                 angular_components.as_deref_mut(),
                                 depth + 1,
                             );
@@ -506,7 +511,7 @@ fn walk_typescript_node_collecting<'a>(
                                 source,
                                 file_id,
                                 Some(&name),
-                                (&mut *defs, &mut *method_nodes),
+                                (defs, method_nodes, optional_parameters),
                                 angular_components.as_deref_mut(),
                                 depth + 1,
                             );
@@ -529,7 +534,7 @@ fn walk_typescript_node_collecting<'a>(
                                 source,
                                 file_id,
                                 Some(&name),
-                                (&mut *defs, &mut *method_nodes),
+                                (defs, method_nodes, optional_parameters),
                                 angular_components.as_deref_mut(),
                                 depth + 1,
                             );
@@ -557,12 +562,14 @@ fn walk_typescript_node_collecting<'a>(
         }
         "abstract_method_signature" => {
             if let Some(def) = extract_ts_abstract_method_sig(node, source, file_id, parent_name) {
+                record_ts_optional_parameters(optional_parameters, defs.len(), node);
                 defs.push(def);
                 return;
             }
         }
         "method_signature" => {
             if let Some(def) = extract_ts_method_signature(node, source, file_id, parent_name) {
+                record_ts_optional_parameters(optional_parameters, defs.len(), node);
                 defs.push(def);
                 return;
             }
@@ -571,8 +578,9 @@ fn walk_typescript_node_collecting<'a>(
             if let Some(mut def) = extract_ts_field_def(node, source, file_id, parent_name) {
                 let idx = defs.len();
                 // Collect arrow function fields for call-site extraction and root election.
-                if has_arrow_function_value(node) {
+                if let Some(arrow) = ts_arrow_function_value(node) {
                     def.modifiers.push("callable".to_string());
+                    record_ts_optional_parameters(optional_parameters, idx, arrow);
                     method_nodes.push((idx, node));
                 }
                 defs.push(def);
@@ -660,7 +668,7 @@ fn walk_typescript_node_collecting<'a>(
                         source,
                         file_id,
                         parent_name,
-                        (&mut *defs, &mut *method_nodes),
+                        (defs, method_nodes, optional_parameters),
                         angular_components.as_deref_mut(),
                         depth + 1,
                     );
@@ -679,7 +687,7 @@ fn walk_typescript_node_collecting<'a>(
                 source,
                 file_id,
                 parent_name,
-                (&mut *defs, &mut *method_nodes),
+                (defs, method_nodes, optional_parameters),
                 angular_components.as_deref_mut(),
                 depth + 1,
             );
@@ -718,6 +726,7 @@ fn extract_ts_modifiers(node: tree_sitter::Node, source: &str) -> Vec<String> {
                 "static" | "async" | "abstract" | "readonly" | "override" | "declare" | "const" => {
                     modifiers.push(node_text(child, source).to_string());
                 }
+                "?" => modifiers.push("optional".to_string()),
                 _ => {}
             }
         }
@@ -818,6 +827,29 @@ fn extract_params_text(node: tree_sitter::Node, source: &str) -> Option<String> 
     })
 }
 
+fn record_ts_optional_parameters(
+    optional_parameters: &mut BTreeMap<usize, Vec<usize>>,
+    definition: usize,
+    node: tree_sitter::Node,
+) {
+    let Some(parameters) = find_child_by_kind(node, "formal_parameters") else { return };
+    let mut cursor = parameters.walk();
+    let marked: Vec<_> = parameters.named_children(&mut cursor)
+        .filter(|parameter| matches!(parameter.kind(), "required_parameter" | "optional_parameter"))
+        .enumerate()
+        .filter_map(|(position, parameter)| has_ts_token(parameter, "?").then_some(position))
+        .collect();
+    if !marked.is_empty() {
+        optional_parameters.insert(definition, marked);
+    }
+}
+
+fn push_ts_optional_marker(signature: &mut String, modifiers: &[String]) {
+    if modifiers.iter().any(|modifier| modifier == "optional") {
+        signature.push('?');
+    }
+}
+
 /// Build a signature for a function/method-like declaration.
 fn build_function_signature(
     name: &str,
@@ -833,6 +865,7 @@ fn build_function_signature(
         }
     }
     sig.push_str(name);
+    push_ts_optional_marker(&mut sig, prefix_modifiers);
     if let Some(p) = params {
         sig.push_str(p);
     } else {
@@ -1022,11 +1055,7 @@ fn extract_ts_field_def(
     let modifiers = extract_ts_modifiers(node, source);
     let decorators = extract_ts_decorators(node, source);
     let type_ann = extract_type_annotation(node, source);
-    let sig = if let Some(ref t) = type_ann {
-        format!("{}: {}", name, t)
-    } else {
-        name.clone()
-    };
+    let sig = build_ts_property_signature(&name, type_ann.as_deref(), &modifiers);
 
     Some(DefinitionEntry {
         file_id,
@@ -1056,12 +1085,11 @@ fn extract_ts_property_signature(
     if find_child_by_kind(node, "readonly").is_some() {
         modifiers.push("readonly".to_string());
     }
+    if has_ts_token(node, "?") {
+        modifiers.push("optional".to_string());
+    }
     let type_ann = extract_type_annotation(node, source);
-    let sig = if let Some(ref t) = type_ann {
-        format!("{}: {}", name, t)
-    } else {
-        name.clone()
-    };
+    let sig = build_ts_property_signature(&name, type_ann.as_deref(), &modifiers);
 
     Some(DefinitionEntry {
         file_id,
@@ -1075,6 +1103,16 @@ fn extract_ts_property_signature(
         attributes: Vec::new(),
         base_types: Vec::new(),
     })
+}
+
+fn build_ts_property_signature(name: &str, ty: Option<&str>, modifiers: &[String]) -> String {
+    let mut signature = name.to_string();
+    push_ts_optional_marker(&mut signature, modifiers);
+    if let Some(ty) = ty {
+        signature.push_str(": ");
+        signature.push_str(ty);
+    }
+    signature
 }
 
 fn extract_ts_type_alias_def(
@@ -1256,12 +1294,8 @@ fn is_inside_enum_body(node: tree_sitter::Node) -> bool {
     false
 }
 
-/// Check if a public_field_definition has an arrow_function as its value.
-fn has_arrow_function_value(node: tree_sitter::Node) -> bool {
-    if let Some(value) = find_child_by_field(node, "value") {
-        return value.kind() == "arrow_function";
-    }
-    false
+fn ts_arrow_function_value(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    find_child_by_field(node, "value").filter(|value| value.kind() == "arrow_function")
 }
 
 /// Extract an abstract method signature (e.g., `abstract handle(): void;`).
@@ -1494,23 +1528,12 @@ fn extract_inject_class_name(node: tree_sitter::Node, source: &str) -> Option<St
 
 // ─── Call-site extraction ───────────────────────────────────────────
 
-/// Parse a TS field signature "name: Type" into (name, base_type).
-fn parse_ts_field_type(sig: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = sig.splitn(2, ':').collect();
-    if parts.len() == 2 {
-        let name = parts[0].trim().to_string();
-        let type_str = parts[1].trim();
-        let base_type = type_str
-            .split('<')
-            .next()
-            .unwrap_or(type_str)
-            .trim()
-            .to_string();
-        if !name.is_empty() && !base_type.is_empty() {
-            return Some((name, base_type));
-        }
-    }
-    None
+/// Read the receiver type without treating the displayed `?` as part of the name.
+fn parse_ts_field_type(sig: &str, name: &str) -> Option<String> {
+    let suffix = sig.strip_prefix(name)?;
+    let type_str = suffix.strip_prefix('?').unwrap_or(suffix).strip_prefix(':')?;
+    let base_type = type_str.split('<').next()?.trim();
+    (!base_type.is_empty()).then(|| base_type.to_string())
 }
 
 /// Extract parameter names and types from a TS constructor signature.
