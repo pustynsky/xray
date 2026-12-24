@@ -479,14 +479,13 @@ pub fn tool_definitions_with_runtime(def_extensions: &[String], xml_on_demand_av
                             "properties": {
                                 "symbolId": {
                                     "type": "string",
-                                    "pattern": "^cs:v1:[0-9a-f]{64}$",
-                                    "description": "Exact C# callable symbolId returned by xray_definitions."
+                                    "description": "Versioned callable ID returned by xray_definitions: cs:v1 or ts:v1 followed by a colon and 64 lowercase hex characters."
                                 }
                             },
                             "required": ["symbolId"],
                             "additionalProperties": false
                         },
-                        "description": "Exact C# symbolId root; incompatible with method/class. One target is supported."
+                        "description": "Exact C# or TypeScript callable symbolId root; incompatible with method/class. One target is supported."
                     },
                     "class": {
                         "type": "string",

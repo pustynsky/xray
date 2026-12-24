@@ -308,6 +308,58 @@ fn test_ts_incremental_update() {
     assert!(!index.name_index.contains_key("validate"));
 }
 
+#[test]
+fn test_ts_symbol_ids_follow_active_incremental_definitions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::clean_path(&temp.path().to_string_lossy());
+    let file = PathBuf::from(&root).join("service.ts");
+    let mut index = DefinitionIndex {
+        root, extensions: vec!["ts".to_string()], ..Default::default()
+    };
+    let original = "export namespace A { export class Target { run(x: { key: 'a b'; count: number }): void {} } }\n\
+        export namespace B { export class Target { run(x: { key: 'a b'; count: number }): void {} } }\n";
+    let ids = |index: &DefinitionIndex| {
+        index.name_index["run"].iter().map(|&definition| {
+            let id = index.ts_symbol_id(definition).expect("addressable method");
+            assert_eq!(index.ts_definition_for_symbol(&id), Some(definition));
+            id
+        }).collect::<std::collections::BTreeSet<_>>()
+    };
+    std::fs::write(&file, original).unwrap();
+    update_file_definitions(&mut index, &file);
+    let before = ids(&index);
+    assert_eq!(before.len(), 2);
+
+    let moved = format!("\n// Unrelated edit\nconst unrelated = 42;\n{original}")
+        .replace("run(x: { key: 'a b'; count: number })",
+            "run ( x /* trivia */ : { key: 'a b', count: number; } , )");
+    std::fs::write(&file, &moved).unwrap();
+    update_file_definitions(&mut index, &file);
+    assert_eq!(ids(&index), before);
+
+    std::fs::write(&file, moved.replace("'a b'", "'ab'")).unwrap();
+    update_file_definitions(&mut index, &file);
+    let changed = ids(&index);
+    assert_eq!(changed.len(), 2);
+    assert!(changed.is_disjoint(&before));
+    for old in before {
+        assert_eq!(index.ts_definition_for_symbol(&old), None);
+    }
+
+    std::fs::write(&file, moved.replace("'a b'", "'ab'").replace("namespace A", "namespace C")).unwrap();
+    update_file_definitions(&mut index, &file);
+    assert_eq!(changed.intersection(&ids(&index)).count(), 1);
+
+    let relocated = file.with_file_name("relocated.ts");
+    std::fs::write(&relocated, moved.replace("'a b'", "'ab'")).unwrap();
+    std::fs::write(&file, "").unwrap();
+    update_file_definitions(&mut index, &file);
+    update_file_definitions(&mut index, &relocated);
+    let relocated_ids = ids(&index);
+    assert_eq!(relocated_ids.len(), 2);
+    assert!(changed.is_disjoint(&relocated_ids));
+}
+
 
 // ─── TypeScript Call-Site Extraction Tests ────────────────────────────
 

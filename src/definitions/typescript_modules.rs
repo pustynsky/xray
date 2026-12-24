@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -50,6 +51,22 @@ pub(crate) struct ModuleFacts {
     pub overloads: BTreeMap<usize, TsOverloadGroup>,
     /// The argument evidence for each indexed call site, in call-site order.
     pub invocation_shapes: BTreeMap<usize, Vec<Option<TsInvocationShape>>>,
+    pub symbols: BTreeMap<usize, TsSymbolFacts>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TsSymbolFacts {
+    pub digest: [u8; 32],
+    pub overload: Option<TsOverloadSignature>,
+}
+
+fn ts_symbol_public_id(module: &str, digest: &[u8; 32]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"ts:v1\0");
+    hash.update((module.len() as u64).to_le_bytes());
+    hash.update(module.as_bytes());
+    hash.update(digest);
+    format!("ts:v1:{:x}", hash.finalize())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +325,62 @@ impl DefinitionIndex {
         // File publication appends definitions in parser order; compaction preserves that order.
         let local = self.file_index.get(&file)?.binary_search(&definition).ok()?;
         Some((facts, local))
+    }
+
+    // The import resolver returns the indexed declaring file, not the spelling of
+    // an import. Use its workspace-relative spelling, preserving case on every OS.
+    pub(crate) fn ts_symbol_module(&self, file: u32) -> Option<String> {
+        let source = Path::new(self.files.get(file as usize)?);
+        let relative = source.strip_prefix(Path::new(&self.root)).ok()?.to_str()?;
+        Some(if cfg!(windows) { relative.replace('\\', "/") } else { relative.to_owned() })
+    }
+
+    pub(crate) fn ts_symbol_id(&self, definition: u32) -> Option<String> {
+        let file = self.definitions.get(definition as usize)?.file_id;
+        let (facts, local) = self.ts_definition_facts(file, definition)?;
+        let symbol = facts.symbols.get(&local)?;
+        let module = self.ts_symbol_module(file)?;
+        Some(ts_symbol_public_id(&module, &symbol.digest))
+    }
+
+    pub(crate) fn ts_definition_for_symbol(&self, value: &str) -> Option<u32> {
+        for (&file, input) in &self.typescript_inputs {
+            let ModuleInput::Source(facts) = input else { continue };
+            let Some(module) = self.ts_symbol_module(file) else { continue };
+            if let Some(entries) = self.file_index.get(&file) {
+                for (&local, symbol) in &facts.symbols {
+                    if ts_symbol_public_id(&module, &symbol.digest) == value {
+                        return entries.get(local).copied();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn ts_symbol_graph_root(&self, definition: u32) -> u32 {
+        let file = self.definitions[definition as usize].file_id;
+        let Some((facts, local)) = self.ts_definition_facts(file, definition) else { return definition };
+        facts.method_declarations.get(&local).copied().flatten()
+            .or_else(|| facts.declaration_group_members.get(&local).copied())
+            .and_then(|local| self.file_index.get(&file)?.get(local).copied())
+            .unwrap_or(definition)
+    }
+
+    pub(crate) fn ts_symbol_overload_matches(
+        &self, selected: u32, representative: u32, caller: u32, ordinal: usize,
+    ) -> Option<bool> {
+        let file = self.definitions.get(selected as usize)?.file_id;
+        let (facts, local) = self.ts_definition_facts(file, selected)?;
+        let Some(signature) = facts.symbols.get(&local)?.overload.as_ref() else {
+            return Some(true);
+        };
+        let shape = self.ts_invocation_shape(caller, ordinal)?;
+        if !signature.applies(shape) { return Some(false); }
+        let unique = self.ts_overload_group(representative).is_none_or(|group| {
+            group.signatures.iter().filter(|candidate| candidate.applies(shape)).count() == 1
+        });
+        unique.then_some(true)
     }
 
     pub(crate) fn ts_optional_parameters(&self, file: u32, definition: u32) -> Option<&[usize]> {
@@ -608,7 +681,7 @@ impl Resolver<'_> {
                                     && (def.kind == DefinitionKind::Function
                                         || def.kind == DefinitionKind::Variable
                                             && def.modifiers.iter().any(|modifier| modifier == "callable"))
-                            }));
+                            }).map(|&definition| self.index.ts_symbol_graph_root(definition)));
                         }
                     }
                 }
