@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::types::*;
-use super::typescript_modules::{ExportFact, ExportTarget, ImportFact, ImportKind, ModuleFacts};
+use super::typescript_modules::{
+    ExportFact, ExportTarget, ImportFact, ImportKind, ModuleFacts, TsInvocationShape,
+    TsOverloadGroup, TsOverloadSignature,
+};
 use super::tree_sitter_utils::{find_child_by_kind, find_descendant_by_kind, find_child_by_field, count_named_children, walk_code_stats, warn_ast_depth_exceeded_at, MAX_PARSE_SOURCE_BYTES, PARSE_TIMEOUT_MICROS, TYPESCRIPT_CODE_STATS_CONFIG};
 
 const MAX_TYPESCRIPT_AST_RECURSION_DEPTH: usize = 256;
@@ -53,14 +56,14 @@ fn parse_typescript_definitions_impl(
 
     let mut defs = Vec::new();
     let mut method_nodes: Vec<(usize, tree_sitter::Node)> = Vec::new();
-    let mut optional_parameters = BTreeMap::new();
+    let mut facts = ModuleFacts::default();
     let mut angular_components = Vec::new();
     walk_typescript_node_collecting(
         tree.root_node(),
         source,
         file_id,
         None,
-        (&mut defs, &mut method_nodes, &mut optional_parameters),
+        (&mut defs, &mut method_nodes, &mut facts),
         Some(&mut angular_components),
         0,
     );
@@ -116,7 +119,8 @@ fn parse_typescript_definitions_impl(
     }
 
     // Extract constructor parameter types as field types (DI pattern)
-    for def in &defs {
+    for &(local, _) in &method_nodes {
+        let def = &defs[local];
         if def.kind == DefinitionKind::Constructor
             && let Some(ref parent) = def.parent
                 && let Some(ref sig) = def.signature {
@@ -140,7 +144,7 @@ fn parse_typescript_definitions_impl(
             .cloned()
             .unwrap_or_default();
 
-        let calls = extract_ts_call_sites(
+        let (calls, shapes) = extract_ts_call_sites(
             method_node,
             source,
             parent_name,
@@ -149,6 +153,9 @@ fn parse_typescript_definitions_impl(
         );
         if !calls.is_empty() {
             call_sites.push((def_local_idx, calls));
+        }
+        if shapes.iter().any(Option::is_some) {
+            facts.invocation_shapes.insert(def_local_idx, shapes);
         }
     }
 
@@ -159,14 +166,14 @@ fn parse_typescript_definitions_impl(
 
     let mut code_stats_entries: Vec<(usize, CodeStats)> = Vec::new();
     for &(def_local_idx, method_node) in &method_nodes {
-        record_ts_optional_parameters(&mut optional_parameters, def_local_idx, method_node);
+        record_ts_optional_parameters(&mut facts.optional_parameters, def_local_idx, method_node);
         let mut stats = compute_code_stats_typescript(method_node, source);
         stats.call_count = call_count_map.get(&def_local_idx).copied().unwrap_or(0);
         code_stats_entries.push((def_local_idx, stats));
     }
 
-    let exports = collect_ts_exports(tree.root_node(), source, &lexical_model);
-    let facts = ModuleFacts { imports: lexical_model.imports, exports, optional_parameters };
+    facts.exports = collect_ts_exports(tree.root_node(), source, &lexical_model);
+    facts.imports = lexical_model.imports;
     ((defs, call_sites, code_stats_entries), angular_components, facts)
 }
 
@@ -432,7 +439,7 @@ pub(crate) fn decode_ts_string_literal(text: &str) -> Option<String> {
 type TsWalkOutputs<'out, 'tree> = (
     &'out mut Vec<DefinitionEntry>,
     &'out mut Vec<(usize, tree_sitter::Node<'tree>)>,
-    &'out mut BTreeMap<usize, Vec<usize>>,
+    &'out mut ModuleFacts,
 );
 
 fn walk_typescript_node_collecting<'a>(
@@ -444,7 +451,7 @@ fn walk_typescript_node_collecting<'a>(
     mut angular_components: Option<&mut Vec<ParsedAngularComponentRecord>>,
     depth: usize,
 ) {
-    let (defs, method_nodes, optional_parameters) = outputs;
+    let (defs, method_nodes, facts) = outputs;
     // MINOR-27: hard cap recursion. Normal TS code is well under 50 levels.
     if depth > MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
         warn_ast_depth_exceeded_at(
@@ -479,19 +486,78 @@ fn walk_typescript_node_collecting<'a>(
                 }
                 // Walk into class body
                 if let Some(body) = find_child_by_kind(node, "class_body") {
+                    let mut cursor = body.walk();
+                    let mut implementations = HashMap::new();
+                    if body.named_children(&mut cursor).any(|member| is_ts_method_signature(member)) {
+                        for method in body.named_children(&mut cursor).filter(|node| is_ts_overload_body(*node)) {
+                            if let Some(key) = ts_overload_member_key(method, source) {
+                                *implementations.entry(key).or_insert(0usize) += 1;
+                            }
+                        }
+                    }
+                    let mut pending = Vec::new();
+                    let mut previous_key = None;
+                    let mut bodyless = TsBodylessGroups::new();
                     for i in 0..body.child_count() {
                         if let Some(child) = body.child(i) {
+                            if !child.is_named() || child.kind() == "comment" {
+                                continue;
+                            }
+                            let local = defs.len();
                             walk_typescript_node_collecting(
                                 child,
                                 source,
                                 file_id,
                                 Some(&name),
-                                (defs, method_nodes, optional_parameters),
+                                (defs, method_nodes, facts),
                                 angular_components.as_deref_mut(),
                                 depth + 1,
                             );
+                            if child.kind() == "decorator" {
+                                continue;
+                            }
+                            let member = defs.get(local);
+                            let key = member.and_then(|member| {
+                                ts_overload_member_key(child, source).map(|key| (key, member.kind))
+                            });
+                            if key != previous_key {
+                                pending.clear();
+                            }
+                            previous_key = key;
+                            if let Some((member_key, _)) = key
+                                && is_ts_method_signature(child) && !implementations.contains_key(&member_key)
+                            {
+                                bodyless.entry(member_key).or_default().push((local, ts_overload_signature(child, source)));
+                            }
+                            match child.kind() {
+                                "method_signature" if key.is_some() && is_ts_method_signature(child) => {
+                                    pending.push((local, ts_overload_signature(child, source)));
+                                }
+                                "method_definition" if !pending.is_empty() && is_ts_overload_body(child)
+                                    && key.is_some_and(|(key, _)| implementations.get(&key) == Some(&1)) =>
+                                {
+                                    if let Some((("property_identifier", name, _), _)) = key {
+                                        for ordinal in pending.iter().map(|&(ordinal, _)| ordinal)
+                                            .chain(std::iter::once(local))
+                                        {
+                                            if defs[ordinal].name != name {
+                                                name.clone_into(&mut defs[ordinal].name);
+                                            }
+                                        }
+                                    }
+                                    let signatures = pending.drain(..).map(|(declaration, signature)| {
+                                        facts.method_declarations.insert(declaration, Some(local));
+                                        signature
+                                    }).collect();
+                                    facts.overloads.insert(local, TsOverloadGroup {
+                                        owner: local_def_index, signatures,
+                                    });
+                                }
+                                _ => pending.clear(),
+                            }
                         }
                     }
+                    finish_ts_bodyless_groups(bodyless, local_def_index, defs, facts);
                 }
                 return;
             }
@@ -499,24 +565,33 @@ fn walk_typescript_node_collecting<'a>(
         "interface_declaration" => {
             if let Some(def) = extract_ts_interface_def(node, source, file_id, parent_name) {
                 let name = def.name.clone();
+                let owner = defs.len();
                 defs.push(def);
                 // Walk into interface body for property signatures
                 if let Some(body) = find_child_by_kind(node, "object_type")
                     .or_else(|| find_child_by_kind(node, "interface_body"))
                 {
+                    let mut bodyless = TsBodylessGroups::new();
                     for i in 0..body.child_count() {
                         if let Some(child) = body.child(i) {
+                            let local = defs.len();
                             walk_typescript_node_collecting(
                                 child,
                                 source,
                                 file_id,
                                 Some(&name),
-                                (defs, method_nodes, optional_parameters),
+                                (defs, method_nodes, facts),
                                 angular_components.as_deref_mut(),
                                 depth + 1,
                             );
+                            if defs.len() > local && is_ts_method_signature(child)
+                                && let Some(key) = ts_overload_member_key(child, source)
+                            {
+                                bodyless.entry(key).or_default().push((local, ts_overload_signature(child, source)));
+                            }
                         }
                     }
+                    finish_ts_bodyless_groups(bodyless, owner, defs, facts);
                 }
                 return;
             }
@@ -534,7 +609,7 @@ fn walk_typescript_node_collecting<'a>(
                                 source,
                                 file_id,
                                 Some(&name),
-                                (defs, method_nodes, optional_parameters),
+                                (defs, method_nodes, facts),
                                 angular_components.as_deref_mut(),
                                 depth + 1,
                             );
@@ -562,14 +637,18 @@ fn walk_typescript_node_collecting<'a>(
         }
         "abstract_method_signature" => {
             if let Some(def) = extract_ts_abstract_method_sig(node, source, file_id, parent_name) {
-                record_ts_optional_parameters(optional_parameters, defs.len(), node);
+                record_ts_optional_parameters(&mut facts.optional_parameters, defs.len(), node);
+                facts.method_declarations.insert(defs.len(), None);
                 defs.push(def);
                 return;
             }
         }
         "method_signature" => {
             if let Some(def) = extract_ts_method_signature(node, source, file_id, parent_name) {
-                record_ts_optional_parameters(optional_parameters, defs.len(), node);
+                record_ts_optional_parameters(&mut facts.optional_parameters, defs.len(), node);
+                if def.kind != DefinitionKind::Property {
+                    facts.method_declarations.insert(defs.len(), None);
+                }
                 defs.push(def);
                 return;
             }
@@ -580,7 +659,7 @@ fn walk_typescript_node_collecting<'a>(
                 // Collect arrow function fields for call-site extraction and root election.
                 if let Some(arrow) = ts_arrow_function_value(node) {
                     def.modifiers.push("callable".to_string());
-                    record_ts_optional_parameters(optional_parameters, idx, arrow);
+                    record_ts_optional_parameters(&mut facts.optional_parameters, idx, arrow);
                     method_nodes.push((idx, node));
                 }
                 defs.push(def);
@@ -668,7 +747,7 @@ fn walk_typescript_node_collecting<'a>(
                         source,
                         file_id,
                         parent_name,
-                        (defs, method_nodes, optional_parameters),
+                        (defs, method_nodes, facts),
                         angular_components.as_deref_mut(),
                         depth + 1,
                     );
@@ -687,7 +766,7 @@ fn walk_typescript_node_collecting<'a>(
                 source,
                 file_id,
                 parent_name,
-                (defs, method_nodes, optional_parameters),
+                (defs, method_nodes, facts),
                 angular_components.as_deref_mut(),
                 depth + 1,
             );
@@ -842,6 +921,156 @@ fn record_ts_optional_parameters(
     if !marked.is_empty() {
         optional_parameters.insert(definition, marked);
     }
+}
+
+type TsMemberKey<'a> = (&'static str, &'a str, bool);
+type TsBodylessGroups<'a> = HashMap<TsMemberKey<'a>, Vec<(usize, TsOverloadSignature)>>;
+
+fn ts_overload_member_key<'a>(node: tree_sitter::Node, source: &'a str) -> Option<TsMemberKey<'a>> {
+    let name = node.child_by_field_name("name")?;
+    let raw = node_text(name, source);
+    let literal = if name.kind() == "string" && !raw.contains('\\') {
+        raw.strip_prefix('"').and_then(|text| text.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')))
+    } else {
+        None
+    };
+    // Keep computed/private/escaped spellings separate from literal property names.
+    let kind = if literal.is_some() { "property_identifier" } else { name.kind() };
+    Some((kind, literal.unwrap_or(raw), has_ts_token(node, "static")))
+}
+
+fn is_ts_method_signature(node: tree_sitter::Node) -> bool {
+    matches!(node.kind(), "method_signature" | "abstract_method_signature")
+        && !is_ts_accessor(node)
+}
+
+fn is_ts_accessor(node: tree_sitter::Node) -> bool {
+    has_ts_token(node, "get") || has_ts_token(node, "set")
+}
+
+fn finish_ts_bodyless_groups(
+    bodyless: TsBodylessGroups<'_>, owner: usize, defs: &mut [DefinitionEntry], facts: &mut ModuleFacts,
+) {
+    for ((kind, name, _), members) in bodyless {
+        if members.len() < 2 {
+            continue;
+        }
+        let representative = members[0].0;
+        let signatures = members.into_iter().map(|(local, signature)| {
+            if kind == "property_identifier" && defs[local].name != name {
+                name.clone_into(&mut defs[local].name);
+            }
+            if local != representative {
+                facts.declaration_group_members.insert(local, representative);
+            }
+            signature
+        }).collect();
+        facts.overloads.insert(representative, TsOverloadGroup { owner, signatures });
+    }
+}
+
+fn is_ts_overload_body(node: tree_sitter::Node) -> bool {
+    node.kind() == "method_definition" && node.child_by_field_name("body").is_some()
+        && !is_ts_accessor(node)
+}
+
+const TS_STRING: u8 = 1;
+const TS_NUMBER: u8 = 2;
+const TS_BOOLEAN: u8 = 4;
+
+fn ts_primitive_mask(node: tree_sitter::Node, source: &str, depth: usize) -> u8 {
+    if depth >= MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
+        return 0;
+    }
+    match node.kind() {
+        "predefined_type" => match node_text(node, source) {
+            "string" => TS_STRING,
+            "number" => TS_NUMBER,
+            "boolean" => TS_BOOLEAN,
+            _ => 0,
+        },
+        "union_type" => {
+            let mut cursor = node.walk();
+            let mut types = 0;
+            for part in node.named_children(&mut cursor).filter(|part| part.kind() != "comment") {
+                let mask = ts_primitive_mask(part, source, depth + 1);
+                if mask == 0 { return 0; }
+                types |= mask;
+            }
+            types
+        }
+        "parenthesized_type" => node.named_child(0)
+            .map_or(0, |inner| ts_primitive_mask(inner, source, depth + 1)),
+        _ => 0,
+    }
+}
+
+fn ts_provably_required(node: tree_sitter::Node, source: &str, depth: usize) -> bool {
+    if depth >= MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
+        return false;
+    }
+    match node.kind() {
+        "predefined_type" => node_text(node, source) != "void",
+        "array_type" | "tuple_type" | "object_type" | "function_type" | "literal_type" => true,
+        "union_type" | "parenthesized_type" | "readonly_type" => {
+            let mut cursor = node.walk();
+            let mut parts = node.named_children(&mut cursor).filter(|part| part.kind() != "comment").peekable();
+            parts.peek().is_some() && parts.all(|part| ts_provably_required(part, source, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn ts_overload_signature(node: tree_sitter::Node, source: &str) -> TsOverloadSignature {
+    let mut shape = TsOverloadSignature {
+        required: 0, required_without_type_arguments: 0, parameters: Vec::new(), rest: None,
+    };
+    let required_type_parameters: Vec<_> = find_child_by_kind(node, "type_parameters").map_or_else(Vec::new, |list| {
+        let mut cursor = list.walk();
+        list.named_children(&mut cursor)
+            .filter(|param| param.kind() == "type_parameter"
+                && param.child_by_field_name("constraint").is_none()
+                && param.child_by_field_name("value").is_none())
+            .filter_map(|param| param.child_by_field_name("name").map(|name| node_text(name, source)))
+            .collect()
+    });
+    let Some(parameters) = find_child_by_kind(node, "formal_parameters") else { return shape };
+    let mut cursor = parameters.walk();
+    for param in parameters.named_children(&mut cursor) {
+        if !matches!(param.kind(), "required_parameter" | "optional_parameter")
+            || find_child_by_kind(param, "this").is_some()
+        {
+            continue;
+        }
+        let annotation = find_child_by_kind(param, "type_annotation")
+            .and_then(|annotation| annotation.named_child(0));
+        if find_child_by_kind(param, "rest_pattern").is_some() {
+            let element = annotation.filter(|ty| ty.kind() == "array_type")
+                .and_then(|array| array.named_child(0));
+            shape.rest = Some(element.map_or(0, |ty| ts_primitive_mask(ty, source, 0)));
+            break;
+        }
+        shape.parameters.push(annotation.map_or(0, |ty| ts_primitive_mask(ty, source, 0)));
+        if param.kind() == "required_parameter" && !has_ts_token(param, "=")
+            && let Some(ty) = annotation
+        {
+            if ts_provably_required(ty, source, 0) {
+                shape.required = shape.parameters.len();
+                shape.required_without_type_arguments = shape.required;
+            } else if ty.kind() == "type_identifier" && required_type_parameters.contains(&node_text(ty, source)) {
+                shape.required_without_type_arguments = shape.parameters.len();
+            }
+        }
+    }
+    shape
+}
+
+fn ts_method_signature_name(name: &str, node: tree_sitter::Node, source: &str) -> String {
+    find_child_by_kind(node, "type_parameters").map_or_else(
+        || name.to_string(),
+        |params| format!("{name}{}", node_text(params, source)),
+    )
 }
 
 fn push_ts_optional_marker(signature: &mut String, modifiers: &[String]) {
@@ -1023,7 +1252,7 @@ fn extract_ts_method_def(
     let params = extract_params_text(node, source);
     let return_type = extract_type_annotation(node, source);
     let sig = build_function_signature(
-        &name,
+        &ts_method_signature_name(&name, node, source),
         params.as_deref(),
         return_type.as_deref(),
         &modifiers,
@@ -1305,7 +1534,7 @@ fn extract_ts_abstract_method_sig(
     file_id: u32,
     parent_name: Option<&str>,
 ) -> Option<DefinitionEntry> {
-    let name_node = find_child_by_kind(node, "property_identifier")?;
+    let name_node = find_child_by_field(node, "name")?;
     let name = node_text(name_node, source).to_string();
     let mut modifiers = extract_ts_modifiers(node, source);
     if !modifiers.contains(&"abstract".to_string()) {
@@ -1313,7 +1542,9 @@ fn extract_ts_abstract_method_sig(
     }
     let params = extract_params_text(node, source);
     let return_type = extract_type_annotation(node, source);
-    let sig = build_function_signature(&name, params.as_deref(), return_type.as_deref(), &modifiers);
+    let sig = build_function_signature(
+        &ts_method_signature_name(&name, node, source), params.as_deref(), return_type.as_deref(), &modifiers,
+    );
 
     Some(DefinitionEntry {
         file_id,
@@ -1336,17 +1567,26 @@ fn extract_ts_method_signature(
     file_id: u32,
     parent_name: Option<&str>,
 ) -> Option<DefinitionEntry> {
-    let name_node = find_child_by_kind(node, "property_identifier")?;
+    let name_node = find_child_by_field(node, "name")?;
     let name = node_text(name_node, source).to_string();
+    let kind = if is_ts_accessor(node) {
+        DefinitionKind::Property
+    } else if name == "constructor" && node.parent().is_some_and(|p| p.kind() == "class_body") {
+        DefinitionKind::Constructor
+    } else {
+        DefinitionKind::Method
+    };
     let modifiers = extract_ts_modifiers(node, source);
     let params = extract_params_text(node, source);
     let return_type = extract_type_annotation(node, source);
-    let sig = build_function_signature(&name, params.as_deref(), return_type.as_deref(), &modifiers);
+    let sig = build_function_signature(
+        &ts_method_signature_name(&name, node, source), params.as_deref(), return_type.as_deref(), &modifiers,
+    );
 
     Some(DefinitionEntry {
         file_id,
         name,
-        kind: DefinitionKind::Property,
+        kind,
         line_start: node.start_position().row as u32 + 1,
         line_end: node.end_position().row as u32 + 1,
         parent: parent_name.map(|s| s.to_string()),
@@ -1698,6 +1938,7 @@ fn extract_type_from_new_expr(
 /// Extract call sites from a method/function body node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TsBareCallBindingKind {
+    Class { definition_line: u32 },
     SameFile { definition_line: u32 },
     LocalCallable { definition_line: u32 },
     DynamicCallableParameter,
@@ -1836,18 +2077,10 @@ impl<'tree> TsLexicalModel<'tree> {
         let Some(binding_scope) = self.binding_scope(scope, name) else {
             return CallSiteKind::TypeScriptUnknownGlobal;
         };
-        let binding = &self.scopes[binding_scope].bindings[name];
-        let may_run_after_reassignment = self.call_crosses_function_scope(scope, binding_scope)
-            && !binding.reassigned_at.is_empty();
-        if may_run_after_reassignment
-            || binding
-                .reassigned_at
-                .iter()
-                .any(|&assignment_start| assignment_start <= call_start)
-        {
+        let Some(kind) = self.binding_kind_at(scope, binding_scope, name, call_start) else {
             return CallSiteKind::TypeScriptUnresolvedLocal;
-        }
-        match binding.kind {
+        };
+        match kind {
             TsBareCallBindingKind::SameFile { definition_line } => {
                 CallSiteKind::TypeScriptSameFile { definition_line }
             }
@@ -1857,11 +2090,24 @@ impl<'tree> TsLexicalModel<'tree> {
             TsBareCallBindingKind::DynamicCallableParameter => {
                 CallSiteKind::TypeScriptDynamicCallableParameter
             }
-            TsBareCallBindingKind::UnresolvedLocal => CallSiteKind::TypeScriptUnresolvedLocal,
+            TsBareCallBindingKind::Class { .. } | TsBareCallBindingKind::UnresolvedLocal => {
+                CallSiteKind::TypeScriptUnresolvedLocal
+            }
             TsBareCallBindingKind::Imported { binding } => {
                 CallSiteKind::TypeScriptModuleCall { binding, member: false }
             }
         }
+    }
+
+    fn binding_kind_at(&self, scope: usize, binding_scope: usize, name: &str, call_start: usize)
+        -> Option<TsBareCallBindingKind>
+    {
+        let binding = self.scopes[binding_scope].bindings.get(name)?;
+        let may_run_after_reassignment = self.call_crosses_function_scope(scope, binding_scope)
+            && !binding.reassigned_at.is_empty();
+        (!may_run_after_reassignment
+            && !binding.reassigned_at.iter().any(|&assignment_start| assignment_start <= call_start))
+            .then_some(binding.kind)
     }
 
     fn scope_for_node(&self, node: tree_sitter::Node, fallback: usize) -> usize {
@@ -2146,6 +2392,11 @@ fn collect_ts_lexical_scopes<'tree>(
         "class_declaration" | "abstract_class_declaration" => {
             let nested_class_name = find_child_by_field(node, "name")
                 .map(|name| node_text(name, source).to_string());
+            if let Some(name) = &nested_class_name {
+                model.insert_binding(scope, name.clone(), TsBareCallBindingKind::Class {
+                    definition_line: node.start_position().row as u32 + 1,
+                });
+            }
             let class_name = nested_class_name.as_deref().or(class_name);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -2456,16 +2707,16 @@ fn extract_ts_call_sites(
     class_name: &str,
     field_types: &HashMap<String, String>,
     lexical_model: &TsLexicalModel,
-) -> Vec<CallSite> {
+) -> (Vec<CallSite>, Vec<Option<TsInvocationShape>>) {
     let mut calls = Vec::new();
     if lexical_model.analysis_incomplete {
-        calls.push(CallSite {
+        calls.push((CallSite {
             method_name: "<ast-depth-limit>".to_string(),
             receiver_type: None,
             line: method_node.start_position().row as u32 + 1,
             call_kind: CallSiteKind::TypeScriptAnalysisIncomplete,
             receiver_is_generic: false,
-        });
+        }, None));
     }
 
     // Find the body (statement_block for methods/functions, or walk the whole node)
@@ -2493,20 +2744,23 @@ fn extract_ts_call_sites(
         field_types: &combined_types,
         lexical_model,
         root_callable_node: callable_root.id(),
+        static_context: (method_node.kind() == "method_definition")
+            .then(|| has_ts_token(method_node, "static")),
     };
     walk_ts_for_invocations(body, callable_scope, &walk_context, &mut calls, 0);
 
-    calls.sort_by(|a, b| {
+    calls.sort_by(|(a, _), (b, _)| {
         a.line
             .cmp(&b.line)
             .then_with(|| a.method_name.cmp(&b.method_name))
             .then_with(|| a.receiver_type.cmp(&b.receiver_type))
     });
-    calls.dedup_by(|a, b| {
-        a.line == b.line && a.method_name == b.method_name && a.receiver_type == b.receiver_type
+    calls.dedup_by(|(a, a_shape), (b, b_shape)| {
+        a.line == b.line && a.method_name == b.method_name
+            && a.receiver_type == b.receiver_type && a_shape == b_shape
     });
 
-    calls
+    calls.into_iter().unzip()
 }
 
 fn extract_ts_parameter_types(
@@ -2597,13 +2851,14 @@ struct TsInvocationWalkContext<'a, 'tree> {
     field_types: &'a HashMap<String, String>,
     lexical_model: &'a TsLexicalModel<'tree>,
     root_callable_node: usize,
+    static_context: Option<bool>,
 }
 
 fn walk_ts_for_invocations(
     node: tree_sitter::Node,
     scope: usize,
     context: &TsInvocationWalkContext<'_, '_>,
-    calls: &mut Vec<CallSite>,
+    calls: &mut Vec<(CallSite, Option<TsInvocationShape>)>,
     depth: usize,
 ) {
     if depth > MAX_TYPESCRIPT_AST_RECURSION_DEPTH {
@@ -2614,15 +2869,15 @@ fn walk_ts_for_invocations(
         );
         if !calls
             .iter()
-            .any(|call| call.call_kind == CallSiteKind::TypeScriptAnalysisIncomplete)
+            .any(|(call, _)| call.call_kind == CallSiteKind::TypeScriptAnalysisIncomplete)
         {
-            calls.push(CallSite {
+            calls.push((CallSite {
                 method_name: "<ast-depth-limit>".to_string(),
                 receiver_type: None,
                 line: node.start_position().row as u32 + 1,
                 call_kind: CallSiteKind::TypeScriptAnalysisIncomplete,
                 receiver_is_generic: false,
-            });
+            }, None));
         }
         return;
     }
@@ -2643,12 +2898,26 @@ fn walk_ts_for_invocations(
                 context.lexical_model,
                 scope,
             ) {
-                calls.push(call);
+                let shape = matches!(call.call_kind,
+                    CallSiteKind::TypeScriptMember)
+                    .then(|| {
+                        let mut shape = ts_invocation_shape(node, context.source, None);
+                        shape.static_receiver = ts_static_member_receiver(node, scope, context);
+                        shape
+                    });
+                calls.push((call, shape));
             }
         }
         "new_expression" => {
             if let Some(call) = extract_ts_new_expression(node, context.source) {
-                calls.push(call);
+                let model = context.lexical_model;
+                let shape = (!model.analysis_incomplete).then(|| {
+                    let binding_scope = model.binding_scope(scope, &call.method_name)?;
+                    let kind = model.binding_kind_at(scope, binding_scope, &call.method_name, node.start_byte())?;
+                    let TsBareCallBindingKind::Class { definition_line } = kind else { return None };
+                    Some(ts_invocation_shape(node, context.source, Some(definition_line)))
+                }).flatten();
+                calls.push((call, shape));
             }
         }
         _ => {}
@@ -2657,6 +2926,70 @@ fn walk_ts_for_invocations(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         walk_ts_for_invocations(child, scope, context, calls, depth + 1);
+    }
+}
+
+fn ts_invocation_shape(
+    node: tree_sitter::Node, source: &str, constructor_owner_line: Option<u32>,
+) -> TsInvocationShape {
+    let arguments = match node.child_by_field_name("arguments") {
+        Some(args) if args.kind() == "template_string" => {
+            let mut cursor = args.walk();
+            Some(std::iter::once(0).chain(args.named_children(&mut cursor)
+                .filter(|part| part.kind() == "template_substitution")
+                .map(|part| {
+                    let mut cursor = part.walk();
+                    part.named_children(&mut cursor).find(|child| child.kind() != "comment")
+                        .map_or(0, |arg| ts_argument_primitive_mask(arg, source))
+                })).collect())
+        }
+        Some(args) => {
+            let mut cursor = args.walk();
+            args.named_children(&mut cursor)
+                .filter(|arg| arg.kind() != "comment")
+                .map(|arg| (arg.kind() != "spread_element").then(|| ts_argument_primitive_mask(arg, source)))
+                .collect()
+        }
+        None => Some(Vec::new()),
+    };
+    TsInvocationShape {
+        constructor_owner_line,
+        static_receiver: None,
+        has_type_arguments: node.child_by_field_name("type_arguments").is_some(),
+        arguments,
+    }
+}
+
+fn ts_argument_primitive_mask(node: tree_sitter::Node, source: &str) -> u8 {
+    match node.kind() {
+        "string" | "template_string" => TS_STRING,
+        "number" if !node_text(node, source).ends_with('n') => TS_NUMBER,
+        "true" | "false" => TS_BOOLEAN,
+        _ => 0,
+    }
+}
+
+fn ts_static_member_receiver(
+    node: tree_sitter::Node, scope: usize, context: &TsInvocationWalkContext<'_, '_>,
+) -> Option<bool> {
+    let object = node.child_by_field_name("function")?.child_by_field_name("object")?;
+    match object.kind() {
+        "this" => context.static_context,
+        "new_expression" => Some(false),
+        "identifier" => {
+            let model = context.lexical_model;
+            let name = node_text(object, context.source);
+            let binding_scope = model.binding_scope(scope, name)?;
+            if matches!(model.binding_kind_at(scope, binding_scope, name, node.start_byte()),
+                Some(TsBareCallBindingKind::Class { .. }))
+            {
+                Some(true)
+            } else {
+                context.field_types.get(name)
+                    .filter(|ty| !ty.starts_with("typeof ")).map(|_| false)
+            }
+        }
+        _ => None,
     }
 }
 

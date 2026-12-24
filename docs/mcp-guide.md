@@ -622,10 +622,25 @@ with that marker (omitted if none), including on callable fields whose
 signatures display only the field name or type. Both fields are available in
 regular and `containsLine` results. A type that includes `null` or `undefined`
 does not make the declaration optional; existing modifiers such as `readonly`
-are preserved. Definition cache v22 rejects older caches. Restart a server
+are preserved. Definition cache v23 rejects older caches. Restart a server
 with definitions enabled to rebuild, or run `xray_reindex_definitions`.
 
-TypeScript member calls also report `unverified_typescript_member_target` when an otherwise eligible indexed target is rejected because receiver identity is missing or its owner cannot be associated with an indexed class/interface. This reports candidate uncertainty, not a proven missing edge: no name-only edges are invented. Recognized built-ins, proven indexed-owner mismatches, incompatible targets, and absent candidate names do not add this reason. Even zero-node results become partial with `complete=false`, `safeForExhaustiveClaims=false`, and `totalKnown=false` when relevant evidence remains. Upward evidence respects the requested target/class and explicit caller scope, including calls in files without a lexical class reference; downward evidence respects target file/extension/exclusion/production scope. Counts deduplicate by caller and indexed parser-call ordinal within each traversed graph, not by line or candidate, and propagate through recursion. Batch totals sum the individual method graphs. Existing parser call-site normalization and exact-edge choices are unchanged.
+TypeScript method signatures are `method` definitions (class constructor
+signatures are `constructor` definitions). Each declaration stays in the
+definition list and can be found via `containsLine`. Declaration rows have
+`declarationOnly: true`; linked overloads also have an `implementation` with
+`line` and `lines` in the same file. Linked methods use the same `name` whether
+spelled as an identifier or a quoted name without escapes; `signature` retains
+the source spelling. Declaration-only APIs, such as those in
+`.d.ts`, have no implementation location. When one owner has several
+signatures without an implementation, caller queries use the first signature
+as the shared graph target without assigning it a body. Caller queries use the implementation
+as the body of a linked overload group. They reject calls proven incompatible
+with every declared overload using arity and known primitive types; unresolved
+types and spreads are not checked by a TypeScript type checker. Constructor
+overload traversal supports `new` with a lexically bound class in the same file.
+
+TypeScript member calls also report `unverified_typescript_member_target` when an otherwise eligible indexed target is rejected because receiver identity is missing or its owner cannot be associated with an indexed class/interface. This reports candidate uncertainty, not a proven missing edge: no name-only edges are invented. Recognized built-ins, proven indexed-owner mismatches, incompatible targets, and absent candidate names do not add this reason. Even zero-node results become partial with `complete=false`, `safeForExhaustiveClaims=false`, and `totalKnown=false` when relevant evidence remains. Upward evidence respects the requested target/class and explicit caller scope, including calls in files without a lexical class reference; downward evidence respects target file/extension/exclusion/production scope. Counts deduplicate by caller and indexed parser-call ordinal within each traversed graph, not by line or candidate, and propagate through recursion. Batch totals sum the individual method graphs. Calls on the same line with different argument evidence can remain distinct.
 
 Module-private roots are excluded from upward exact root election because the same private name may exist in many files; upward queries aggregate only parser-resolved same-file/private callers. Downward queries elect a unique private root, or return `ambiguous_typescript_root` when several private roots share the name.
 
