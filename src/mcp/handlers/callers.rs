@@ -31,45 +31,28 @@ use super::utils::{self, add_collection_accounting, build_result_status, count_t
 /// unit test pins the slice contents.
 pub(crate) const ALL_DIRECTIONS: &[&str] = &["up", "down"];
 
-/// Compute total body lines available from a call tree (for size hint).
-/// Walks the JSON tree and sums body lines: `body.len()` for emitted bodies,
-/// `totalBodyLines` for truncated bodies. Does NOT count `bodyOmitted` nodes
-/// (those were skipped due to budget, but we know they had lines available).
-fn compute_body_lines_from_tree(tree: &[Value], root_method: Option<&Value>) -> (usize, usize) {
-    let mut emitted: usize = 0;
-    let mut available: usize = 0;
-
-    fn walk(node: &Value, emitted: &mut usize, available: &mut usize) {
-        if let Some(body) = node.get("body").and_then(|v| v.as_array()) {
-            let len = body.len();
-            *emitted += len;
-            if let Some(total) = node.get("totalBodyLines").and_then(|v| v.as_u64()) {
-                *available += total as usize; // truncated: available = totalBodyLines
-            } else {
-                *available += len; // not truncated: available = emitted
-            }
-        } else if node.get("bodyOmitted").is_some() {
-            // Body was skipped due to budget — we don't know exact lines, skip
-            // (inject_body_into_obj doesn't record the original line count for omitted nodes)
-        }
-        // Recurse into sub-callers/callees
+/// Account for every body read in a call tree, including nodes whose body was
+/// omitted by the shared line budget and the optional root method.
+fn compute_body_lines_from_tree(tree: &[Value], root_method: Option<&Value>) -> utils::BodyAccounting {
+    fn walk(node: &Value, body: &mut utils::BodyAccounting) {
+        body.add(node);
         for key in &["callers", "callees", "children"] {
             if let Some(children) = node.get(key).and_then(|v| v.as_array()) {
                 for child in children {
-                    walk(child, emitted, available);
+                    walk(child, body);
                 }
             }
         }
     }
 
+    let mut body = utils::BodyAccounting::default();
     for node in tree {
-        walk(node, &mut emitted, &mut available);
+        walk(node, &mut body);
     }
-    // Include rootMethod body
     if let Some(root) = root_method {
-        walk(root, &mut emitted, &mut available);
+        walk(root, &mut body);
     }
-    (emitted, available)
+    body
 }
 
 fn paginate_top_level_values(
@@ -105,13 +88,13 @@ fn build_callers_result_status(
     truncated: bool,
     per_level_dropped: usize,
     include_body: bool,
-    body_lines_emitted: usize,
-    body_lines_available: usize,
+    body: &utils::BodyAccounting,
     production_only: bool,
     template_navigation: bool,
     semantic_incomplete: bool,
 ) -> Value {
-    let body_complete = !include_body || body_lines_emitted >= body_lines_available;
+    let body_complete = !include_body || (!body.line_cut && !body.unavailable && !body.unknown);
+    let body_fragment = include_body && body.fragment;
     let graph_complete = !truncated && per_level_dropped == 0;
     let complete = graph_complete && body_complete && !semantic_incomplete;
     let status = if semantic_incomplete {
@@ -133,8 +116,11 @@ fn build_callers_result_status(
     if per_level_dropped > 0 {
         reasons.push("max_callers_per_level_limit".to_string());
     }
-    if include_body && !body_complete {
+    if include_body && body.line_cut {
         reasons.push("body_line_budget".to_string());
+    }
+    if include_body && body.unavailable {
+        reasons.push("body_source_unavailable".to_string());
     }
     if production_only {
         reasons.push("production_only_scope".to_string());
@@ -146,23 +132,23 @@ fn build_callers_result_status(
     let mut result_status = build_result_status(
         status,
         complete,
-        complete,
+        complete && !body_fragment,
         false,
-        callers_evidence_level(include_body, body_complete, template_navigation),
+        callers_evidence_level(include_body, body_complete && !body_fragment, template_navigation),
         reasons,
     );
     let shown = if include_body {
-        json!({ "nodes": shown_nodes, "bodyLines": body_lines_emitted })
+        json!({ "nodes": shown_nodes, "bodyLines": body.shown })
     } else {
         json!({ "nodes": shown_nodes })
     };
-    let total = if include_body {
-        json!({ "nodes": total_nodes, "bodyLines": body_lines_available })
+    let total = if include_body && !body.unknown {
+        json!({ "nodes": total_nodes, "bodyLines": body.requested })
     } else {
         json!({ "nodes": total_nodes })
     };
     add_collection_accounting(&mut result_status, shown, total);
-    result_status["totalKnown"] = json!(graph_complete && !semantic_incomplete);
+    result_status["totalKnown"] = json!(graph_complete && !semantic_incomplete && !(include_body && body.unknown));
     result_status["scope"] = json!({
         "productionOnly": production_only,
         "includesTests": !production_only,
@@ -1622,8 +1608,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
             false,
             0,
             false,
-            0,
-            0,
+            &utils::BodyAccounting::default(),
             production_only,
             true,
             false,
@@ -1792,16 +1777,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
 
         let ambiguous_references = count_nodes_by_kind(&tree, "ambiguousCaller");
         let total_top_level_roots = builder.root_total_candidates;
-        let full_body_lines_available = if include_body {
-            compute_body_lines_from_tree(&tree, root_method.as_ref()).1
-        } else {
-            0
-        };
-        let page_body_lines_emitted = if include_body {
-            compute_body_lines_from_tree(&tree, root_method.as_ref()).0
-        } else {
-            0
-        };
+        let body_accounting = compute_body_lines_from_tree(&tree, root_method.as_ref());
 
         let total_nodes = node_count.load(std::sync::atomic::Ordering::Relaxed);
         let truncated = builder.total_limit_hit;
@@ -1827,10 +1803,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
             summary["callersDroppedPerLevel"] = json!(builder.per_level_dropped);
         }
         if include_body {
-            summary["totalBodyLinesReturned"] = json!(page_body_lines_emitted);
-            if page_body_lines_emitted < full_body_lines_available {
-                summary["totalBodyLinesAvailable"] = json!(full_body_lines_available);
-            }
+            body_accounting.attach_summary(&mut summary);
         }
         inject_branch_warning(&mut summary, ctx);
         inject_index_degraded(&mut summary, def_idx.worker_panics);
@@ -1938,15 +1911,13 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         if let Some(root_definition) = exact_root_definition {
             inject_exact_root_resolution(&mut output, &def_idx, root_definition);
         }
-        let body_lines_available = full_body_lines_available;
         let mut result_status = build_callers_result_status(
             count_tree_nodes(&tree),
             total_nodes_lower_bound,
             truncated,
             builder.per_level_dropped,
             include_body,
-            page_body_lines_emitted,
-            body_lines_available,
+            &body_accounting,
             production_only,
             false,
             is_sql_routine_query(&def_idx, &method_name, class_filter.as_deref()),
@@ -2028,16 +1999,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         };
         let ambiguous_edges = count_nodes_by_kind(&tree, "ambiguousCall");
         let total_top_level_roots = builder.root_total_candidates;
-        let full_body_lines_available = if include_body {
-            compute_body_lines_from_tree(&tree, root_method.as_ref()).1
-        } else {
-            0
-        };
-        let page_body_lines_emitted = if include_body {
-            compute_body_lines_from_tree(&tree, root_method.as_ref()).0
-        } else {
-            0
-        };
+        let body_accounting = compute_body_lines_from_tree(&tree, root_method.as_ref());
 
         let total_nodes = node_count.load(std::sync::atomic::Ordering::Relaxed);
         let truncated = builder.total_limit_hit;
@@ -2060,10 +2022,7 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
             summary["callersDroppedPerLevel"] = json!(builder.per_level_dropped);
         }
         if include_body {
-            summary["totalBodyLinesReturned"] = json!(page_body_lines_emitted);
-            if page_body_lines_emitted < full_body_lines_available {
-                summary["totalBodyLinesAvailable"] = json!(full_body_lines_available);
-            }
+            body_accounting.attach_summary(&mut summary);
         }
         inject_branch_warning(&mut summary, ctx);
         inject_index_degraded(&mut summary, def_idx.worker_panics);
@@ -2116,15 +2075,13 @@ pub(crate) fn handle_xray_callers(ctx: &HandlerContext, args: &Value) -> ToolCal
         if let Some(root_definition) = exact_root_definition {
             inject_exact_root_resolution(&mut output, &def_idx, root_definition);
         }
-        let body_lines_available = full_body_lines_available;
         let mut result_status = build_callers_result_status(
             count_tree_nodes(&tree),
             total_nodes_lower_bound,
             truncated,
             builder.per_level_dropped,
             include_body,
-            page_body_lines_emitted,
-            body_lines_available,
+            &body_accounting,
             production_only,
             false,
             is_sql_routine_query(&def_idx, &method_name, class_filter.as_deref()),
@@ -2630,18 +2587,14 @@ fn handle_multi_method_callers(
             "ambiguousRoots": ambiguous_typescript_roots,
         });
     }
-    let mut total_body_lines_available: usize = 0;
+    let mut body_accounting = utils::BodyAccounting::default();
     if include_body {
-        summary["totalBodyLinesReturned"] = json!(total_body_lines_emitted);
         for result in &results {
             let tree = result["callTree"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
             let root = result.get("rootMethod");
-            let (_, avail) = compute_body_lines_from_tree(tree, root);
-            total_body_lines_available += avail;
+            body_accounting.merge(compute_body_lines_from_tree(tree, root));
         }
-        if total_body_lines_emitted < total_body_lines_available {
-            summary["totalBodyLinesAvailable"] = json!(total_body_lines_available);
-        }
+        body_accounting.attach_summary(&mut summary);
     }
     inject_branch_warning(&mut summary, ctx);
     inject_index_degraded(&mut summary, def_idx.worker_panics);
@@ -2687,8 +2640,7 @@ fn handle_multi_method_callers(
         any_truncated,
         total_per_level_dropped,
         include_body,
-        total_body_lines_emitted,
-        total_body_lines_available,
+        &body_accounting,
         production_only,
         false,
         methods

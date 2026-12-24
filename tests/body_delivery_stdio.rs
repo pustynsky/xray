@@ -72,6 +72,21 @@ impl Server {
         }
     }
 
+    fn wait_for_all_indexes(&mut self, limit: usize) {
+        let started = Instant::now();
+        loop {
+            let info = self.call("xray_info", json!({}), limit, false);
+            let indexes = info["indexes"].as_array().expect("missing indexes");
+            if indexes.iter().any(|index| index["type"] == "definition")
+                && indexes.iter().all(|index| index.get("status").is_none())
+            {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "index timeout: {info}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn call(&mut self, tool: &str, args: Value, limit: usize, error: bool) -> Value {
         let result = self.request("tools/call", json!({"name": tool, "arguments": args}));
         assert_eq!(result["isError"].as_bool().unwrap_or(false), error, "{result}");
@@ -138,6 +153,8 @@ fn body_delivery_stdio_env_budget_anchor_and_continuation() {
     assert_eq!(anchor["bodyRangeComplete"], false);
     assert!(anchor["bodyContinuation"]["beforeArgs"].is_object());
     assert!(anchor["bodyContinuation"]["nextArgs"].is_object());
+    assert_eq!(first["resultStatus"]["total"]["bodyLines"], 182, "{first}");
+    assert_eq!(first["summary"]["totalBodyLinesAvailable"], 182, "{first}");
     let mut seen = BTreeSet::new();
     let mut pending = VecDeque::new();
     collect_fragment(anchor, &source, &mut seen, &mut pending);
@@ -147,8 +164,21 @@ fn body_delivery_stdio_env_budget_anchor_and_continuation() {
         let output = server.call("xray_definitions", args.clone(), limit, false);
         assert_eq!(output["definitions"].as_array().unwrap().len(), 1);
         let entry = &output["definitions"][0];
-        assert_eq!(entry["bodyRangeComplete"], entry["bodyStartLine"] == args["bodyLineStart"]
-            && entry["bodyEndLine"] == args["bodyLineEnd"]);
+        let requested = args["bodyLineEnd"].as_u64().unwrap() - args["bodyLineStart"].as_u64().unwrap() + 1;
+        let shown = entry["body"].as_array().unwrap().len() as u64;
+        let status = &output["resultStatus"];
+        assert_eq!(entry["bodyRangeComplete"], shown == requested);
+        assert_eq!(status["total"]["bodyLines"], requested);
+        assert_eq!(status["shown"]["bodyLines"], shown);
+        assert_eq!(status["omitted"]["bodyLines"], requested - shown);
+        let reasons = status["reasons"].as_array().unwrap();
+        assert_eq!(reasons.contains(&json!("body_byte_budget")), shown < requested);
+        assert!(!reasons.contains(&json!("body_line_budget")));
+        if shown < requested {
+            assert_eq!(output["summary"]["totalBodyLinesAvailable"], requested, "{output}");
+        } else {
+            assert!(output["summary"].get("totalBodyLinesAvailable").is_none(), "{output}");
+        }
         collect_fragment(entry, &source, &mut seen, &mut pending);
         pages += 1;
     }
@@ -161,6 +191,230 @@ fn body_delivery_stdio_env_budget_anchor_and_continuation() {
     assert_eq!(entry["bodyRangeComplete"], true);
     assert!(entry.get("bodyContinuation").is_none());
     println!("stdio: {pages} body pages, {} unique lines, peak {} / {limit} UTF-8 text bytes", seen.len(), server.max_seen);
+}
+
+#[test]
+fn body_delivery_stdio_counts_each_requested_doc_comment_range() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = code_xray::canonicalize_test_root(temp.path());
+    let path = root.join("sample.rs");
+    let source = [
+        "/// Documentation line one",
+        "/// Documentation line two",
+        "fn deliver() {",
+        "    // first \u{03bb}",
+        "    // second \u{03bb}",
+        "    // third \u{03bb}",
+        "    // fourth \u{03bb}",
+        "}",
+    ];
+    std::fs::write(&path, source.join("\r\n")).unwrap();
+    let limit = 8192;
+    let mut server = Server::start(&root, &limit.to_string());
+    server.wait_for_definitions(limit);
+    let mut args = json!({"file": [path], "name": ["deliver"], "exactNameOnly": true,
+        "includeDocComments": true, "maxBodyLines": 3});
+    for (start, end) in [(1, 3), (4, 6), (7, 8)] {
+        let output = server.call("xray_definitions", args, limit, false);
+        let body = &output["definitions"][0];
+        let status = &output["resultStatus"];
+        assert_eq!(body["body"], json!(source[start - 1..end]));
+        assert_eq!(body["bodyComplete"], false);
+        assert_eq!(body["bodyRangeComplete"], end == source.len());
+        assert_eq!(status["total"]["bodyLines"], source.len() - start + 1, "{output}");
+        assert_eq!(status["shown"]["bodyLines"], end - start + 1);
+        assert_eq!(status["omitted"]["bodyLines"], source.len() - end);
+        assert_eq!(status["reasons"].as_array().unwrap().contains(&json!("body_line_budget")),
+            end != source.len());
+        if end == source.len() {
+            assert!(body.get("bodyContinuation").is_none());
+        } else {
+            args = body["bodyContinuation"]["nextArgs"].clone();
+            assert!(args.is_object());
+            continue;
+        }
+        break;
+    }
+    let slice = server.call("xray_definitions", json!({"file": [path], "name": ["deliver"],
+        "includeDocComments": true, "bodyLineStart": 2, "bodyLineEnd": 3, "maxBodyLines": 0}),
+        limit, false);
+    assert_eq!(slice["definitions"][0]["body"], json!(source[1..3]));
+    assert_eq!(slice["definitions"][0]["bodyComplete"], false);
+    assert_eq!(slice["definitions"][0]["bodyRangeComplete"], true);
+    assert_eq!(slice["resultStatus"]["total"]["bodyLines"], 2);
+    assert_eq!(slice["resultStatus"]["omitted"]["bodyLines"], 0);
+    assert_eq!(slice["resultStatus"]["reasons"], json!([]));
+
+    // A range outside the definition is an empty request: satisfied, without a budget reason.
+    let outside = server.call("xray_definitions", json!({"file": [path], "name": ["deliver"],
+        "bodyLineStart": 20, "bodyLineEnd": 30, "includeBody": true}), limit, false);
+    let entry = &outside["definitions"][0];
+    assert_eq!(entry["body"], json!([]), "{outside}");
+    assert_eq!(entry["bodyRangeComplete"], true, "{outside}");
+    assert!(entry.get("bodyTruncated").is_none() && entry.get("bodyOmitted").is_some(), "{outside}");
+    assert!(entry.get("bodyContinuation").is_none(), "{outside}");
+    let status = &outside["resultStatus"];
+    assert_eq!(status["total"]["bodyLines"], 0, "{outside}");
+    assert_eq!(status["reasons"], json!([]), "{outside}");
+    assert_eq!(status["complete"], true, "{outside}");
+    assert_eq!(status["safeForExhaustiveClaims"], false, "{outside}");
+}
+
+fn assert_body_accounting(output: &Value, shown: u64, total: u64, line_cut: bool) {
+    let status = &output["resultStatus"];
+    assert_eq!(status["shown"]["bodyLines"], shown, "{output}");
+    assert_eq!(status["total"]["bodyLines"], total, "{output}");
+    assert_eq!(status["omitted"]["bodyLines"], total - shown, "{output}");
+    assert_eq!(output["summary"]["totalBodyLinesReturned"], shown, "{output}");
+    let reasons = status["reasons"].as_array().unwrap();
+    assert_eq!(reasons.contains(&json!("body_line_budget")), line_cut, "{output}");
+    assert!(!reasons.contains(&json!("body_byte_budget")), "{output}");
+    if line_cut {
+        assert_eq!(output["summary"]["totalBodyLinesAvailable"], total, "{output}");
+        assert_eq!(status["complete"], false, "{output}");
+        assert_eq!(status["evidenceLevel"], "truncated_body", "{output}");
+    } else {
+        assert!(output["summary"].get("totalBodyLinesAvailable").is_none(), "{output}");
+    }
+}
+
+#[test]
+fn body_delivery_stdio_counts_contains_line_innermost_body() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = code_xray::canonicalize_test_root(temp.path());
+    let nested = root.join("nested.rs");
+    std::fs::write(&nested, [
+        "trait Holder {", "    /// doc", "    fn inner(&self) {",
+        "        let x = 1;", "        let y = 2;", "    }", "}",
+    ].join("\r\n")).unwrap();
+    let limit = 65536;
+    let mut server = Server::start(&root, &limit.to_string());
+    server.wait_for_definitions(limit);
+
+    // Only the innermost definition carries a body; its doc-comment range is counted.
+    let anchored = server.call("xray_definitions", json!({"file": [nested], "containsLine": 5,
+        "includeBody": true, "includeDocComments": true, "maxBodyLines": 2}), limit, false);
+    let containing = anchored["containingDefinitions"].as_array().unwrap();
+    assert_eq!(containing.len(), 2, "{anchored}");
+    assert_eq!(containing[0]["name"], "inner", "{anchored}");
+    assert_eq!(containing[0]["body"].as_array().unwrap().len(), 2);
+    assert!(containing[1].get("body").is_none() && containing[1].get("bodyOmitted").is_some(), "{anchored}");
+    assert_body_accounting(&anchored, 2, 5, true);
+    let whole = server.call("xray_definitions", json!({"file": [nested], "containsLine": 5,
+        "includeBody": true}), limit, false);
+    assert_body_accounting(&whole, 4, 4, false);
+    assert_eq!(whole["resultStatus"]["complete"], true, "{whole}");
+    let slice = server.call("xray_definitions", json!({"file": [nested], "containsLine": 5,
+        "includeBody": true, "bodyLineStart": 4, "bodyLineEnd": 5}), limit, false);
+    assert_body_accounting(&slice, 2, 2, false);
+    let status = &slice["resultStatus"];
+    assert_eq!((&status["complete"], &status["status"]), (&json!(true), &json!("complete")), "{slice}");
+    assert_eq!(status["safeForExhaustiveClaims"], false, "{slice}");
+    assert_eq!(status["evidenceLevel"], "truncated_body", "{slice}");
+}
+
+/// Pages one definition with a line cap and checks every page before reassembly.
+fn reconstruct(server: &mut Server, mut args: Value, source: &[&str], first: usize, last: usize) {
+    let mut seen = BTreeSet::new();
+    let mut requested = (first, last);
+    for page in 0.. {
+        assert!(page < source.len(), "continuation did not advance");
+        let output = server.call("xray_definitions", args, 65536, false);
+        let entry = &output["definitions"][0];
+        let start = entry["bodyStartLine"].as_u64().unwrap() as usize;
+        let body = entry["body"].as_array().unwrap();
+        assert_eq!(start, requested.0, "{output}");
+        assert_eq!(entry["body"], json!(source[start - 1..start - 1 + body.len()]), "{output}");
+        for line in start..start + body.len() { assert!(seen.insert(line), "duplicate line {line}"); }
+        let total = requested.1 - requested.0 + 1;
+        let cut = body.len() < total;
+        assert_eq!(body.len(), total.min(4), "{output}");
+        assert_body_accounting(&output, body.len() as u64, total as u64, cut);
+        let status = &output["resultStatus"];
+        assert_eq!(status["complete"], !cut, "{output}");
+        assert_eq!(status["safeForExhaustiveClaims"], false, "{output}");
+        assert_eq!(status["evidenceLevel"], "truncated_body", "{output}");
+        assert_eq!(entry["bodyRangeComplete"], !cut, "{output}");
+        assert_eq!(entry["bodyComplete"], false, "{output}");
+        if !cut {
+            assert!(entry.get("bodyContinuation").is_none(), "{output}");
+            break;
+        }
+        assert!(entry["bodyContinuation"].get("beforeArgs").is_none(), "{output}");
+        args = entry["bodyContinuation"]["nextArgs"].clone();
+        requested = (args["bodyLineStart"].as_u64().unwrap() as usize, args["bodyLineEnd"].as_u64().unwrap() as usize);
+        assert_eq!(requested, (start + body.len(), last), "{output}");
+    }
+    assert_eq!(seen, (first..=last).collect());
+}
+
+#[test]
+fn body_delivery_stdio_reconstructs_container_and_member_lf_and_crlf() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = code_xray::canonicalize_test_root(temp.path());
+    let mut source = vec!["/// Container docs \u{03bb}", "trait Widget {", "    /// Member docs \u{03bb}",
+        "    fn render(&self) -> usize {"];
+    let body: Vec<String> = (1..=10).map(|line| format!("        let v{line} = {line}; // \u{00e9}\u{4e16}")).collect();
+    source.extend(body.iter().map(String::as_str));
+    source.extend(["        0", "    }", "    fn other(&self) {}", "}"]);
+    let paths = [("lf.rs", "\n"), ("crlf.rs", "\r\n")].map(|(name, eol)| {
+        let path = root.join(name);
+        std::fs::write(&path, source.join(eol)).unwrap();
+        path
+    });
+    let mut server = Server::start(&root, "65536");
+    server.wait_for_definitions(65536);
+    for path in &paths {
+        for (name, first, last) in [("Widget", 1, source.len()), ("render", 3, 16)] {
+            reconstruct(&mut server, json!({"file": [path], "name": [name], "exactNameOnly": true,
+                "includeDocComments": true, "maxBodyLines": 4}), &source, first, last);
+        }
+    }
+}
+
+#[test]
+fn body_delivery_stdio_counts_caller_and_list_bodies() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = code_xray::canonicalize_test_root(temp.path());
+    let graph = root.join("graph.rs");
+    std::fs::write(&graph, [
+        "fn root() {", "    helper_a();", "    helper_b();", "}",
+        "fn helper_a() {", "    let a = 1;", "    let b = 2;", "}",
+        "fn helper_b() {", "    let c = 3;", "    let d = 4;", "}",
+    ].join("\n")).unwrap();
+    let limit = 65536;
+    let mut server = Server::start(&root, &limit.to_string());
+    server.wait_for_all_indexes(limit);
+
+    // Zero-delivery bodies still count toward the requested total.
+    let callees = server.call("xray_callers", json!({"method": ["root"], "direction": "down",
+        "depth": 1, "includeBody": true, "maxBodyLines": 0, "maxTotalBodyLines": 6}), limit, false);
+    assert_body_accounting(&callees, 6, 12, true);
+    let callers = server.call("xray_callers", json!({"method": ["helper_a"], "direction": "up",
+        "depth": 1, "includeBody": true, "maxTotalBodyLines": 0}), limit, false);
+    assert_body_accounting(&callers, 8, 8, false);
+    assert_eq!(callers["resultStatus"]["evidenceLevel"], "full_body", "{callers}");
+    let slice = server.call("xray_callers", json!({"method": ["helper_a"], "direction": "up",
+        "depth": 1, "includeBody": true, "bodyLineStart": 6, "bodyLineEnd": 7}), limit, false);
+    assert_body_accounting(&slice, 6, 6, false);
+    assert_eq!(slice["resultStatus"]["safeForExhaustiveClaims"], false, "{slice}");
+    assert_eq!(slice["resultStatus"]["evidenceLevel"], "truncated_body", "{slice}");
+    assert_eq!(slice["resultStatus"]["complete"], callers["resultStatus"]["complete"], "{slice}");
+    assert_eq!(slice["resultStatus"]["status"], callers["resultStatus"]["status"], "{slice}");
+    let batch = server.call("xray_callers", json!({"method": ["helper_a", "helper_b"], "direction": "up",
+        "depth": 1, "includeBody": true, "maxBodyLines": 0, "maxTotalBodyLines": 5}), limit, false);
+    assert_body_accounting(&batch, 5, 16, true);
+
+    let defs = server.call("xray_definitions", json!({"file": [graph], "name": ["helper"],
+        "includeBody": true, "maxTotalBodyLines": 4}), limit, false);
+    assert_eq!(defs["definitions"].as_array().unwrap().len(), 2);
+    assert_body_accounting(&defs, 4, 8, true);
+    // A complete body page must not clear unrelated list truncation.
+    let page = server.call("xray_definitions", json!({"file": [graph], "name": ["helper"],
+        "includeBody": true, "maxResults": 1}), limit, false);
+    assert_body_accounting(&page, 4, 4, false);
+    assert_eq!(page["resultStatus"]["complete"], false, "{page}");
+    assert_eq!(page["resultStatus"]["safeForExhaustiveClaims"], false, "{page}");
 }
 
 #[test]

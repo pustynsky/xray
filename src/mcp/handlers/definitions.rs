@@ -372,44 +372,24 @@ fn paginate_xml_on_demand_result(
         definitions.truncate(args.max_results);
     }
     let returned = definitions.len();
+    let mut body = super::utils::BodyAccounting::default();
+    if args.include_body {
+        for entry in definitions {
+            body.add(entry);
+        }
+    }
     if let Some(summary) = output.get_mut("summary") {
         summary["returned"] = json!(returned);
         summary["totalResults"] = json!(total);
+        if args.include_body {
+            if let Some(summary) = summary.as_object_mut() {
+                summary.remove("totalBodyLinesAvailable");
+            }
+            body.attach_summary(summary);
+        }
     }
-    let complete = page_request.offset == 0 && returned == total;
-    let reasons = if total == 0 {
-        vec!["no_matches".to_string()]
-    } else if page_request.offset >= total {
-        vec!["offset_out_of_range".to_string()]
-    } else {
-        Vec::new()
-    };
-    let mut result_status = build_result_status(
-        if total == 0 {
-            "not_found"
-        } else if complete {
-            "complete"
-        } else {
-            "partial"
-        },
-        complete,
-        complete,
-        false,
-        if args.include_body { "full_body" } else { "index_map" },
-        reasons,
-    );
-    add_collection_accounting(
-        &mut result_status,
-        json!({ "definitions": returned }),
-        json!({ "definitions": total }),
-    );
-    attach_page_status(
-        &mut result_status,
-        "definitions",
-        page_request,
-        returned,
-        total,
-    );
+    let mut result_status = build_definitions_result_status(args, page_request, returned, total, &body);
+    result_status["safeForExactSemantics"] = json!(false);
     ToolCallResult::success(json_to_string(&super::utils::attach_result_status(output, result_status)))
 }
 
@@ -801,7 +781,6 @@ fn handle_contains_line_mode(
     let mut containing_defs: Vec<Value> = Vec::new();
     let mut file_cache: HashMap<String, Option<super::utils::BodySource>> = HashMap::new();
     let mut total_body_lines_emitted: usize = 0;
-    let mut total_body_lines_available: usize = 0;
 
     for file_id in file_scope.files.iter_ids() {
         let Some(file_path) = index.files.get(file_id as usize) else {
@@ -857,8 +836,6 @@ fn handle_contains_line_mode(
                 inject_symbol_identity(index, *def_idx, &mut obj);
                 if args.include_body {
                     if i == 0 {
-                        // Track available lines for innermost only (parents don't emit body)
-                        total_body_lines_available += (def.line_end.saturating_sub(def.line_start) + 1) as usize;
                         obj["bodyAnchorLine"] = json!(line_num);
                         inject_body_into_obj(
                             &mut obj, file_path, def.line_start, def.line_end,
@@ -901,11 +878,12 @@ fn handle_contains_line_mode(
         "searchTimeMs": search_elapsed.as_secs_f64() * 1000.0,
     });
     inject_definition_scope_telemetry(&mut summary, Some(&scope_telemetry));
+    let mut body = super::utils::BodyAccounting::default();
     if args.include_body {
-        summary["totalBodyLinesReturned"] = json!(total_body_lines_emitted);
-        if total_body_lines_emitted < total_body_lines_available {
-            summary["totalBodyLinesAvailable"] = json!(total_body_lines_available);
+        for entry in &containing_defs {
+            body.add(entry);
         }
+        body.attach_summary(&mut summary);
     }
     inject_branch_warning(&mut summary, ctx);
     inject_index_degraded(&mut summary, index.worker_panics);
@@ -943,7 +921,11 @@ fn handle_contains_line_mode(
         ));
     }
 
-    let output = attach_definition_index_result_status(output, json!({}), index);
+    let mut result_status = json!({});
+    if args.include_body {
+        body.attach_status(&mut result_status);
+    }
+    let output = attach_definition_index_result_status(output, result_status, index);
     ToolCallResult::success(json_to_string(&output))
 }
 
@@ -1799,15 +1781,14 @@ fn suggested_name_matches(index: &DefinitionIndex, args: &DefinitionSearchArgs) 
 
 fn definitions_evidence_level(
     args: &DefinitionSearchArgs,
-    total_body_lines_emitted: usize,
-    total_body_lines_available: usize,
+    fragment: bool,
 ) -> &'static str {
     if !args.include_body {
         "index_map"
-    } else if total_body_lines_emitted >= total_body_lines_available {
-        "full_body"
-    } else {
+    } else if fragment {
         "truncated_body"
+    } else {
+        "full_body"
     }
 }
 
@@ -1816,10 +1797,9 @@ fn build_definitions_result_status(
     page_request: &PageRequest,
     returned: usize,
     total_results: usize,
-    total_body_lines_emitted: usize,
-    total_body_lines_available: usize,
+    body: &super::utils::BodyAccounting,
 ) -> Value {
-    let body_complete = !args.include_body || total_body_lines_emitted >= total_body_lines_available;
+    let body_complete = !body.line_cut && !body.unavailable && !body.unknown;
     let complete = page_request.offset == 0 && returned == total_results && body_complete;
     let status = if total_results == 0 {
         "not_found"
@@ -1841,12 +1821,16 @@ fn build_definitions_result_status(
     if page_request.offset >= total_results && total_results > 0 {
         reasons.push("offset_out_of_range".to_string());
     }
-    if args.include_body && !body_complete {
+    if body.line_cut {
         reasons.push("body_line_budget".to_string());
+    }
+    if body.unavailable {
+        reasons.push("body_source_unavailable".to_string());
     }
 
     let exact_semantics_safe = args.include_body
         && body_complete
+        && !body.fragment
         && !args.use_regex
         && args.file_filter.is_none()
         && args.parent_filter.is_none()
@@ -1855,22 +1839,25 @@ fn build_definitions_result_status(
     let mut result_status = build_result_status(
         status,
         complete,
-        complete,
+        complete && !body.fragment,
         exact_semantics_safe,
-        definitions_evidence_level(args, total_body_lines_emitted, total_body_lines_available),
+        definitions_evidence_level(args, body.fragment),
         reasons,
     );
     let shown = if args.include_body {
-        json!({ "definitions": returned, "bodyLines": total_body_lines_emitted })
+        json!({ "definitions": returned, "bodyLines": body.shown })
     } else {
         json!({ "definitions": returned })
     };
-    let total = if args.include_body {
-        json!({ "definitions": total_results, "bodyLines": total_body_lines_available })
+    let total = if args.include_body && !body.unknown {
+        json!({ "definitions": total_results, "bodyLines": body.requested })
     } else {
         json!({ "definitions": total_results })
     };
     add_collection_accounting(&mut result_status, shown, total);
+    if body.unknown {
+        result_status["totalKnown"] = json!(false);
+    }
     attach_page_status(
         &mut result_status,
         "definitions",
@@ -2027,17 +2014,18 @@ fn format_search_output(
 ) -> ToolCallResult {
     let mut file_cache: HashMap<String, Option<super::utils::BodySource>> = HashMap::new();
     let mut total_body_lines_emitted: usize = 0;
-    // Count total body lines available (before truncation) for size hint
-    let total_body_lines_available: usize = if args.include_body {
-        results.iter().map(|(_, def)| (def.line_end.saturating_sub(def.line_start) + 1) as usize).sum()
-    } else { 0 };
-
     let mut defs_json: Vec<Value> = results.iter().map(|(def_idx_value, def)| {
         format_definition_entry(
             index, *def_idx_value, def, args,
             &mut file_cache, &mut total_body_lines_emitted,
         )
     }).collect();
+    let mut body = super::utils::BodyAccounting::default();
+    if args.include_body {
+        for entry in &defs_json {
+            body.add(entry);
+        }
+    }
     if let Some(target) = &args.body_target
         && (defs_json.len() != 1 || defs_json[0]["bodySourceHash"].as_str() != Some(target.source_hash.as_str()))
     {
@@ -2065,8 +2053,11 @@ fn format_search_output(
     let mut summary = build_search_summary(
         index, &defs_json, args, total_results,
         stats_info, term_breakdown, total_body_lines_emitted,
-        total_body_lines_available, search_elapsed, ctx, content_idx,
+        body.requested, search_elapsed, ctx, content_idx,
     );
+    if body.unknown || body.unavailable {
+        summary.as_object_mut().unwrap().remove("totalBodyLinesAvailable");
+    }
     inject_definition_scope_telemetry(&mut summary, scope_telemetry);
 
     let empty_file_scope = scope_telemetry.is_some_and(|scope| scope.scope_files == 0);
@@ -2089,8 +2080,7 @@ fn format_search_output(
         page_request,
         defs_json.len(),
         total_results,
-        total_body_lines_emitted,
-        total_body_lines_available,
+        &body,
     );
     if !suggestions.is_empty()
         && suggestions.iter().any(|suggestion| {

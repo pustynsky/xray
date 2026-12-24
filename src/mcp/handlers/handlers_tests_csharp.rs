@@ -884,6 +884,11 @@ fn test_xray_definitions_enum_member_kind() {
     let result = dispatch_tool(&ctx, "xray_definitions", &json!({"name": ["StaleClass"], "includeBody": true}));
     let output: Value = serde_json::from_str(&result.content[0].text).unwrap();
     assert!(output["definitions"].as_array().unwrap()[0].get("bodyWarning").is_some());
+    // A short source is not a budget cut: no available-lines hint, partial status.
+    assert_eq!(output["summary"]["totalBodyLinesReturned"], 6);
+    assert!(output["summary"].get("totalBodyLinesAvailable").is_none(), "{}", output["summary"]);
+    assert_eq!(output["resultStatus"]["complete"], false);
+    assert!(output["resultStatus"]["reasons"].as_array().unwrap().iter().any(|r| r == "body_source_unavailable"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

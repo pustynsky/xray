@@ -602,7 +602,19 @@ pub(crate) fn mark_result_status_response_truncated(output: &mut Value, reasons:
                 || page.get("totalKnown").and_then(Value::as_bool) == Some(false)
         });
     if !page_owns_accounting {
+        let body_accounting = ["shown", "total", "omitted"].map(|key| {
+            status.get(key).and_then(|counts| counts.get("bodyLines")).cloned()
+        });
+        let unknown_body_total = body_accounting[0].is_some() && body_accounting[1].is_none();
         add_generic_accounting_from_output(&mut status, output);
+        for (key, count) in ["shown", "total", "omitted"].into_iter().zip(body_accounting) {
+            if let Some(count) = count {
+                status[key]["bodyLines"] = count;
+            }
+        }
+        if unknown_body_total {
+            status["totalKnown"] = json!(false);
+        }
     }
     set_result_status(output, status);
 }
@@ -3453,8 +3465,9 @@ pub(crate) fn truncate_large_response(mut output: Value, max_bytes: usize) -> Va
     }
 
     if super::body_delivery::has_body_reads(&output) {
-        super::body_delivery::fit_body_fragments(&mut output, max_bytes);
-        reasons.push("byte-fitted body fragments".to_string());
+        if super::body_delivery::fit_body_fragments(&mut output, max_bytes) {
+            reasons.push("byte-fitted body fragments".to_string());
+        }
     } else {
         phase_strip_body_fields(&mut output, &mut reasons);
     }
@@ -3713,6 +3726,12 @@ pub(crate) fn inject_body_into_obj(
     };
     let limit = if max_body_lines == 0 { remaining } else { max_body_lines.min(remaining) };
     let count = available.min(limit);
+    if count < available {
+        obj["bodyLineBudgetCut"] = json!(true);
+    }
+    if available < requested_end.saturating_sub(requested_start) {
+        obj["bodySourceUnavailable"] = json!(true);
+    }
     let anchor = obj.get("bodyAnchorLine").and_then(Value::as_u64).map(|line| line as usize);
     let offset = if !explicit_range && count > 0 {
         anchor.filter(|line| *line > requested_start && *line <= range_end)
@@ -3732,6 +3751,82 @@ pub(crate) fn inject_body_into_obj(
     *total_body_lines_emitted += count;
 }
 
+#[derive(Default)]
+pub(crate) struct BodyAccounting {
+    pub(crate) requested: usize,
+    pub(crate) shown: usize,
+    pub(crate) line_cut: bool,
+    pub(crate) unavailable: bool,
+    pub(crate) unknown: bool,
+    pub(crate) fragment: bool,
+    pub(crate) bodies: usize,
+}
+
+impl BodyAccounting {
+    pub(crate) fn add(&mut self, entry: &Value) {
+        if entry.get("bodyFile").is_none() {
+            return;
+        }
+        self.bodies += 1;
+        match (entry["bodyRequestedStartLine"].as_u64(), entry["bodyRequestedEndLine"].as_u64()) {
+            (Some(start), Some(end)) => self.requested += end.saturating_add(1).saturating_sub(start) as usize,
+            _ => self.unknown = true,
+        }
+        self.shown += entry["body"].as_array().map_or(0, Vec::len);
+        self.line_cut |= entry["bodyLineBudgetCut"] == true;
+        self.unavailable |= entry["bodySourceUnavailable"] == true || entry.get("bodyError").is_some();
+        self.fragment |= entry["bodyComplete"] == false;
+    }
+
+    pub(crate) fn merge(&mut self, other: BodyAccounting) {
+        self.requested += other.requested;
+        self.shown += other.shown;
+        self.line_cut |= other.line_cut;
+        self.unavailable |= other.unavailable;
+        self.unknown |= other.unknown;
+        self.fragment |= other.fragment;
+        self.bodies += other.bodies;
+    }
+
+    pub(crate) fn attach_summary(&self, summary: &mut Value) {
+        summary["totalBodyLinesReturned"] = json!(self.shown);
+        if !self.unknown && !self.unavailable && self.shown < self.requested {
+            summary["totalBodyLinesAvailable"] = json!(self.requested);
+        }
+    }
+
+    /// Body-only status for handlers without a collection status builder.
+    pub(crate) fn attach_status(&self, status: &mut Value) {
+        status["shown"]["bodyLines"] = json!(self.shown);
+        if self.unknown {
+            status["totalKnown"] = json!(false);
+        } else {
+            status["total"]["bodyLines"] = json!(self.requested);
+            status["omitted"]["bodyLines"] = json!(self.requested.saturating_sub(self.shown));
+        }
+        let mut reasons = Vec::new();
+        if self.line_cut {
+            reasons.push("body_line_budget");
+        }
+        if self.unavailable {
+            reasons.push("body_source_unavailable");
+        }
+        if !reasons.is_empty() || self.unknown {
+            status["status"] = json!("partial");
+            status["complete"] = json!(false);
+        } else if self.bodies > 0 && let Some(object) = status.as_object_mut() {
+            object.entry("status").or_insert_with(|| json!("complete"));
+            object.entry("complete").or_insert_with(|| json!(true));
+        }
+        if !reasons.is_empty() || self.unknown || self.fragment {
+            status["safeForExhaustiveClaims"] = json!(false);
+            status["safeForExactSemantics"] = json!(false);
+            status["evidenceLevel"] = json!("truncated_body");
+        }
+        status["reasons"] = json!(reasons);
+    }
+}
+
 pub(crate) fn refresh_body_metadata(obj: &mut Value) {
     let Some(body) = obj.get("body").and_then(Value::as_array) else { return; };
     let count = body.len() as u64;
@@ -3743,7 +3838,11 @@ pub(crate) fn refresh_body_metadata(obj: &mut Value) {
     let requested_start = obj["bodyRequestedStartLine"].as_u64().unwrap_or(start);
     let requested_end = obj["bodyRequestedEndLine"].as_u64().unwrap_or(end);
     let complete = count > 0 && start <= available_start && end >= definition_end;
-    let range_complete = count > 0 && start <= requested_start && end >= requested_end;
+    let empty_request = matches!((obj["bodyRequestedStartLine"].as_u64(), obj["bodyRequestedEndLine"].as_u64()),
+        (Some(first), Some(last)) if last < first);
+    // A range outside the definition is an empty request, satisfied without delivering lines.
+    let range_complete = empty_request
+        || (count > 0 && start <= requested_start && end >= requested_end);
     obj["bodyEndLine"] = if count > 0 { json!(end) } else { Value::Null };
     obj["bodyComplete"] = json!(complete);
     obj["bodyRangeComplete"] = json!(range_complete);

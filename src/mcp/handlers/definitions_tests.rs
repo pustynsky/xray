@@ -3751,7 +3751,10 @@ fn test_exact_semantics_false_for_fuzzy_file_and_parent_filters() {
         "exactNameOnly": true,
         "includeBody": true
     })).unwrap();
-    let exact_status = build_definitions_result_status(&exact_args, &page_request, 1, 1, 10, 10);
+    let body = super::super::utils::BodyAccounting {
+        requested: 10, shown: 10, ..Default::default()
+    };
+    let exact_status = build_definitions_result_status(&exact_args, &page_request, 1, 1, &body);
     assert_eq!(exact_status["safeForExactSemantics"], true);
 
     let file_args = parse_definition_args(&json!({
@@ -3760,7 +3763,7 @@ fn test_exact_semantics_false_for_fuzzy_file_and_parent_filters() {
         "file": ["Service"],
         "includeBody": true
     })).unwrap();
-    let file_status = build_definitions_result_status(&file_args, &page_request, 1, 1, 10, 10);
+    let file_status = build_definitions_result_status(&file_args, &page_request, 1, 1, &body);
     assert_eq!(file_status["safeForExactSemantics"], false);
 
     let parent_args = parse_definition_args(&json!({
@@ -3769,7 +3772,7 @@ fn test_exact_semantics_false_for_fuzzy_file_and_parent_filters() {
         "parent": ["User"],
         "includeBody": true
     })).unwrap();
-    let parent_status = build_definitions_result_status(&parent_args, &page_request, 1, 1, 10, 10);
+    let parent_status = build_definitions_result_status(&parent_args, &page_request, 1, 1, &body);
     assert_eq!(parent_status["safeForExactSemantics"], false);
 }
 
