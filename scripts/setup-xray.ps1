@@ -525,7 +525,7 @@ function Read-YesNo {
         return $Default
     }
 
-    return $answer.Trim().ToLowerInvariant() -eq 'y'
+    return $answer.Trim() -cmatch '\A[Yy](?:[Ee][Ss])?\z'
 }
 
 $Script:XrayMcpMarker = 'managed-by-setup-xray.ps1-do-not-edit'

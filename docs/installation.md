@@ -108,6 +108,10 @@ cd xray
 5. Offers persistent Copilot CLI folder trust interactively. Enter means Yes. Existing trust and unrelated settings are preserved; `COPILOT_HOME` overrides the default home directory. Non-interactive runs and `-Force` skip granting trust.
 6. In workspace mode, if a root `.mcp.json` exists, creates a local `copilot-xray.cmd` in the repository root. The launcher explicitly loads `.github/mcp.json` alongside the root servers; the root config remains untouched. Personal mode uses the native launcher without this wrapper.
 
+At interactive confirmation prompts in single-repository and bulk setup, `y` and
+`yes` both mean yes, regardless of case or surrounding whitespace. Pressing Enter
+still uses the default shown in each prompt.
+
 The CLI definition enables all advertised Xray tools with `tools: ["*"]`. This is separate from CLI tool approval permissions. The VS Code definition has no `tools` field.
 
 **Options:**
